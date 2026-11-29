@@ -41,6 +41,7 @@ const NO_READER_REFUSAL = "Nothing was tuned out: no reader is running here to r
   + "hold one without a reader, so tune_out isn't available here, and calling it again won't change that. If "
   + 'you need channels diverted, ask whoever runs this host.';
 const HOLDS_UNREAD_REFUSAL = "Nothing was tuned out: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
+const HOLDS_UNREAD_CHECK = "No tune-out holds now: this host couldn't read its channel decisions after a branch move, so none holds until it reads them again.";
 const HOLDS_UNREAD_CANCEL = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 
 /** Defaults for tune_out tool params. */
@@ -382,6 +383,8 @@ export interface TuneOutCheck {
   channels: Array<{ serverId: string; channelId: string; epochId: string; held: number; expiresAtMs?: number }>;
   /** Up to `peekLimit` newest held lines of the peeked channel, oldest first. */
   peek?: string[];
+  /** Why nothing holds: a branch move couldn't read the channel decisions. */
+  unread?: string;
 }
 
 /** The most characters of a note's first line a boot's notice of an unrecorded stop quotes (askedCancelOf). */
@@ -4894,6 +4897,7 @@ export class TuneOutCoordinator {
 
   /** What is held right now — per-channel epochs and the scope — without releasing. */
   check(opts: { peek?: { serverId?: string; channelId: string }; peekLimit?: number } = {}): TuneOutCheck {
+    if (this.holdsUnread) return { allExcept: null, channels: [], unread: HOLDS_UNREAD_CHECK };
     // Stored, and kept by a surgery's hold until its release (residentMessages).
     const stored = this.residentMessages();
     // Held now: an epoch's messages no earlier release of it covered, which
