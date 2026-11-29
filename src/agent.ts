@@ -1849,27 +1849,33 @@ export class Agent {
   /**
    * Where stored row `id` stands with this agent's latest compile built to
    * send: `'gone'` when the row is no longer in its record, or an undo took
-   * it out of its window; `'held'` when that compile held it, whole or cut,
-   * or was built before the row was stored, or on another branch, or there
-   * is none since the agent started; `'left'` when that compile held none of
-   * it, as where compression folded it.
+   * it out of its window; `'left'` when that compile held none of it though
+   * it held a newer row whole, as where compression folded it; else
+   * `'held'`: that compile held it, whole or cut, or held no row newer, or
+   * read another branch, or there is none since the agent started, or the
+   * row is in a slot this agent observes, which it can't read.
    */
   rowInLatestRequest(id: MessageId): 'held' | 'left' | 'gone' {
     const status = this.contextManager.windowStatusOf?.(id);
     if (status === 'absent' || status === 'undone') return 'gone';
     const row = this.contextManager.getMessage(id);
-    if (!row) return 'gone';
+    if (!row && status === undefined) return 'gone';
     const latest = this.latestRequestRows;
     const branch = this.contextManager.currentBranchRef();
-    if (!latest || latest.branch.id !== branch.id || latest.branch.created !== branch.created) return 'held';
+    if (!row || !latest || latest.branch.id !== branch.id || latest.branch.created !== branch.created) return 'held';
     return latest.rows.has(id) || row.sequence > latest.through ? 'held' : 'left';
   }
 
   private requestRowsOf(provenance: CompileProvenance): NonNullable<Agent['latestRequestRows']> {
     const rows = new Set<MessageId>();
-    for (const source of provenance.messages) if (source.kind === 'raw') for (const body of source.bodies) rows.add(body.messageId);
-    const count = this.contextManager.getMessageCount();
-    const through = count > 0 ? this.contextManager.getMessageWindow(count - 1, 1, { resolveBlobs: false }).messages[0]?.sequence ?? 0 : 0;
+    let through = -1;
+    for (const source of provenance.messages) {
+      if (source.kind !== 'raw') continue;
+      for (const body of source.bodies) {
+        rows.add(body.messageId);
+        through = Math.max(through, body.sequence);
+      }
+    }
     return { branch: provenance.branch, rows, through };
   }
 

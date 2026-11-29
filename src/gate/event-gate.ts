@@ -2340,7 +2340,7 @@ export class EventGate {
    *  the inference buffer's cap (MAX_INFERENCE_BUFFER per rule). */
   private droppedJudgeEvents = 0;
   private judgeNotices: JudgeNotice[] = [];
-  private judgeRun: string[] = [];
+  private judgeRun: { failing: number; byRule: Map<string, number>; newest: string } = { failing: 0, byRule: new Map(), newest: '' };
 
   // Rate-limit state — policy name → key → bucket.
   private rateLimitBuckets = new Map<string, Map<string, RateBucket>>();
@@ -3085,7 +3085,10 @@ export class EventGate {
       if (record) record.failing = 0;
     }
     this.judgeNotices = this.judgeNotices.filter((n) => n.form === 'gate' || (!removed.includes(n.policyName) && !cleared.includes(n.policyName)));
-    this.judgeRun = this.judgeRun.filter((name) => !removed.includes(name) && !cleared.includes(name));
+    for (const name of [...removed, ...cleared]) {
+      this.judgeRun.failing -= this.judgeRun.byRule.get(name) ?? 0;
+      this.judgeRun.byRule.delete(name);
+    }
     for (const name of [...removed, ...cleared]) this.fireDebounce(name);
     return { removed, cleared };
   }
@@ -4537,7 +4540,6 @@ export class EventGate {
     if (counts) {
       record.verdicts[outcome]++;
       record.failing = failed ? record.failing + 1 : 0;
-      this.judgeRun = failed ? [...this.judgeRun, policyName] : [];
       record.last = {
         at: Date.now(),
         verdict: outcome,
@@ -4547,6 +4549,13 @@ export class EventGate {
         ...(!failed && typeof verdict.inputTokens === 'number' ? { inputTokens: verdict.inputTokens } : {}),
       };
       this.judgeRecords.set(policyName, record);
+      if (failed) {
+        this.judgeRun.failing++;
+        this.judgeRun.byRule.set(policyName, (this.judgeRun.byRule.get(policyName) ?? 0) + 1);
+        this.judgeRun.newest = record.last.reason;
+      } else {
+        this.judgeRun = { failing: 0, byRule: new Map(), newest: '' };
+      }
     }
     const wake = outcome === 'reply' || (outcome === 'error' && this.judgeOnError === 'wake');
     if (failed) {
@@ -4568,7 +4577,13 @@ export class EventGate {
       ...(!failed && typeof verdict.outputTokens === 'number' ? { outputTokens: verdict.outputTokens } : {}),
     });
     if (this.disposed) return;
-    if (counts) this.tellJudgeState(policyName, record, wake ? [...state.events, ...state.queued] : state.events);
+    if (counts) {
+      try {
+        this.tellJudgeState(policyName, record, failed, wake ? [...state.events, ...state.queued] : state.events);
+      } catch (err) {
+        console.error(`[gate] Rule ${quotedValue(policyName)}: could not tell the agents of its reply judge's state, and its batch goes on:`, err);
+      }
+    }
     const judge = this.currentJudge(policyName, state.judge);
     if (wake) {
       const judged = outcome === 'reply' ? state.events.map((e) => (this.answeredWhenJudged(e) ? withoutWrite(e) : e)) : state.events;
@@ -4578,15 +4593,15 @@ export class EventGate {
     if (state.queued.length > 0) this.judgeBatch(policyName, state.queued, judge);
   }
 
-  private tellJudgeState(policyName: string, record: JudgeRecord, events: readonly PendingEvent[]): void {
+  private tellJudgeState(policyName: string, record: JudgeRecord, failed: boolean, events: readonly PendingEvent[]): void {
     if (this.judgeRecords.get(policyName) !== record) return;
-    if (record.failing === 0) {
+    if (!failed) {
       this.endJudgeNotices((n) => n.form === 'gate' || n.policyName === policyName, (n) => (n.form === 'gate'
         ? `[${NOTICE_TAG.gate}] The reply judge answers again.`
         : `[${NOTICE_TAG.gate}] The reply judge answers again for the wake rule ${quotedValue(n.policyName)}.`));
       return;
     }
-    const form = record.failing >= JUDGE_FAILING_STREAK ? 'rule' : this.judgeRun.length >= JUDGE_FAILING_STREAK ? 'gate' : undefined;
+    const form = record.failing >= JUDGE_FAILING_STREAK ? 'rule' : this.judgeRun.failing >= JUDGE_FAILING_STREAK ? 'gate' : undefined;
     if (form === undefined) return;
     const reached = this.notHeld(events);
     const woken = this.recipientsOf(reached);
@@ -4596,7 +4611,7 @@ export class EventGate {
     const untold = reaches.filter((name) => !this.judgeNotices.some((n) => n.agents.has(name) && this.noticeStands(n, name) === 'held'));
     if (untold.length === 0) return;
     const wakes = this.judgeOnError === 'wake';
-    const runRules = [...new Set(this.judgeRun)];
+    const runRules = [...this.judgeRun.byRule.keys()];
     const text = form === 'rule'
       ? `[${NOTICE_TAG.gate}] The reply judge failed its last ${record.failing} requests for the wake rule ${quotedValue(policyName)} `
         + `(the newest: ${record.last?.reason ?? ''}). `
@@ -4604,7 +4619,7 @@ export class EventGate {
         + "Other judge rules can fail in the same way, and gate_status shows each rule's newest verdict. Nothing is asked of you. "
         + "The host says this one time. It says it again only after the judge has answered for this rule, after the rule has been removed or its behavior has changed, "
         + 'after this notice has left your context, or after the host has started anew.'
-      : `[${NOTICE_TAG.gate}] The reply judge failed its last ${this.judgeRun.length} requests, for the wake ${runRules.length === 1 ? 'rule' : 'rules'} ${quotedList(runRules)} `
+      : `[${NOTICE_TAG.gate}] The reply judge failed its last ${this.judgeRun.failing} requests, for the wake ${runRules.length === 1 ? 'rule' : 'rules'} ${quotedList(runRules)} `
         + `(the newest: ${record.last?.reason ?? ''}). `
         + (wakes ? 'While it fails, the batches of judge rules wake you with no judgement, as debounces of the same quiet period would. ' : "While it fails, the batches of judge rules don't wake you. ")
         + "gate_status shows each rule's newest verdict. Nothing is asked of you. "
@@ -4632,6 +4647,7 @@ export class EventGate {
 
   private endJudgeNotices(ends: (notice: JudgeNotice) => boolean, text: (notice: JudgeNotice) => string): void {
     for (const notice of this.judgeNotices.filter(ends)) {
+      if (this.disposed) return;
       const agents = [...notice.agents].filter((name) => this.noticeStands(notice, name) !== 'gone');
       if (agents.length > 0 && !this.writeJudgeNotice('gate-judge-answers', notice.policyName, text(notice), agents)) continue;
       this.judgeNotices = this.judgeNotices.filter((n) => n !== notice);
@@ -5239,13 +5255,9 @@ export class EventGate {
     const fallback = this.judgeOnError === 'wake'
       ? 'wake the agent as debounces of the same quiet period would'
       : "don't wake the agent";
-    const run = this.judgeRun.length >= JUDGE_FAILING_STREAK ? { failing: this.judgeRun.length, rules: [...new Set(this.judgeRun)] } : undefined;
-    const newest = (rules: readonly string[]): string => {
-      const last = rules.map((name) => this.judgeRecords.get(name)?.last).filter((l) => l !== undefined).sort((a, b) => b.at - a.at)[0];
-      return last?.reason ?? '';
-    };
+    const run = this.judgeRun.failing >= JUDGE_FAILING_STREAK ? { failing: this.judgeRun.failing, rules: [...this.judgeRun.byRule.keys()] } : undefined;
     const notes = run
-      ? [`the reply judge has failed its last ${run.failing} requests${run.rules.length === 1 ? '' : ','} for the ${run.rules.length === 1 ? 'rule' : 'rules'} ${quotedList(run.rules)} (the newest: ${newest(run.rules)}), `
+      ? [`the reply judge has failed its last ${run.failing} requests${run.rules.length === 1 ? '' : ','} for the ${run.rules.length === 1 ? 'rule' : 'rules'} ${quotedList(run.rules)} (the newest: ${this.judgeRun.newest}), `
         + `so ${run.rules.length === 1 ? 'its' : 'their'} batches ${fallback}; the host's judge model or provider may not serve it (GateOptions.judge)`]
       : [];
     const names = [...new Set(this.config.policies.map((p) => p.name))];

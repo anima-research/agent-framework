@@ -1449,9 +1449,13 @@ describe('the framework wires the reply judge', () => {
     } finally {
       console.error = original;
     }
+    const pending = () => (framework as unknown as { pendingRequests: unknown[] }).pendingRequests.length;
+    assert.strictEqual(pending(), 0, 'no inference request is queued');
     await framework.runUntilIdle();
     const failing = rows().filter((r) => r.kind === 'gate-judge-failing');
     assert.deepStrictEqual(failing, [{ kind: 'gate-judge-failing', audience: ['scout'], system: true }]);
+    const failingId = framework.getAgent('scout')!.getContextManager().getAllMessages().find((m) => (m.metadata as { kind?: unknown } | undefined)?.kind === 'gate-judge-failing')!.id;
+    assert.strictEqual(framework.getAgent('scout')!.getContextManager().windowStatusOf(failingId), 'in', 'the row is in the agent\'s window');
     assert.strictEqual(membrane.calls.length, 3, 'the three judge calls, and no turn');
     membrane.pushResponse(createMockResponse([{ type: 'text', text: 'WAIT: nothing to answer' }]));
     eventGate.evaluate(chat('and now?'));
@@ -1466,20 +1470,32 @@ describe('the framework wires the reply judge', () => {
     const agent = framework.getAgent('scout')!;
     const cm = agent.getContextManager();
     const note = (agent as unknown as { noteRenderedInjections(result: unknown): void }).noteRenderedInjections.bind(agent);
-    const compiled = (raw: Array<{ messageId: string; complete: boolean }>) => ({
+    const body = (id: string, complete: boolean) => ({ messageId: id, sequence: cm.getMessage(id as never)!.sequence, complete });
+    const compiled = (raw: Array<{ messageId: string; sequence: number; complete: boolean }>) => ({
       messages: [],
       provenance: { compileId: 'c', namespace: 'scout', branch: cm.currentBranchRef(), messages: [{ kind: 'raw', bodies: raw }], layout: null },
     });
     const first = cm.addMessage('user', [{ type: 'text', text: 'one' }]);
     assert.strictEqual(agent.rowInLatestRequest(first), 'held', 'no request since the start');
-    note(compiled([]));
-    assert.strictEqual(agent.rowInLatestRequest(first), 'left', 'a request that held none of it');
-    note(compiled([{ messageId: first, complete: false }]));
-    assert.strictEqual(agent.rowInLatestRequest(first), 'held', 'a request that held it cut');
     const second = cm.addMessage('user', [{ type: 'text', text: 'two' }]);
-    assert.strictEqual(agent.rowInLatestRequest(second), 'held', 'stored after the latest request');
+    note(compiled([body(second, true)]));
+    assert.strictEqual(agent.rowInLatestRequest(first), 'left', 'a request that held a newer row whole and none of it');
+    note(compiled([body(first, false), body(second, true)]));
+    assert.strictEqual(agent.rowInLatestRequest(first), 'held', 'a request that held it cut');
+    const third = cm.addMessage('user', [{ type: 'text', text: 'three' }]);
+    assert.strictEqual(agent.rowInLatestRequest(third), 'held', 'stored after the newest row the latest request held');
     cm.removeMessage(first);
     assert.strictEqual(agent.rowInLatestRequest(first), 'gone');
+  });
+
+  it("J22b: a row in an agent's window that the agent can't read, as in a slot it observes, counts as held", async () => {
+    const { Agent } = await import('../src/index.js');
+    const branch = { id: 'b', created: 0 };
+    const reader = {
+      contextManager: { windowStatusOf: () => 'in', getMessage: () => null, currentBranchRef: () => branch },
+      latestRequestRows: { branch, rows: new Set<string>(), through: 99 },
+    };
+    assert.strictEqual(Agent.prototype.rowInLatestRequest.call(reader as never, 'observed' as never), 'held');
   });
 
   it("tells the judge the agent's pending skip_reply timer", async (t) => {
@@ -1777,18 +1793,34 @@ describe('a judge that keeps failing tells the agent one time', () => {
     const judge = scriptedJudge();
     const { gate, messages } = makeGate(writeConfig('j6.json', TWO_RULES), { judge: judge.fn });
     await quietly(async () => {
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient');
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'garden');
+    });
+    assert.deepStrictEqual(failingNotices(messages).map(textOf).map((t) => t.includes('for the wake rule "ambient"')), [true]);
+    await quietly(async () => {
+      await answerFor(gate, judge, 'ambient');
+      await answerFor(gate, judge, 'garden');
+    });
+    assert.deepStrictEqual(answeringNotices(messages).map(textOf), ['[Gate] The reply judge answers again for the wake rule "ambient".']);
+    assert.strictEqual(failingNotices(messages).length, 1);
+    gate.dispose();
+  });
+
+  it("J6b: two rules that fail in turn write the gate's notice, which names both, and one verdict for either ends it", async () => {
+    const judge = scriptedJudge();
+    const { gate, messages } = makeGate(writeConfig('j6b.json', TWO_RULES), { judge: judge.fn });
+    await quietly(async () => {
       for (let i = 0; i < 3; i++) {
         await failFor(gate, judge, 'ambient');
         await failFor(gate, judge, 'garden');
       }
     });
-    assert.deepStrictEqual(failingNotices(messages).map(ruleOf), ['ambient']);
+    assert.deepStrictEqual(failingNotices(messages).map(textOf).map((t) => t.includes('failed its last 3 requests, for the wake rules "ambient" and "garden"')), [true]);
     await quietly(async () => {
-      await answerFor(gate, judge, 'ambient');
       await answerFor(gate, judge, 'garden');
+      await answerFor(gate, judge, 'ambient');
     });
-    assert.deepStrictEqual(answeringNotices(messages).map(ruleOf), ['ambient']);
-    assert.strictEqual(failingNotices(messages).length, 1);
+    assert.deepStrictEqual(answeringNotices(messages).map(textOf), ['[Gate] The reply judge answers again.']);
     gate.dispose();
   });
 
@@ -1796,14 +1828,13 @@ describe('a judge that keeps failing tells the agent one time', () => {
     const judge = scriptedJudge();
     const { gate, messages } = makeGate(writeConfig('j7.json', TWO_RULES), { judge: judge.fn });
     await quietly(async () => {
-      for (let i = 0; i < 3; i++) {
-        await failFor(gate, judge, 'ambient');
-        await failFor(gate, judge, 'garden');
-      }
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient');
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'garden');
       await answerFor(gate, judge, 'ambient');
       await failFor(gate, judge, 'garden');
     });
     assert.deepStrictEqual(failingNotices(messages).map(ruleOf), ['ambient', 'garden']);
+    assert.ok(textOf(failingNotices(messages)[0]!).includes('for the wake rule "ambient"'), textOf(failingNotices(messages)[0]!));
     assert.ok(textOf(failingNotices(messages)[1]!).includes('failed its last 4 requests for the wake rule "garden"'), textOf(failingNotices(messages)[1]!));
     gate.dispose();
   });
@@ -2020,6 +2051,43 @@ describe('a judge that keeps failing tells the agent one time', () => {
       await failFor(gate, judge, 'ambient', undefined, { recipients: ['agent'] });
     });
     assert.deepStrictEqual(failingNotices(messages).map((m) => m.audience), [['agent']]);
+    gate.dispose();
+  });
+
+  it("J7d: a listener of a failure's trace that changes the rule doesn't make the failure end the gate's notice", async () => {
+    const judge = scriptedJudge();
+    let gateRef: EventGate | undefined;
+    let change = false;
+    const { gate, messages } = makeGate(writeConfig('j7d.json', TWO_RULES), {
+      judge: judge.fn,
+      onTrace: (e) => {
+        if (change && e.type === 'gate:judge-verdict' && e.verdict === 'error') {
+          change = false;
+          gateRef!.addPolicy({ name: 'ambient', match: { scope: ['mcpl:push-event'], channel: 'c1' }, behavior: { judge: { debounceMs: 100, instructions: 'Wake me for jokes.' } } });
+        }
+      },
+    });
+    gateRef = gate;
+    await quietly(async () => {
+      for (const rule of ['ambient', 'garden', 'garden']) await failFor(gate, judge, rule);
+      change = true;
+      gate.evaluate(chat('changed under it', { channelId: 'c1' }));
+      await until(() => judge.waiting() === 1, 'the judge is asked');
+      judge.fail(new Error('400 model not found'));
+      await until(() => !change, 'the listener changed the rule');
+      await sleep(20);
+    });
+    assert.strictEqual(answeringNotices(messages).length, 0);
+    gate.dispose();
+  });
+
+  it("J12e: a host whose readersOf throws still gets the failing batch delivered", async () => {
+    const judge = scriptedJudge();
+    const { gate, wakes } = makeGate(writeConfig('j12e.json', JUDGED), { judge: judge.fn, readersOf: () => { throw new Error('no registry'); } });
+    await quietly(async () => {
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient');
+      await until(() => wakes.length === 3, 'each failed batch wakes the agent');
+    });
     gate.dispose();
   });
 
