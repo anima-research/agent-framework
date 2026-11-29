@@ -183,6 +183,7 @@ function world(opts: { subconscious?: boolean; branches?: boolean; forks?: boole
 }
 
 const bodies = (invocation: ReaderInvocation) => invocation.backlog.map((m) => textOf(m.content));
+const UNREAD_CANCEL = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 const UNREAD = "Nothing was tuned out: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 
 describe('reader forks and the messages a tune-out holds', () => {
@@ -258,6 +259,26 @@ describe('reader forks and the messages a tune-out holds', () => {
     errors.mock.resetCalls();
     assert.deepEqual(w.coordinator.enter(SERVER, OTHER, { cadenceSeconds: 3600 }, 'agent-tool'), { ok: false, error: UNREAD });
     assert.deepEqual(w.coordinator.enterAllExcept({ serverId: SERVER, channelId: OTHER }, { durationSeconds: 3600 }, 'agent-tool'), { ok: false, error: UNREAD });
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("while the channel decisions are unread after a move, no tune-out acts: a cancel of a channel or of all but one is refused and speech has no focus, until the next read brings them back (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    assert.ok(w.coordinator.enterAllExcept({ serverId: SERVER, channelId: 'disc:guild:work' }, { durationSeconds: 600 }, 'agent-tool').ok, 'premise: the hold');
+    assert.equal(w.coordinator.focusChannel()?.channelId, 'disc:guild:work', 'premise: its focus');
+    w.moveTo('clean', undefined, true);
+    errors.mock.resetCalls();
+    assert.deepEqual(w.coordinator.cancel(SERVER, NOISY, 'agent-tool', 'agent request'), { ok: false, error: UNREAD_CANCEL });
+    assert.deepEqual(w.coordinator.cancelAllExcept('agent-tool', 'agent request'), { ok: false, error: UNREAD_CANCEL });
+    assert.equal(w.coordinator.focusChannel(), null, 'no focus');
+    w.coordinator.branchMoved(true, w.coordinator.heldEpochs());
+    w.followed();
+    assert.equal(w.coordinator.focusChannel()?.channelId, 'disc:guild:work', 'the focus comes back with the read');
+    assert.equal(w.coordinator.holdFor(SERVER, NOISY)?.epochId, EPOCH, 'and so does the hold');
     assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
     w.coordinator.stop();
   });

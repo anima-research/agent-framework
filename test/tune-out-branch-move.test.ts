@@ -673,6 +673,44 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
     });
   }
 
+  it("a cancel that waited for the move's writes doesn't run while the channel logs are unread, and the next read settles it by the branch's holds", async () => {
+    const f = await withSub();
+    const error = mock.method(console, 'error', () => {});
+    try {
+      await registerOpen(f, 'work', 'noisy');
+      const before = write(f, 'before the tune-out');
+      enter(f, 'noisy');
+      write(f, 'after the tune-out');
+      const registry = registryOf(f);
+      const coordinator = coordinatorOf(f) as Coordinator & { cancel(serverId: string, channelId: string, source: string, reason: string): { ok: boolean; deferred?: true } };
+      const fw = f.framework as unknown as { followBranchMove(...a: unknown[]): Promise<unknown> };
+      const follow = fw.followBranchMove.bind(fw);
+      const read = registry.store.getStateJson.bind(registry.store);
+      let asked: { ok: boolean; deferred?: true } | undefined;
+      fw.followBranchMove = async (...a: unknown[]) => {
+        asked = coordinator.cancel('editor', 'noisy', 'agent-tool', 'agent request');
+        registry.store.getStateJson = (id: string) => {
+          if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+          return read(id);
+        };
+        return follow(...a);
+      };
+      try {
+        await moves(f).rollbackToMessage('agent', { messageId: before });
+      } finally { fw.followBranchMove = follow; registry.store.getStateJson = read; }
+      assert.deepEqual(asked, { ok: true, deferred: true }, "premise: the cancel waited for the move's writes");
+
+      coordinator.runDeferredCancels();
+      assert.ok(coordinator.deferredCancels.has(key('noisy')), 'it still waits');
+      assert.ok(registry.getTuneOutState('editor', 'noisy') !== null, 'and nothing was written for it');
+
+      await moves(f).switchBranch(branchNow(f));
+      coordinator.runDeferredCancels();
+      assert.equal(coordinator.deferredCancels.has(key('noisy')), false, 'the read settles it');
+      assert.equal(registry.getTuneOutState('editor', 'noisy'), null, 'by the branch, which holds nothing');
+    } finally { error.mock.restore(); await f.close(); }
+  });
+
   it("after a move whose channel logs couldn't be read, a switch to the branch the store is on reads them, and the channels and holds follow", async () => {
     const f = await withSub();
     const error = mock.method(console, 'error', () => {});
