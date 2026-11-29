@@ -8351,6 +8351,10 @@ export class AgentFramework {
     // delay that isn't a number, or is 0 or less, waits none.
     let remaining = ms > 0 ? ms : 0;
     if (!(remaining > 0)) return;
+    // A removal made before the wait began (from the error policy's own call,
+    // say) found no waker to call, so the wait doesn't begin. A removal during
+    // the wait wakes it (releaseAgentRuntime).
+    if (this.agents.get(agent.name) !== agent) return;
     const since = Date.now();
     const until = since + remaining;
     // What healthSnapshot() and inference:waiting say of the wait: the try it
@@ -8372,7 +8376,10 @@ export class AgentFramework {
     const wakers = this.retryWaitWakers;
     wakers.add(wake);
     checkWindow.wake = () => { ended = true; wake(); };
-    const over = (): boolean => !(remaining > 0) || ended || this.providerAdmissionClosed;
+    // An abandon's mark ends the wait too: an abandon wakes a wait that has
+    // begun, and one made before the wait began (from the error policy's own
+    // call, say) found no waker to call.
+    const over = (): boolean => !(remaining > 0) || ended || checkWindow.abandoned || this.providerAdmissionClosed;
     const every = this.waitingTraceEveryMs;
     let sinceSaid = Number.POSITIVE_INFINITY;
     try {
@@ -13689,6 +13696,11 @@ export class AgentFramework {
     // agent's wakes), and neither wake goes to a name that's gone.
     this.eventGate?.agentGone(name);
     this.agents.delete(name);
+    // A turn of the agent's that waits to retry reaches its check now, and
+    // not when the policy's delay runs out (a delay can have no end): the
+    // check finds the agent gone and ends the turn, which gives back its
+    // admission.
+    this.checkAhead.get(agent)?.wake?.();
     this.forgetSkipReplyHolds(name);
     this.forgetPresentation(agent);
     this.agentConfigs.delete(name);
@@ -14648,6 +14660,8 @@ export class AgentFramework {
         // deregistered, so disposal must release EventGate liveness itself.
         this.eventGate?.onInferenceEnded(agent.name);
         this.agents.delete(agent.name);
+        // As at a removal (releaseAgentRuntime): a wait to retry ends now.
+        this.checkAhead.get(agent)?.wake?.();
         this.forgetSkipReplyHolds(agent.name);
         this.forgetPresentation(agent);
         this.deadlineCuts.delete(agent.name);
@@ -28212,6 +28226,13 @@ export class AgentFramework {
             this.releasePrimaryProviderGate(agent.name);
             return;
           }
+          // An agent removed or replaced during the park starts nothing: its
+          // start would read the name's incarnation now, which a successor's
+          // may be, and its events would go out under that successor's name.
+          if (this.agents.get(agent.name) !== agent) {
+            this.releasePrimaryProviderGate(agent.name);
+            return;
+          }
           // The scheduler's turn-alive test passed BEFORE the park; the wait
           // is the one gap in which another turn-alive holder can take the
           // agent (puppetToolCall's reservation, #145). Never replace its
@@ -29577,10 +29598,18 @@ export class AgentFramework {
           await retryAfterWait(checkWindow);
           return false;
         }
-        const retryWindow: CheckWindow = { abandoned: false };
+        // An abandon that marked the start's window before the wait (from the
+        // error policy's own call) goes with the turn into the task's window.
+        const retryWindow: CheckWindow = { abandoned: checkWindow.abandoned };
         this.checkAhead.set(agent, retryWindow);
+        // The task is tracked before its body runs: the wait's first trace
+        // goes out before its first await, and a listener can read the
+        // retries then, or call runUntilIdle().
+        let begin!: () => void;
+        const begun = new Promise<void>((resolve) => { begin = resolve; });
         let task!: Promise<void>;
         task = (async () => {
+          await begun;
           try {
             try {
               await retryAfterWait(retryWindow);
@@ -29605,6 +29634,7 @@ export class AgentFramework {
           }
         })();
         this.activeStartRetries.set(task, agent.name);
+        begin();
         return true;
       } else {
         if (released) delete (released.turn as MarkedRequest)[RELEASED_ROUTING];
