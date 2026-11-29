@@ -69,7 +69,7 @@ to fall back to, and a `sleep` posts no announcement. A module's own send
 tool that keeps a reply context of its own, such as the in-process Discord
 module's `discord--reply`, isn't governed by the lock (see below). It can still answer an
 incoming message: servers are told which message woke it, and a refusal
-reaction marks that one.
+reaction marks that one unless a host owns refusals.
 
 ## The starting destination
 

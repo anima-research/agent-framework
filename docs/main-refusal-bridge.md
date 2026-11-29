@@ -68,8 +68,9 @@ reset/settlement/terminal traces; later host work never looks up a newer target.
 ## Failure semantics
 
 A host owner's failure is logged and contained. It neither falls back to legacy
-reactions nor requests inference. The existing `ops:alert` of kind `refusal`
-starts at streak two, independently of this handoff. Hosts own their effect and
-deduplication policies; this API promises neither exactly-once effects nor
-durable cross-process/cross-host deduplication.
+reactions nor requests inference. The agent's refused-turn note and the refusal
+streak (which emits an `ops:alert` of kind `refusal` starting at streak two)
+continue under host ownership. An owner must keep its own markers out of agents'
+context. Hosts own their effect and deduplication policies; this API promises
+neither exactly-once effects nor durable cross-process/cross-host deduplication.
 Disposing restores legacy ownership but cannot retract an already issued effect.

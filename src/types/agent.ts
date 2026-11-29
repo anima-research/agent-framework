@@ -753,7 +753,9 @@ export interface InferenceRequest {
    *  A start merged from wakes that don't all answer the same message, in
    *  the same channel, answers none:
    *  wakes for two messages, or a message's wake merged with one that
-   *  answers no message, such as a timer's or a reaction's. */
+   *  answers no message, such as a timer's or a reaction's. A merged start
+   *  released from a provider hold can recover its original answer even if
+   *  another wake folded into it during the hold would have made it ambiguous. */
   answersMessageId?: string;
   /** Host-owned: this wake's sole cause is these rows, a batched wake's
    *  writes (WakeProvenance.writes): the message of its own of each event
