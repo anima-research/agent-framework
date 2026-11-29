@@ -7,6 +7,7 @@ import type { TuneOutParams } from '../src/mcpl/channel-registry.js';
 import { SUB, internals, incoming, registerOpen, enter, stored, find, held, inWindow, textOf, type Fixture } from './helpers/admission.js';
 
 type Coordinator = {
+  holdFor(serverId: string, channelId: string): { epochId: string } | null;
   cadenceTimers: Map<string, unknown>;
   expiryTimers: Map<string, unknown>;
   pendingWakes: Map<string, unknown>;
@@ -579,7 +580,7 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
   });
 
   for (const log of ['mcpl/channel-lifecycle', 'mcpl/channel-label-history']) {
-    it(`a channel log that can't be read at the move (${log}) leaves the channels and their holds as they were and says so, and the move goes on`, async () => {
+    it(`a channel log that can't be read at the move (${log}) leaves the channels as they were and holds nothing, says so, and the move goes on`, async () => {
       const f = await withSub();
       const error = mock.method(console, 'error', () => {});
       try {
@@ -601,15 +602,17 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
 
         assert.ok(!stored(f).some((m) => textOf(m).includes('cut by the rollback')), "the agent's context followed the move");
         const said = error.mock.calls.map((c) => String(c.arguments[0]));
-        assert.ok(said.some((s) => s.includes('the channel decisions of the branch moved to could not be read')), 'the read failure is told');
+        assert.ok(said.some((s) => s.includes('the channel decisions of the branch moved to could not be read, so the channels keep what they had, and no tune-out holds a message,')), 'the read failure is told');
         assert.ok(!said.some((s) => s.includes('following a branch move failed')), 'and the move went on past it');
         assert.equal(registry.getDesiredState('editor', 'noisy'), 'tuned-out', 'the channels kept what they had');
-        assert.equal(coordinator.cadenceTimers.get(key('noisy')), cadence, 'and so did the hold');
+        assert.ok(cadence !== undefined, 'premise: the hold had its cadence');
+        assert.equal(coordinator.holdFor('editor', 'noisy'), null, 'nothing holds');
+        assert.equal(coordinator.cadenceTimers.has(key('noisy')), false, "and the hold's timer stopped");
       } finally { error.mock.restore(); await f.close(); }
     });
   }
 
-  it("an all-except record the move can't follow, its channel log unreadable, keeps the hold and its timers as they were", async () => {
+  it("an all-except record the move can't follow, its channel log unreadable, stays in memory, and holds nothing with its timers stopped", async () => {
     const f = await withSub();
     const error = mock.method(console, 'error', () => {});
     try {
@@ -630,10 +633,45 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
         await moves(f).rollbackToMessage('agent', { messageId: before });
       } finally { registry.store.getStateJson = read; }
 
-      assert.equal(coordinator.getAllExcept()?.params.epochId, epochId, 'the hold stays');
-      assert.equal(coordinator.cadenceTimers.get(SCOPE), cadence, 'and so does its timer');
+      assert.ok(cadence !== undefined, 'premise: the hold had its cadence');
+      assert.equal(coordinator.getAllExcept()?.params.epochId, epochId, 'the record stays');
+      assert.equal(coordinator.holdFor('editor', 'noisy'), null, 'and holds nothing');
+      assert.equal(coordinator.cadenceTimers.has(SCOPE), false, 'its timer stopped');
     } finally { error.mock.restore(); await f.close(); }
   });
+
+  for (const lane of ['channels/incoming', 'push/event'] as const) {
+    it(`a move whose channel logs can't be read lifts a message (${lane}) it kept held as it arrived, and admits the next one unheld`, async () => {
+      const f = await withSub();
+      const error = mock.method(console, 'error', () => {});
+      try {
+        await registerOpen(f, 'work', 'noisy');
+        const before = write(f, 'before the tune-out');
+        f.present();
+        enter(f, 'noisy');
+        const epochId = registryOf(f).getTuneOutState('editor', 'noisy')!.params.epochId;
+        write(f, 'after the tune-out');
+        const registry = registryOf(f);
+        const read = registry.store.getStateJson.bind(registry.store);
+        try {
+          const { keptMark } = await arriveDuringMove(f, 'noisy', 'arrived during the move', () => moves(f).rollbackToMessage('agent', { messageId: before }), () => {
+            registry.store.getStateJson = (id: string) => {
+              if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+              return read(id);
+            };
+          }, lane);
+          assert.equal(keptMark, epochId, "premise: held under the branch left's tune-out as it arrived");
+        } finally { registry.store.getStateJson = read; }
+        assert.equal(registry.getDesiredState('editor', 'noisy'), 'tuned-out', 'premise: the channels kept what they had');
+
+        assert.equal(held(find(f, 'arrived during the move')), false, 'stored unheld');
+        await arrive(f, 'noisy', 'm-noisy-after', 'after the failed read');
+        assert.equal(held(find(f, 'after the failed read')), false, 'the next one is admitted unheld');
+        f.present();
+        assert.ok(inWindow(f, 'arrived during the move') && inWindow(f, 'after the failed read'), "both in the resident's window");
+      } finally { error.mock.restore(); await f.close(); }
+    });
+  }
 
   it("after a move whose channel logs couldn't be read, a switch to the branch the store is on reads them, and the channels and holds follow", async () => {
     const f = await withSub();
