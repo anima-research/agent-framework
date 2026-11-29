@@ -481,12 +481,14 @@ export interface ModuleContext {
    * applies it on the branch that the store is on then. An edit waits in
    * the same way while the delivery agent's context manager refuses its
    * work, and the recovery applies it. A malformed edit throws at once, and
-   * so does an edit of a row that the store doesn't hold. The release skips
-   * an edit of a row that the move cut away. If the move failed, the edit
-   * waits for the recovery instead. If the store refuses the edit at the
-   * release because the move left its context manager uninitialized, the
-   * edit waits for the recovery too. If the store throws for another
-   * reason, a `store-held-lost` alert tells the operator.
+   * so does an edit of a row that the store doesn't hold, or of a shard.
+   * The release skips an edit of a row that the branch it lands on doesn't
+   * hold, such as a row after a rollback's target. The branch that the move
+   * left keeps that row as it was, as it does for an edit made after the
+   * move. Where the move leaves the context manager refusing its work, the
+   * release keeps the edit for the recovery instead. If the store throws
+   * for another reason at the release, a `store-held-lost` alert tells the
+   * operator.
    */
   editMessage(id: MessageId, content: ContentBlock[]): void;
 
@@ -496,7 +498,8 @@ export interface ModuleContext {
    * handle a release before #291 answered for a write it held, and removes
    * the row that write landed as.
    *
-   * A removal waits, and throws at once, as an edit does (editMessage).
+   * A removal waits as an edit does (editMessage), and throws at once for
+   * a row that the store doesn't hold.
    */
   removeMessage(id: MessageId): void;
 
@@ -546,9 +549,9 @@ export interface ModuleContext {
    * naming the registered ones, so a typo is heard rather than read as an
    * empty window.
    *
-   * While edits and removals for the agent that it reads wait in memory
-   * (editMessage), the rows show them, as getMessage does. The count leaves
-   * out the rows that a removal takes.
+   * While edits and removals wait in memory (editMessage), the rows show
+   * them where they would reach the store that the query reads, as
+   * getMessage does. The count leaves out the rows that a removal takes.
    */
   queryMessages(filter: MessageQuery, opts?: { forAgent?: string }): MessageQueryResult;
 

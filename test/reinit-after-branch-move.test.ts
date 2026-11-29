@@ -2047,7 +2047,7 @@ describe('conversation forks and a branch move', () => {
       const row = primary.getAllMessages().find((m) => m.content.some((b) => matches((b as { text?: string }).text ?? '', 'A MODULE WRITE DURING THE MOVE')))!;
       assert.deepEqual(added.filter((t) => t.messageId === row.id).map((t) => t.source), ['surgery-release'], JSON.stringify(added));
       assert.ok(!logged.some((line) => line.includes('is not a registered agent')), `nothing replayed for the disposed fork: ${logged.join('\n')}`);
-      assert.ok(logged.some((line) => line.includes('2 write(s) kept in memory for a-late-g1, which has ended, are dropped')), logged.join('\n'));
+      assert.ok(logged.some((line) => line.includes('2 writes kept in memory for a-late-g1, which has ended, are dropped')), logged.join('\n'));
     });
   });
 
@@ -2100,7 +2100,7 @@ describe('conversation forks and a branch move', () => {
       const texts = storedTexts(framework.getAgent('a')!.getContextManager());
       assert.equal(count(texts, 'KEPT FOR THE EARLY FORK'), 1, `the primary has the module's write, once: ${JSON.stringify(texts)}`);
       assert.equal(count(texts, 'A MESSAGE WHILE IT REFUSES'), 0, 'not the channel message');
-      assert.ok(logged.some((line) => line.includes('1 write(s) kept in memory for a-early-g1, which has ended, is dropped')), logged.join('\n'));
+      assert.ok(logged.some((line) => line.includes('1 write kept in memory for a-early-g1, which has ended, is dropped')), logged.join('\n'));
       assert.equal(framework.getHostModeStatus().deferredWrites, 0);
     });
   });

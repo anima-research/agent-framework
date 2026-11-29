@@ -172,7 +172,7 @@ describe("a module's edits and removals while the store is held", () => {
     assert.deepEqual(texts(), ['m1', 'm2']);
   });
 
-  it('an edit and a removal of rows that the rollback cuts are skipped at the release, with no alert', async () => {
+  it("an edit and a removal of rows after the rollback's target are skipped at the release, with no alert, and the branch the rollback left keeps those rows as they were", async () => {
     const { inHold, open, rollback } = gatedRollback();
     await inHold;
     ctx().editMessage(ids[3]!, text('m4 edited'));
@@ -180,15 +180,18 @@ describe("a module's edits and removals while the store is held", () => {
     const logged: string[] = [];
     const quiet = console.error;
     console.error = (...args: unknown[]) => { logged.push(args.map(String).join(' ')); };
+    let result!: Awaited<typeof rollback>;
     try {
       open();
-      await rollback;
+      result = await rollback;
     } finally {
       console.error = quiet;
     }
     assert.deepEqual(texts(), ['m1', 'm2', 'm3']);
     assert.deepEqual(lostAlerts(), []);
     assert.equal(logged.filter((line) => line.includes('found no such row on the branch the move landed on')).length, 2);
+    await cm().switchBranch(result.sourceBranch);
+    assert.deepEqual(texts(), ['m1', 'm2', 'm3', 'm4', 'm5']);
   });
 
   it('a malformed edit during the hold throws at once, and nothing waits for the release', async () => {
@@ -328,7 +331,15 @@ describe("a module's edits and removals while the store is held", () => {
     const queried = ctx().queryMessages({});
     assert.equal(queried.totalCount, counted - 1, "a module's query counts the removed row out");
     assert.deepEqual(queried.messages.map((m) => (m.content[0] as { text: string }).text), ['m1 edited', 'm3', 'm4', 'm5']);
-    await framework.switchBranch('main');
+    const logged: string[] = [];
+    const quiet = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args.map(String).join(' ')); };
+    try {
+      await framework.switchBranch('main');
+    } finally {
+      console.error = quiet;
+    }
+    assert(logged.some((line) => line.includes('so the 3 edits or removals kept in memory for it while it refused its work go to')), logged.join('\n'));
     assert.deepEqual(texts(), ['m1 edited', 'm3', 'm4', 'm5']);
   });
 
@@ -379,7 +390,7 @@ describe("a module's edits and removals while the store is held", () => {
     assert.deepEqual(alerts[0]!.data?.kinds, { 'edit of a stored row': 1 });
   });
 
-  it("a write and a change that both throw at the release each reach the webhook, and the change's alert names its row and what to do", async () => {
+  it("a write and a change that both throw at the release each reach the webhook, and the change's alert names its row ahead of a long error", async () => {
     const { inHold, open, rollback } = gatedRollback();
     await inHold;
     ctx().addMessage('user', text('added during the hold'));
@@ -391,7 +402,7 @@ describe("a module's edits and removals while the store is held", () => {
       store.addMessage = addMessage;
       throw new Error('injected write failure');
     };
-    store.editMessage = () => { store.editMessage = editMessage; throw new Error('injected store failure'); };
+    store.editMessage = () => { store.editMessage = editMessage; throw new Error(`injected store failure ${'x'.repeat(600)}`); };
     const posts: string[] = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
@@ -415,8 +426,10 @@ describe("a module's edits and removals while the store is held", () => {
     assert.equal(lost.length, 2, 'neither alert waits out the cooldown of the other');
     assert(lost.some((post) => post.includes('injected write failure')));
     const change = lost.find((post) => post.includes('injected store failure'));
-    assert(change?.includes(`an edit of ${ids[0]}`), 'the alert names the row');
-    assert(change?.includes('Read that row, and make again a change that didn\'t take effect.'));
+    assert(change?.includes(`an edit of ${ids[0]}`), 'the webhook keeps the row');
+    assert(!change?.includes('make again'), 'no repair it can\'t back');
+    const traced = lostAlerts().find((alert) => (alert as { message?: string }).message?.includes('injected store failure')) as { data?: { rows?: unknown } } | undefined;
+    assert.deepEqual(traced?.data?.rows, [{ kind: 'edit', id: ids[0] }]);
   });
 
   it("a change that the release finds its manager refusing waits for the agent's recovery, which applies it", async () => {
@@ -500,7 +513,7 @@ describe("a module's edits and removals while the store is held", () => {
     assert.deepEqual(texts(), ['m1 edited', 'm2', 'm3', 'added during the hold']);
   });
 
-  it("a lookup during a hold of an external id whose new write waits keeps no entry for the row that the move cuts", async () => {
+  it("a lookup during a hold of an external id whose new write waits keeps no entry for the row after the rollback's target", async () => {
     const old = ctx().addMessage('user', text('m6'), { external: { source: 'chat', id: 'e' } });
     const { inHold, open, rollback } = gatedRollback();
     await inHold;
@@ -531,5 +544,100 @@ describe("a module's edits and removals while the store is held", () => {
     assert(!texts().includes('m6'), 'the release removes the row');
     assert.equal(ctx().findMessageByExternalId('chat', 'e6'), null);
     assert.deepEqual(entries(), [], 'the first lookup after the release drops the entry');
+  });
+
+  it("an edit of a shard during a hold is refused at once, as the store refuses it without a hold", async () => {
+    type ShardStore = { messageStore: { append: (p: string, c: unknown[], m?: unknown, cb?: unknown, extra?: unknown) => { id: string } } };
+    const shard = (cm() as unknown as ShardStore).messageStore.append('user', [{ type: 'text', text: 's0' }], {}, undefined, { bodyGroupId: 'g', shardIndex: 0 }).id as MessageId;
+    let refused = '';
+    try {
+      ctx().editMessage(shard, text('s0 edited'));
+    } catch (error) {
+      refused = (error as Error).message;
+    }
+    assert.match(refused, /^Cannot edit shard /, "premise: the store refuses an edit of a shard");
+    const { inHold, open, move } = gatedSwitch();
+    await inHold;
+    assert.throws(() => ctx().editMessage(shard, text('s0 edited')), (error: Error) => error.message === refused);
+    assert.equal(framework.getHostModeStatus().deferredWrites, 0, 'nothing is kept');
+    assert.equal((ctx().getMessage(shard)!.content[0] as { text: string }).text, 's0');
+    open();
+    await move;
+    assert.equal(lostAlerts().length, 0);
+  });
+
+  it("a resident that shares the delivery agent's slot reads the changes that wait as it reads them once they're stored", async () => {
+    await framework.stop();
+    mutator = new Mutator();
+    framework = await AgentFramework.create({
+      storePath: join(dir, 'shared-slot'),
+      membrane: new MockMembrane().asMembrane(),
+      agents: ['scout', 'helper'].map((name) => ({ name, model: 'test-model', systemPrompt: `You are ${name}.` })),
+      modules: [mutator],
+    });
+    ids = ['m1', 'm2', 'm3'].map((m) => cm().addMessage('user', text(m), {}));
+    const helperReads = () => {
+      const { messages, totalCount } = ctx().queryMessages({}, { forAgent: 'helper' });
+      return { texts: messages.map((row) => (row.content[0] as { text: string }).text), totalCount };
+    };
+    const { inHold, open, move } = gatedSwitch();
+    await inHold;
+    ctx().editMessage(ids[0]!, text('m1 edited'));
+    ctx().removeMessage(ids[1]!);
+    const held = helperReads();
+    open();
+    await move;
+    assert.deepEqual(helperReads(), { texts: ['m1 edited', 'm3'], totalCount: 2 }, 'premise: the stored changes show in the helper\'s reads');
+    assert.deepEqual(held, helperReads());
+  });
+
+  it("the recovery wait's first line and the stop's alert name a kept edit as an edit, not as a write", async () => {
+    await refuseWork();
+    const logged: string[] = [];
+    const quiet = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args.map(String).join(' ')); };
+    try {
+      ctx().editMessage(ids[0]!, text('m1 edited'));
+      assert.equal(framework.getHostModeStatus().deferredWrites, 1, 'premise: the edit waits for the recovery');
+      await framework.stop();
+    } finally {
+      console.error = quiet;
+    }
+    assert(logged.some((line) => line.includes('its context manager refuses its work, so this edit for it,')), logged.join('\n'));
+    const alert = lostAlerts().at(-1) as { message?: string; data?: { rows?: unknown } } | undefined;
+    assert(alert?.message?.startsWith(`1 edit or removal for scout kept in memory is not stored by this stop: an edit of ${ids[0]} (`), alert?.message);
+    assert.deepEqual(alert?.data?.rows, [{ kind: 'edit', id: ids[0] }]);
+  });
+
+  it("the long hold's alert counts a module's changes that wait apart from its writes", async () => {
+    const { inHold, open, rollback } = gatedRollback();
+    await inHold;
+    ctx().editMessage(ids[0]!, text('m1 edited'));
+    ctx().addMessage('user', text('added during the hold'));
+    (framework as unknown as { reportLongHold: (hold: { verb: string; agentName: string; since: number }) => void })
+      .reportLongHold({ verb: 'rollback', agentName: 'scout', since: Date.now() - 61_000 });
+    const alert = traces.filter((t) => t.type === 'ops:alert' && t.kind === 'store-held-long').at(-1) as { message?: string; data?: { queued?: number; changes?: number } } | undefined;
+    assert(alert?.message?.includes('its writes and changes wait in memory (1 write and 1 edit or removal now)'), alert?.message);
+    assert(alert?.message?.includes('the writes and changes the hold keeps are lost'), alert?.message);
+    assert.equal(alert?.data?.queued, 2);
+    assert.equal(alert?.data?.changes, 1);
+    open();
+    await rollback;
+  });
+
+  it("the list of a hold's kept writes that a tune-out reads leaves a module's changes out", async () => {
+    type Hooks = { getSurgeryHeldMessages?: () => Array<{ content: ContentBlock[] }> };
+    const internals = framework as unknown as { channelRegistry: unknown; makeTuneOutCoordinator: (options: { announce?: boolean }) => { hooks: Hooks } };
+    internals.channelRegistry = {};
+    const { hooks } = internals.makeTuneOutCoordinator({ announce: false });
+    internals.channelRegistry = null;
+    const { inHold, open, rollback } = gatedRollback();
+    await inHold;
+    ctx().editMessage(ids[0]!, text('m1 edited'));
+    ctx().addMessage('user', text('added during the hold'));
+    ctx().removeMessage(ids[1]!);
+    assert.deepEqual(hooks.getSurgeryHeldMessages!().map((write) => (write.content[0] as { text: string }).text), ['added during the hold']);
+    open();
+    await rollback;
   });
 });

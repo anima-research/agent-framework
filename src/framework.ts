@@ -3848,18 +3848,19 @@ export function longHoldAlert(hold: {
   agentName: string;
   heldSeconds: number;
   queued: number;
+  changes?: number;
   reinitializing?: string;
   waitingForMaintenance: boolean;
 }): ReinitAlertText {
-  const { move, agentName, heldSeconds, queued, reinitializing, waitingForMaintenance } = hold;
+  const { move, agentName, heldSeconds, queued, changes = 0, reinitializing, waitingForMaintenance } = hold;
   // #291: the hold keeps its writes in memory (surgeryHeldWrites), and its
   // release stores them; no queue persists them, nor the writes kept for an
   // agent whose manager refuses its work (heldForRecovery).
   // The opening is what the ops webhook keeps whole (opsWebhookText), so
   // where the mail goes is said after it.
-  const opening = `The ${move} has held the store for ${heldSeconds} s, so no turn starts and its writes wait in ` +
-    `memory (${queued === 1 ? '1 write' : `${queued} writes`} now). A restart ends the ${move}, the ` +
-    'conversation agents and the runs, and re-initializes the configured agents; the writes the hold keeps are lost, ' +
+  const opening = `The ${move} has held the store for ${heldSeconds} s, so no turn starts and its writes ` +
+    `${changes > 0 ? 'and changes ' : ''}wait in memory (${countsNamed(queued - changes, changes)} now). A restart ends the ${move}, the ` +
+    `conversation agents and the runs, and re-initializes the configured agents; the writes ${changes > 0 ? 'and changes ' : ''}the hold keeps are lost, ` +
     'as are those kept for a manager refusing its work, except mail.';
   const on = reinitializing !== undefined
     ? `, and is re-initializing ${reinitializing}'s context manager now`
@@ -4365,11 +4366,41 @@ function passesToPrimary(metadata: unknown): boolean {
     channelNoticePassOn(metadata) !== null || isPrimaryIfUnread(metadata);
 }
 
-/** Whether a write was refused by context-manager's initialization fence:
- *  its manager's last strategy initialization failed (a re-initialization
- *  after a branch move, reinitializeManagers), so it refuses every write
- *  until one succeeds. Only that refusal: any other error a write meets is
- *  the writer's to hear. */
+function countsNamed(writes: number, changes: number): string {
+  return [
+    ...(writes > 0 || changes === 0 ? [writes === 1 ? '1 write' : `${writes} writes`] : []),
+    ...(changes > 0 ? [changes === 1 ? '1 edit or removal' : `${changes} edits or removals`] : []),
+  ].join(' and ');
+}
+
+function keptEntriesNamed(entries: readonly HeldEntry[]): string {
+  const changes = entries.filter((entry) => 'mutation' in entry).length;
+  return countsNamed(entries.length - changes, changes);
+}
+
+function changedRowsNamed(mutations: readonly HeldMutation[]): string {
+  const rows = mutations.map(({ mutation }) => `${mutation.kind === 'edit' ? 'an edit' : 'a removal'} of ${mutation.id}`);
+  const shown = rows.slice(0, HELD_MUTATION_ROWS_SHOWN);
+  return `${shown.join(', ')}${rows.length > shown.length ? `, and ${rows.length - shown.length} more` : ''}`;
+}
+
+function changedRows(mutations: readonly HeldMutation[]): Array<{ kind: 'edit' | 'remove'; id: MessageId }> {
+  return mutations.map(({ mutation }) => ({ kind: mutation.kind, id: mutation.id }));
+}
+
+/** The store's refusal of an edit of a shard (context-manager's
+ *  `MessageStore.edit`), which it gives whatever the new content is: an
+ *  edit kept in memory gives it at once, as the store would. */
+function shardEditRefused(id: MessageId, bodyGroupId: string): Error {
+  return new Error(`Cannot edit shard ${id}: it is part of bodyGroup ${bodyGroupId}. ` +
+    'Sharded messages are immutable — remove the whole bodyGroup and re-append instead.');
+}
+
+/** Whether a write, an edit or a removal was refused by context-manager's
+ *  initialization fence: its manager's last strategy initialization failed
+ *  (a re-initialization after a branch move, reinitializeManagers), so it
+ *  refuses each of them until one succeeds. Only that refusal: any other
+ *  error one of them meets is its maker's to hear. */
 function refusesUntilReinitialized(error: unknown): boolean {
   return error instanceof Error && /^ContextManager\.(addMessage|editMessage|removeMessages?) requires successful strategy initialization\b/.test(error.message);
 }
@@ -17542,8 +17573,8 @@ export class AgentFramework {
         continue;
       }
       console.error(
-        `[surgery] agent=${agentName}: its context manager is re-initialized, so the ${writes.length} write(s) kept in ` +
-        "memory for it while it refused its work go to the move's release, ahead of the writes its hold keeps",
+        `[surgery] agent=${agentName}: its context manager is re-initialized, so the ${keptEntriesNamed(writes)} kept in ` +
+        "memory for it while it refused its work go to the move's release, ahead of what its hold keeps",
       );
       appendAll(recovered, writes);
     }
@@ -17571,7 +17602,7 @@ export class AgentFramework {
     }
     this.heldForRecovery.set(agentName, [write]);
     console.error(
-      `[surgery] agent=${agentName}: its context manager refuses its work, so this write for it, and each one after it, ` +
+      `[surgery] agent=${agentName}: its context manager refuses its work, so this ${'mutation' in write ? (write.mutation.kind === 'edit' ? 'edit' : 'removal') : 'write'} for it, and each one after it, ` +
       'waits in memory until a branch move (switchBranch, rollback or suppression) re-initializes it and stores them ' +
       '(a restart loses them, except mail, which stays held in the registry)' +
       (refusal === undefined ? '' : `: ${errorMessage(refusal)}`),
@@ -17642,12 +17673,17 @@ export class AgentFramework {
           ? [`${hold.length} a ${verb}'s hold still keeps, its operation having outlived stop()'s wait, which are stored only if it releases before the process exits`]
           : []),
       ];
-      const message = `${writes.length === 1 ? '1 write' : `${writes.length} writes`} for ${agentName} kept in memory ` +
-        `${writes.length === 1 ? 'is' : 'are'} not stored by this stop (${parts.join('; ')}). ${told}`;
+      const changes = writes.filter((write): write is HeldMutation => 'mutation' in write);
+      const message = `${keptEntriesNamed(writes)} for ${agentName} kept in memory ` +
+        `${writes.length === 1 ? 'is' : 'are'} not stored by this stop${changes.length > 0 ? `: ${changedRowsNamed(changes)}` : ''} ` +
+        `(${parts.join('; ')}). ${told}`;
       any = true;
       console.error(`[stop] agent=${agentName}: ${message}`);
       this.opsAlert('store-held-lost', agentName, message, {
-        data: { count: writes.length, keptForRecovery: recovery.length, heldBySurgery: hold.length, kinds, mail },
+        data: {
+          count: writes.length, keptForRecovery: recovery.length, heldBySurgery: hold.length, kinds, mail,
+          ...(changes.length > 0 ? { rows: changedRows(changes) } : {}),
+        },
       });
     }
     return any;
@@ -17744,14 +17780,14 @@ export class AgentFramework {
     }
     const dropped = lost.length;
     if (dropped > 0) {
-      const line = `${dropped} write(s) kept in memory for ${agentName}, which has ended, ${dropped === 1 ? 'is' : 'are'} ` +
+      const line = `${keptEntriesNamed(lost)} kept in memory for ${agentName}, which has ended, ${dropped === 1 ? 'is' : 'are'} ` +
         "dropped, as no agent reads them now: only a notice its reader could act on, or a module's write, goes to " +
         'the primary in its place';
       console.error(`[surgery] ${line}`);
       if (!opts?.counted) {
         try {
           const { kinds, mail } = heldWritesTold(lost);
-          const message = `${dropped === 1 ? '1 write' : `${dropped} writes`} kept in memory for ${agentName}, which has ` +
+          const message = `${keptEntriesNamed(lost)} kept in memory for ${agentName}, which has ` +
             `ended, ${dropped === 1 ? 'was' : 'were'} never stored and ${dropped === 1 ? 'is' : 'are'} dropped: no agent ` +
             `reads ${dropped === 1 ? 'it' : 'them'} now, and only a notice its reader could act on, or a module's write, ` +
             `goes to the primary in its place${passed > 0 ? ` (${passed} went)` : ''}. Kinds: ` +
@@ -17807,18 +17843,20 @@ export class AgentFramework {
     // The writes the hold keeps in memory (surgeryHeldWrites), which its
     // release stores (#291: no queue holds a write).
     const queued = this.surgeryHeldWrites?.length ?? 0;
+    const changes = this.surgeryHeldWrites?.filter((write) => 'mutation' in write).length ?? 0;
     const reinitializing = hold.reinitializing;
     const waitingForMaintenance = reinitializing === undefined && this.maintenanceRunning();
     this.opsAlert('store-held-long', hold.agentName,
       longHoldAlert({
         move: MOVE_NOUNS[hold.verb] ?? hold.verb, agentName: hold.agentName, heldSeconds: Math.round(heldMs / 1000),
-        queued, reinitializing, waitingForMaintenance,
+        queued, changes, reinitializing, waitingForMaintenance,
       }).message,
       {
         data: {
           verb: hold.verb,
           heldMs,
           queued,
+          ...(changes > 0 ? { changes } : {}),
           ...(reinitializing !== undefined ? { reinitializing } : {}),
           ...(waitingForMaintenance ? { waitingForMaintenance } : {}),
         },
@@ -26054,17 +26092,16 @@ export class AgentFramework {
   private tellHeldMutationsUnapplied(agentName: string, mutations: readonly HeldMutation[], reason: string): void {
     const { kinds, told } = heldWritesTold(mutations);
     const one = mutations.length === 1;
-    const rows = mutations.map(({ mutation }) => `${mutation.kind === 'edit' ? 'an edit' : 'a removal'} of ${mutation.id}`);
-    const shown = rows.slice(0, HELD_MUTATION_ROWS_SHOWN);
-    const message = `${one ? '1 edit or removal' : `${mutations.length} edits and removals`} of stored rows for ${agentName}, ` +
-      `kept in memory until a surgery's release, threw when applied there (${one ? '' : 'the first: '}${reason}). ` +
-      `Whether ${one ? 'it' : 'each'} took effect isn't known: ${shown.join(', ')}` +
-      `${rows.length > shown.length ? `, and ${rows.length - shown.length} more` : ''}. ` +
-      `Read ${one ? 'that row' : 'those rows'}, and make again a change that didn't take effect. ${told}`;
+    const message = `${keptEntriesNamed(mutations)} of stored rows for ${agentName}, kept in memory until a surgery's release, ` +
+      `threw when applied there: ${changedRowsNamed(mutations)}. Whether ${one ? 'it' : 'each'} took effect isn't known. ` +
+      `${one ? 'The error' : 'The first error'}: ${reason}. ${told}`;
     console.error(`[surgery] agent=${agentName}: ${message}`);
     this.opsAlert('store-held-lost', agentName, message, {
       key: 'mutations',
-      data: { count: mutations.length, keptForRecovery: 0, heldBySurgery: mutations.length, kinds, mail: 0, mayBeApplied: mutations.length },
+      data: {
+        count: mutations.length, keptForRecovery: 0, heldBySurgery: mutations.length, kinds, mail: 0, mayBeApplied: mutations.length,
+        rows: changedRows(mutations),
+      },
     });
   }
 
@@ -36258,7 +36295,10 @@ export class AgentFramework {
   private mutateStore(agent: Agent, mutation: HeldMutation['mutation']): void {
     const kept = (): HeldMutation | undefined => {
       const cm = agent.getContextManager();
-      if (!cm.getMessage(this.storedIdOf(cm, mutation.id))) return undefined;
+      const id = this.storedIdOf(cm, mutation.id);
+      const row = cm.getMessage(id);
+      if (!row) return undefined;
+      if (mutation.kind === 'edit' && row.bodyGroupId) throw shardEditRefused(id, row.bodyGroupId);
       return {
         mutation: mutation.kind === 'edit' ? { ...mutation, content: structuredClone(mutation.content) } : mutation,
         heldFor: agent, heldAt: Date.now(), heldOrder: ++this.heldWritesKept,
@@ -36307,8 +36347,11 @@ export class AgentFramework {
   }
 
   private heldMutationsFor(agent: Agent): Map<MessageId, ContentBlock[] | null> | undefined {
+    const slot = this.registry.ownSlotOf(agent.name);
+    const reads = (write: HeldMutation): boolean =>
+      write.heldFor === agent || sameSlot(this.registry.ownSlotOf(write.heldFor.name), slot);
     const mutations = [...(this.surgeryHeldWrites ?? []), ...[...(this.heldForRecovery?.values() ?? [])].flat()]
-      .filter((write): write is HeldMutation => 'mutation' in write && write.heldFor === agent)
+      .filter((write): write is HeldMutation => 'mutation' in write && reads(write))
       .sort((a, b) => a.heldOrder - b.heldOrder);
     if (mutations.length === 0) return undefined;
     const cm = agent.getContextManager();
