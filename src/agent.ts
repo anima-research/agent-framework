@@ -126,7 +126,6 @@ import type {
   ContextManager,
   TokenBudget,
   ContextInjection,
-  CompileProvenance,
   CompileResult,
   HotContextSettingsStatus,
   HotContextSettingsUpdate,
@@ -1645,8 +1644,6 @@ export class Agent {
    */
   private readonly unsentSince = new Map<string, number>();
 
-  private latestRequestRows?: { branch: { readonly id: string; readonly created: number }; rows: ReadonlySet<MessageId>; through: number };
-
   /**
    * A host's hook, called with the messages of each compile built to send
    * (never a dry run), as the compile is recorded: what the request carries,
@@ -1778,7 +1775,6 @@ export class Agent {
       }
     }
     const provenance = result.provenance;
-    this.latestRequestRows = provenance ? this.requestRowsOf(provenance) : undefined;
     // The rows stored before this compile on its branch have been compiled
     // to send, whether the request held them or a fold or the strategy's
     // window took them (the record below says which): the first plan there
@@ -1844,39 +1840,6 @@ export class Agent {
       if (pooled && (!newest || pooled.sequence > newest.sequence)) newest = { contentHash, ...pooled };
     }
     return newest ? { contentHash: newest.contentHash, whole: newest.held.size === newest.parts } : undefined;
-  }
-
-  /**
-   * Where stored row `id` stands with this agent's latest compile built to
-   * send: `'gone'` when the row is no longer in its record, or an undo took
-   * it out of its window; `'left'` when that compile held none of it though
-   * it held a newer row whole, as where compression folded it; else
-   * `'held'`: that compile held it, whole or cut, or held no row newer, or
-   * read another branch, or there is none since the agent started, or the
-   * row is in a slot this agent observes, which it can't read.
-   */
-  rowInLatestRequest(id: MessageId): 'held' | 'left' | 'gone' {
-    const status = this.contextManager.windowStatusOf?.(id);
-    if (status === 'absent' || status === 'undone') return 'gone';
-    const row = this.contextManager.getMessage(id);
-    if (!row && status === undefined) return 'gone';
-    const latest = this.latestRequestRows;
-    const branch = this.contextManager.currentBranchRef();
-    if (!row || !latest || latest.branch.id !== branch.id || latest.branch.created !== branch.created) return 'held';
-    return latest.rows.has(id) || row.sequence > latest.through ? 'held' : 'left';
-  }
-
-  private requestRowsOf(provenance: CompileProvenance): NonNullable<Agent['latestRequestRows']> {
-    const rows = new Set<MessageId>();
-    let through = -1;
-    for (const source of provenance.messages) {
-      if (source.kind !== 'raw') continue;
-      for (const body of source.bodies) {
-        rows.add(body.messageId);
-        through = Math.max(through, body.sequence);
-      }
-    }
-    return { branch: provenance.branch, rows, through };
   }
 
   /**
