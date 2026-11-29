@@ -6666,7 +6666,7 @@ describe('wakes that wait out a quiesce or a provider hold keep apart what the b
   type Wake = {
     agentName: string; reason: string; source: string; timestamp: number; wakeAt?: number; ambient?: true; addressed?: boolean;
     channelId?: string; channelServerId?: string; suppressProse?: boolean; heartbeatTurn?: boolean; systemNotice?: boolean;
-    counterparty?: { authorId: string }; wakeChannels?: Array<{ serverId: string; channelId: string }>;
+    counterparty?: string; wakeChannels?: Array<{ serverId: string; channelId: string }>;
   };
   type Started = { channelId?: string; serverId?: string; silent?: boolean };
   type Internals = {
@@ -6827,19 +6827,19 @@ describe('wakes that wait out a quiesce or a provider hold keep apart what the b
   });
 
   it('a quiesce leaves the turn naming the author that it names with no quiesce', async () => {
-    const parked = await parkedOf([push(t, { ...inRoom, counterparty: { authorId: 'alice' } }), push(t + 1, inRoom)]);
+    const parked = await parkedOf([push(t, { ...inRoom, counterparty: 'alice' }), push(t + 1, inRoom)]);
     assert.equal(parked.length, 2, 'a wake that names its author keeps apart from one that names none');
-    const two = await parkedOf([push(t, { ...inRoom, counterparty: { authorId: 'alice' } }), push(t + 1, { ...inRoom, counterparty: { authorId: 'bob' } })]);
-    assert.deepEqual(two.map((r) => r.counterparty), [{ authorId: 'bob' }], 'two wakes that name their authors fold to the newer');
+    const two = await parkedOf([push(t, { ...inRoom, counterparty: 'alice' }), push(t + 1, { ...inRoom, counterparty: 'bob' })]);
+    assert.deepEqual(two.map((r) => r.counterparty), ['bob'], 'two wakes that name their authors fold to the newer');
     const across = () => [
-      push(t, { ...inRoom, counterparty: { authorId: 'alice' } }),
-      push(t + 1, { ...inGeneral, counterparty: { authorId: 'bob' } }),
+      push(t, { ...inRoom, counterparty: 'alice' }),
+      push(t + 1, { ...inGeneral, counterparty: 'bob' }),
       push(t + 2, inRoom),
     ];
     const unpaused = await authorFrom(across(), false);
-    assert.deepEqual(unpaused, { authorId: 'bob' }, 'premise: with no quiesce, the newest author in the batch');
+    assert.deepEqual(unpaused, 'bob', 'premise: with no quiesce, the newest author in the batch');
     assert.deepEqual(await authorFrom(across(), true), unpaused);
-    const one = () => [push(t, { ...inRoom, counterparty: { authorId: 'alice' } }), push(t + 1, inRoom)];
+    const one = () => [push(t, { ...inRoom, counterparty: 'alice' }), push(t + 1, inRoom)];
     assert.deepEqual(await authorFrom(one(), true), await authorFrom(one(), false));
   });
 

@@ -23513,9 +23513,9 @@ export class AgentFramework {
       // fire at resume. A context-budget restart passes through: it
       // CONTINUES a turn whose token is held (see the deadlock note below),
       // and quiesce's drain is exactly the phase where such a turn must be
-      // allowed to finish. Parked requests are coalesced per reason (newest
-      // kept): heartbeat/gate wakes arrive once per tick and nothing else
-      // bounds a multi-day maintenance window's accumulation.
+      // allowed to finish. Parked requests are coalesced by a key (see the
+      // park below): heartbeat/gate wakes arrive once per tick and nothing
+      // else bounds a multi-day maintenance window's accumulation.
       if (this.quiesced) {
         // An autoContinue continuation doesn't outlast a quiesce: at resume,
         // possibly hours later, "another turn starts now" would be untrue.
@@ -23537,11 +23537,10 @@ export class AgentFramework {
         // a turn alive at the quiesce can finish; everything else parks.
         const passThrough = requests.filter((r) => passesQuiesce(r));
         const parked = requests.filter((r) => !passesQuiesce(r));
-        // Coalesce per (reason, addressed or marker): every channel wake
-        // shares one reason, so keying on reason alone would let an ambient
-        // message parked later evict a DM/mention parked earlier, or a marker
-        // evict a message — and the trigger selection below would then route
-        // the resumed turn into the wrong channel.
+        // Coalesce by what the batch merge and the read check read of a
+        // wake, as the key below says: every channel wake shares one reason,
+        // so keying on reason alone would let a wake parked later evict one
+        // that the turn's selection reads differently.
         const newestByKey = new Map<string, InferenceRequest>();
         for (const request of parked) {
           // A coalesced wake is withdrawable by its subject (RFC-006 §4.2),
@@ -23859,7 +23858,7 @@ export class AgentFramework {
       if (!provReq) {
         for (const r of requests) {
           if (!r.counterparty && !r.wakeChannelId) continue;
-          if (!provReq || (r.wakeAt ?? r.timestamp) >= (provReq.wakeAt ?? provReq.timestamp)) provReq = r;
+          if (!provReq || eventAt(r) >= eventAt(provReq)) provReq = r;
         }
       }
       // A silent tick never suppresses a genuine coalesced wake. If any
