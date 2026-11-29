@@ -283,6 +283,13 @@ interface JudgeRecord {
   failing: number;
 }
 
+interface JudgeNotice {
+  form: 'rule' | 'gate';
+  policyName: string;
+  agents: ReadonlySet<string>;
+  placement: WritePlacement;
+}
+
 /** Token bucket for one (policy, key) pair under a rate_limit behavior. */
 interface RateBucket {
   /** Tokens currently available. */
@@ -2326,11 +2333,14 @@ export class EventGate {
    *  context the turn leaves, which may already answer it. */
   private judgeHeld = new Map<string, { events: PendingEvent[]; judge: JudgeConfig }>();
   private judgeRecords = new Map<string, JudgeRecord>();
+  private readersOfFn: (audience: readonly string[] | undefined) => readonly string[];
+  private rowStandsFn: (agentName: string, messageId: string) => 'held' | 'left' | 'gone';
   private changesJudgedContextFn: ((agentName: string) => boolean) | undefined;
   /** Lifetime count of events dropped from batches waiting on the judge, at
    *  the inference buffer's cap (MAX_INFERENCE_BUFFER per rule). */
   private droppedJudgeEvents = 0;
-  private judgeNotices: Array<{ policyName: string; audience: readonly string[] | undefined; agents: ReadonlySet<string> }> = [];
+  private judgeNotices: JudgeNotice[] = [];
+  private judgeRun: string[] = [];
 
   // Rate-limit state — policy name → key → bucket.
   private rateLimitBuckets = new Map<string, Map<string, RateBucket>>();
@@ -2445,6 +2455,11 @@ export class EventGate {
      *  message is answered. */
     requestInference: (agentName: string, reason: string, source: string, provenance?: WakeProvenance, after?: WritePlacement) => void;
     getAgentNames: () => string[];
+    /** The agents a write with this audience is stored for, as the host stamps it; a write that names none when absent. Default: the audience as given, or every agent. */
+    readersOf?: (audience: readonly string[] | undefined) => readonly string[];
+    /** Whether an agent's latest compile built to send held a stored row whole, or was built before the row was stored ('held'),
+     *  held none of it ('left'), or the row is gone from the agent's record ('gone'). Default: 'held'. */
+    rowStands?: (agentName: string, messageId: string) => 'held' | 'left' | 'gone';
     /**
      * Whether a channel is held from the recipients (a tune-out epoch in
      * force). A held event never enters a batch — admission runs before the
@@ -2515,6 +2530,8 @@ export class EventGate {
     this.requestInferenceFn = opts.requestInference;
     this.getAgentNamesFn = opts.getAgentNames;
     this.isHeldFn = opts.isHeld ?? (() => false);
+    this.readersOfFn = opts.readersOf ?? ((audience) => (audience ? [...audience] : this.getAgentNamesFn()));
+    this.rowStandsFn = opts.rowStands ?? (() => 'held');
     this.resolveRouteChannelFn = opts.resolveRouteChannel ?? defaultRouteChannel;
     this.channelShownFn = opts.channelShown;
     this.isAnsweredFn = opts.isAnswered;
@@ -3067,7 +3084,8 @@ export class EventGate {
       const record = this.judgeRecords.get(name);
       if (record) record.failing = 0;
     }
-    this.judgeNotices = this.judgeNotices.filter((n) => !removed.includes(n.policyName) && !cleared.includes(n.policyName));
+    this.judgeNotices = this.judgeNotices.filter((n) => n.form === 'gate' || (!removed.includes(n.policyName) && !cleared.includes(n.policyName)));
+    this.judgeRun = this.judgeRun.filter((name) => !removed.includes(name) && !cleared.includes(name));
     for (const name of [...removed, ...cleared]) this.fireDebounce(name);
     return { removed, cleared };
   }
@@ -4221,6 +4239,13 @@ export class EventGate {
       deliveredTracking(woke, names, () => this.deliverBatch(events, names, undefined, woke));
       return;
     }
+    const groups = this.deliveryGroups(events, woken);
+    deliveredTracking(woke, [...woken], () => {
+      for (const group of groups) this.deliverBatch(group.events, group.agents, group.agents, woke);
+    });
+  }
+
+  private deliveryGroups(events: readonly PendingEvent[], woken: readonly string[]): Array<{ agents: string[]; events: PendingEvent[] }> {
     const groups = new Map<string, { agents: string[]; events: PendingEvent[] }>();
     for (const agentName of woken) {
       const seen = events.filter((e) => e.recipients === undefined || e.recipients.includes(agentName));
@@ -4229,9 +4254,7 @@ export class EventGate {
       group.agents.push(agentName);
       groups.set(key, group);
     }
-    deliveredTracking(woke, [...woken], () => {
-      for (const group of groups.values()) this.deliverBatch(group.events, group.agents, group.agents, woke);
-    });
+    return [...groups.values()];
   }
 
   private notHeld(events: readonly PendingEvent[]): PendingEvent[] {
@@ -4514,6 +4537,7 @@ export class EventGate {
     if (counts) {
       record.verdicts[outcome]++;
       record.failing = failed ? record.failing + 1 : 0;
+      this.judgeRun = failed ? [...this.judgeRun, policyName] : [];
       record.last = {
         at: Date.now(),
         verdict: outcome,
@@ -4557,37 +4581,66 @@ export class EventGate {
   private tellJudgeState(policyName: string, record: JudgeRecord, events: readonly PendingEvent[]): void {
     if (this.judgeRecords.get(policyName) !== record) return;
     if (record.failing === 0) {
-      const text = `[${NOTICE_TAG.gate}] The reply judge answers again for the wake rule ${quotedValue(policyName)}.`;
-      for (const notice of this.judgeNotices.filter((n) => n.policyName === policyName)) {
-        if (this.writeJudgeNotice('gate-judge-answers', policyName, text, notice.audience)) this.judgeNotices = this.judgeNotices.filter((n) => n !== notice);
-      }
+      this.endJudgeNotices((n) => n.form === 'gate' || n.policyName === policyName, (n) => (n.form === 'gate'
+        ? `[${NOTICE_TAG.gate}] The reply judge answers again.`
+        : `[${NOTICE_TAG.gate}] The reply judge answers again for the wake rule ${quotedValue(n.policyName)}.`));
       return;
     }
-    if (record.failing < JUDGE_FAILING_STREAK) return;
+    const form = record.failing >= JUDGE_FAILING_STREAK ? 'rule' : this.judgeRun.length >= JUDGE_FAILING_STREAK ? 'gate' : undefined;
+    if (form === undefined) return;
     const reached = this.notHeld(events);
-    const audience = this.recipientsOf(reached);
-    if (reached.length === 0 || audience?.length === 0) return;
-    const told = new Set(this.judgeNotices.flatMap((n) => [...n.agents]));
-    const reaches = audience ?? this.getAgentNamesFn();
-    const untold = reaches.filter((name) => !told.has(name));
+    const woken = this.recipientsOf(reached);
+    if (reached.length === 0 || woken?.length === 0) return;
+    const groups = woken === undefined ? [undefined] : this.deliveryGroups(reached, woken).map((g) => g.agents);
+    const reaches = [...new Set(groups.flatMap((agents) => this.readersOfFn(agents)))];
+    const untold = reaches.filter((name) => !this.judgeNotices.some((n) => n.agents.has(name) && this.noticeStands(n, name) === 'held'));
     if (untold.length === 0) return;
-    const writeTo = audience === undefined && untold.length === reaches.length ? undefined : untold;
-    const text = `[${NOTICE_TAG.gate}] The reply judge failed its last ${record.failing} requests for the wake rule ${quotedValue(policyName)} `
-      + `(the newest: ${record.last?.reason ?? ''}). `
-      + (this.judgeOnError === 'wake'
-        ? 'While it fails, each batch of this rule wakes you with no judgement, as a debounce of the same quiet period would. '
-        : "While it fails, this rule's batches don't wake you. ")
-      + "Other judge rules can fail in the same way, and gate_status shows each rule's newest verdict. Nothing is asked of you. "
-      + "The host says this one time. It says it again only after the judge has answered for this rule, after the rule has been removed or its behavior has changed, "
-      + 'or after the host has started anew.';
-    if (this.writeJudgeNotice('gate-judge-failing', policyName, text, writeTo) && this.judgeRecords.get(policyName) === record && record.failing > 0) {
-      this.judgeNotices.push({ policyName, audience: writeTo, agents: new Set(untold) });
+    const wakes = this.judgeOnError === 'wake';
+    const runRules = [...new Set(this.judgeRun)];
+    const text = form === 'rule'
+      ? `[${NOTICE_TAG.gate}] The reply judge failed its last ${record.failing} requests for the wake rule ${quotedValue(policyName)} `
+        + `(the newest: ${record.last?.reason ?? ''}). `
+        + (wakes ? 'While it fails, each batch of this rule wakes you with no judgement, as a debounce of the same quiet period would. ' : "While it fails, this rule's batches don't wake you. ")
+        + "Other judge rules can fail in the same way, and gate_status shows each rule's newest verdict. Nothing is asked of you. "
+        + "The host says this one time. It says it again only after the judge has answered for this rule, after the rule has been removed or its behavior has changed, "
+        + 'after this notice has left your context, or after the host has started anew.'
+      : `[${NOTICE_TAG.gate}] The reply judge failed its last ${this.judgeRun.length} requests, for the wake ${runRules.length === 1 ? 'rule' : 'rules'} ${quotedList(runRules)} `
+        + `(the newest: ${record.last?.reason ?? ''}). `
+        + (wakes ? 'While it fails, the batches of judge rules wake you with no judgement, as debounces of the same quiet period would. ' : "While it fails, the batches of judge rules don't wake you. ")
+        + "gate_status shows each rule's newest verdict. Nothing is asked of you. "
+        + 'The host says this one time. It says it again only after the judge has answered, after this notice has left your context, or after the host has started anew.';
+    const placement: WritePlacement = {};
+    if (this.writeJudgeNotice('gate-judge-failing', policyName, text, untold, placement) && this.judgeRecords.get(policyName) === record && record.failing > 0) {
+      this.judgeNotices = this.judgeNotices.flatMap((n) => {
+        const agents = new Set([...n.agents].filter((name) => !untold.includes(name)));
+        return agents.size > 0 ? [{ ...n, agents }] : [];
+      });
+      this.judgeNotices.push({ form, policyName, agents: new Set(untold), placement });
     }
   }
 
-  private writeJudgeNotice(kind: 'gate-judge-failing' | 'gate-judge-answers', policyName: string, text: string, audience: readonly string[] | undefined): boolean {
+  private noticeStands(notice: JudgeNotice, agentName: string): 'held' | 'left' | 'gone' {
+    const row = notice.placement.messageId;
+    if (row === undefined) return 'held';
     try {
-      this.addMessageFn('user', [{ type: 'text', text }], { system: true, kind, policyName }, undefined, undefined, audience);
+      return this.rowStandsFn(agentName, row);
+    } catch (err) {
+      console.error(`[gate] Rule ${quotedValue(notice.policyName)}: could not read whether ${agentName}'s latest request held the notice that its reply judge keeps failing, so it counts as held:`, err);
+      return 'held';
+    }
+  }
+
+  private endJudgeNotices(ends: (notice: JudgeNotice) => boolean, text: (notice: JudgeNotice) => string): void {
+    for (const notice of this.judgeNotices.filter(ends)) {
+      const agents = [...notice.agents].filter((name) => this.noticeStands(notice, name) !== 'gone');
+      if (agents.length > 0 && !this.writeJudgeNotice('gate-judge-answers', notice.policyName, text(notice), agents)) continue;
+      this.judgeNotices = this.judgeNotices.filter((n) => n !== notice);
+    }
+  }
+
+  private writeJudgeNotice(kind: 'gate-judge-failing' | 'gate-judge-answers', policyName: string, text: string, audience: readonly string[], placement?: WritePlacement): boolean {
+    try {
+      this.addMessageFn('user', [{ type: 'text', text }], { system: true, kind, policyName }, undefined, placement, audience);
       return true;
     } catch (err) {
       console.error(`[gate] Rule ${quotedValue(policyName)}: the notice that its reply judge ${kind === 'gate-judge-failing' ? 'keeps failing' : 'answers again'} may not have been written; ${kind === 'gate-judge-failing' ? 'a later failure of the rule that reaches an agent' : "the judge's next answer for the rule"} tries again:`, err);
@@ -5183,18 +5236,27 @@ export class EventGate {
   }
 
   private judgeFailingNotes(): string[] {
+    const fallback = this.judgeOnError === 'wake'
+      ? 'wake the agent as debounces of the same quiet period would'
+      : "don't wake the agent";
+    const run = this.judgeRun.length >= JUDGE_FAILING_STREAK ? { failing: this.judgeRun.length, rules: [...new Set(this.judgeRun)] } : undefined;
+    const newest = (rules: readonly string[]): string => {
+      const last = rules.map((name) => this.judgeRecords.get(name)?.last).filter((l) => l !== undefined).sort((a, b) => b.at - a.at)[0];
+      return last?.reason ?? '';
+    };
+    const notes = run
+      ? [`the reply judge has failed its last ${run.failing} requests${run.rules.length === 1 ? '' : ','} for the ${run.rules.length === 1 ? 'rule' : 'rules'} ${quotedList(run.rules)} (the newest: ${newest(run.rules)}), `
+        + `so ${run.rules.length === 1 ? 'its' : 'their'} batches ${fallback}; the host's judge model or provider may not serve it (GateOptions.judge)`]
+      : [];
     const names = [...new Set(this.config.policies.map((p) => p.name))];
-    return names.flatMap((name) => {
+    return [...notes, ...names.flatMap((name) => {
       const record = this.judgeRecords.get(name);
-      if (!record || record.failing < JUDGE_FAILING_STREAK) return [];
+      if (!record || record.failing < JUDGE_FAILING_STREAK || run?.rules.includes(name)) return [];
       return [
         `the reply judge has failed its last ${record.failing} requests for the rule ${quotedValue(name)} (the newest: ${record.last?.reason ?? ''}), `
-        + (this.judgeOnError === 'wake'
-          ? 'so its batches wake the agent as debounces of the same quiet period would'
-          : "so its batches don't wake the agent")
-        + "; the host's judge model or provider may not serve it (GateOptions.judge)",
+        + `so its batches ${fallback}; the host's judge model or provider may not serve it (GateOptions.judge)`,
       ];
-    });
+    })];
   }
 
   // =========================================================================

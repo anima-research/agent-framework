@@ -4529,8 +4529,8 @@ const JUDGE_PARAMETER: ToolParameter = {
     'you aren\'t woken (the events stay in your context, as for "defer"); the next batch is judged afresh. ' +
     'If the judge fails or times out you are woken, unless your host set it to stay quiet then or every ' +
     'event in the batch was written for you and you\'ve already read and answered it. ' +
-    'If the judge keeps failing for a rule, the host tells you so one time. It tells you again when the judge answers for that rule. ' +
-    'While one such notice stands, another rule that fails is shown only in gate_status. ' +
+    'If the judge keeps failing, the host tells you so one time, and again if that notice has left your context. ' +
+    'It tells you when the judge answers again. While one such notice stands, another rule that fails is shown only in gate_status. ' +
     'Its verdicts and reasons are in gate_status.',
   properties: {
     debounceMs: { type: 'number', description: 'Quiet period (ms) before the batch is judged (100–300000).' },
@@ -5997,6 +5997,8 @@ export class AgentFramework {
               ? { ...(forAgent ? { forAgent } : {}), ...(placement ? { placement } : {}), ...(audience ? { audience } : {}) }
               : undefined);
         },
+        readersOf: (given) => (given && given.length > 0 ? framework.readersNamed(given) : undefined) ?? framework.defaultAudience(undefined, undefined) ?? [],
+        rowStands: (agentName, messageId) => framework.agents.get(agentName)?.rowInLatestRequest(messageId as MessageId) ?? 'gone',
         requestInference: (agentName, reason, source, provenance, after) => {
           const request: MarkedRequest = {
             agentName, reason, source, timestamp: Date.now(),

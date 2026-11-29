@@ -57,9 +57,9 @@ function scriptedJudge() {
   };
 }
 
-function makeGate(configPath: string, opts: { judge?: JudgeFn; judgeTimeoutMs?: number; judgeOnError?: 'wake' | 'skip'; now?: () => number; residents?: string[]; isAnswered?: (after: WritePlacement) => boolean; agents?: string[]; refuseWrite?: () => boolean; onTrace?: (e: { type: string; [k: string]: unknown }) => void; isHeld?: (serverId: string | undefined, channelId: string | undefined) => boolean; onWrite?: (metadata: unknown) => void } = {}) {
+function makeGate(configPath: string, opts: { judge?: JudgeFn; judgeTimeoutMs?: number; judgeOnError?: 'wake' | 'skip'; now?: () => number; residents?: string[]; isAnswered?: (after: WritePlacement) => boolean; agents?: string[]; refuseWrite?: () => boolean; onTrace?: (e: { type: string; [k: string]: unknown }) => void; isHeld?: (serverId: string | undefined, channelId: string | undefined) => boolean; onWrite?: (metadata: unknown) => void; readersOf?: (audience: readonly string[] | undefined) => readonly string[]; rowStands?: (agentName: string, messageId: string) => 'held' | 'left' | 'gone' } = {}) {
   const traces: Array<{ type: string; [k: string]: unknown }> = [];
-  const messages: Array<{ participant: string; content: unknown; metadata?: unknown; audience?: readonly string[] }> = [];
+  const messages: Array<{ participant: string; content: unknown; metadata?: unknown; audience?: readonly string[]; id: string }> = [];
   const wakes: Array<{ agentName: string; reason: string; writes?: WakeWrite[]; lineRows?: unknown }> = [];
   const order: Array<'notice' | 'row' | 'wake'> = [];
   const gate = new EventGate({
@@ -68,10 +68,12 @@ function makeGate(configPath: string, opts: { judge?: JudgeFn; judgeTimeoutMs?: 
       traces.push(e as { type: string });
       opts.onTrace?.(e as { type: string });
     },
-    addMessage: (p, c, m, _forAgent, _placement, audience) => {
+    addMessage: (p, c, m, _forAgent, placement, audience) => {
       if (opts.refuseWrite?.()) throw new Error('the store refused the write');
       opts.onWrite?.(m);
-      messages.push({ participant: p, content: c, metadata: m, ...(audience !== undefined ? { audience } : {}) });
+      const id = `row-${messages.length}`;
+      if (placement) placement.messageId = id;
+      messages.push({ participant: p, content: c, metadata: m, id, ...(audience !== undefined ? { audience } : {}) });
       order.push(String((m as { kind?: unknown } | undefined)?.kind ?? '').startsWith('gate-judge') ? 'notice' : 'row');
       return '';
     },
@@ -81,6 +83,8 @@ function makeGate(configPath: string, opts: { judge?: JudgeFn; judgeTimeoutMs?: 
     },
     getAgentNames: () => opts.agents ?? ['agent'],
     ...(opts.isHeld ? { isHeld: opts.isHeld } : {}),
+    ...(opts.readersOf ? { readersOf: opts.readersOf } : {}),
+    ...(opts.rowStands ? { rowStands: opts.rowStands } : {}),
     ...(opts.judge ? { judge: opts.judge } : {}),
     ...(opts.judgeTimeoutMs !== undefined ? { judgeTimeoutMs: opts.judgeTimeoutMs } : {}),
     ...(opts.judgeOnError ? { judgeOnError: opts.judgeOnError } : {}),
@@ -1429,6 +1433,55 @@ describe('the framework wires the reply judge', () => {
     assert.ok(membrane.calls.length >= 2, 'the reply woke the agent for a turn');
   });
 
+  it('J19: through the framework, the third failure stores the failing notice in the agent\'s window with no turn, and a verdict stores the answer', async (t) => {
+    const { createMockResponse } = await import('./helpers/mock-membrane.js');
+    const { framework, membrane, eventGate } = await frameworkWith(t, { config: JUDGED, judge: { onError: 'skip' } });
+    const rows = () => framework.getAgent('scout')!.getContextManager().getAllMessages()
+      .map((m) => ({ kind: (m.metadata as { kind?: unknown } | undefined)?.kind, audience: (m.metadata as { audience?: unknown } | undefined)?.audience, system: (m.metadata as { system?: unknown } | undefined)?.system }));
+    const errors = () => eventGate.getStatus().policies[0]!.judgeState!.verdicts.error;
+    const original = console.error;
+    console.error = () => {};
+    try {
+      for (let i = 0; i < 3; i++) {
+        eventGate.evaluate(chat(`anyone ${i}?`));
+        await until(() => errors() === i + 1, `failure ${i + 1} counted`);
+      }
+    } finally {
+      console.error = original;
+    }
+    await framework.runUntilIdle();
+    const failing = rows().filter((r) => r.kind === 'gate-judge-failing');
+    assert.deepStrictEqual(failing, [{ kind: 'gate-judge-failing', audience: ['scout'], system: true }]);
+    assert.strictEqual(membrane.calls.length, 3, 'the three judge calls, and no turn');
+    membrane.pushResponse(createMockResponse([{ type: 'text', text: 'WAIT: nothing to answer' }]));
+    eventGate.evaluate(chat('and now?'));
+    await until(() => eventGate.getStatus().policies[0]!.judgeState!.verdicts.wait === 1, 'the verdict counted');
+    await framework.runUntilIdle();
+    assert.deepStrictEqual(rows().filter((r) => r.kind === 'gate-judge-answers'), [{ kind: 'gate-judge-answers', audience: ['scout'], system: true }]);
+    assert.strictEqual(membrane.calls.length, 4, 'the answer starts no turn');
+  });
+
+  it("J22: an agent's latest request holds a row it was built before, or held whole or cut; leaves one it held none of; and a removed row is gone", async (t) => {
+    const { framework } = await frameworkWith(t, { config: JUDGED, judge: {} });
+    const agent = framework.getAgent('scout')!;
+    const cm = agent.getContextManager();
+    const note = (agent as unknown as { noteRenderedInjections(result: unknown): void }).noteRenderedInjections.bind(agent);
+    const compiled = (raw: Array<{ messageId: string; complete: boolean }>) => ({
+      messages: [],
+      provenance: { compileId: 'c', namespace: 'scout', branch: cm.currentBranchRef(), messages: [{ kind: 'raw', bodies: raw }], layout: null },
+    });
+    const first = cm.addMessage('user', [{ type: 'text', text: 'one' }]);
+    assert.strictEqual(agent.rowInLatestRequest(first), 'held', 'no request since the start');
+    note(compiled([]));
+    assert.strictEqual(agent.rowInLatestRequest(first), 'left', 'a request that held none of it');
+    note(compiled([{ messageId: first, complete: false }]));
+    assert.strictEqual(agent.rowInLatestRequest(first), 'held', 'a request that held it cut');
+    const second = cm.addMessage('user', [{ type: 'text', text: 'two' }]);
+    assert.strictEqual(agent.rowInLatestRequest(second), 'held', 'stored after the latest request');
+    cm.removeMessage(first);
+    assert.strictEqual(agent.rowInLatestRequest(first), 'gone');
+  });
+
   it("tells the judge the agent's pending skip_reply timer", async (t) => {
     const { createMockResponse } = await import('./helpers/mock-membrane.js');
     const { membrane, eventGate } = await frameworkWith(t, { config: JUDGED, judge: {} });
@@ -1577,7 +1630,14 @@ describe('a judge that keeps failing tells the agent one time', () => {
   const failingNotices = <T extends { metadata?: unknown }>(rows: T[]): T[] => rows.filter((row) => kindOf(row) === 'gate-judge-failing');
   const answeringNotices = <T extends { metadata?: unknown }>(rows: T[]): T[] => rows.filter((row) => kindOf(row) === 'gate-judge-answers');
   const verdictsOf = (gate: EventGate, rule: string) => gate.getStatus().policies.find((p) => p.name === rule)!.judgeState!.verdicts;
-  const CHANNEL_OF: Record<string, string> = { ambient: 'c1', garden: 'c2' };
+  const THREE_RULES: GateConfig = {
+    policies: [
+      { name: 'ambient', match: { scope: ['mcpl:push-event'], channel: 'c1' }, behavior: { judge: { debounceMs: 100, instructions: 'Wake me for questions.' } } },
+      { name: 'garden', match: { scope: ['mcpl:push-event'], channel: 'c2' }, behavior: { judge: { debounceMs: 100, instructions: 'Wake me for news.' } } },
+      { name: 'porch', match: { scope: ['mcpl:push-event'], channel: 'c3' }, behavior: { judge: { debounceMs: 100, instructions: 'Wake me for visitors.' } } },
+    ],
+  };
+  const CHANNEL_OF: Record<string, string> = { ambient: 'c1', garden: 'c2', porch: 'c3' };
 
   async function quietly<T>(run: () => Promise<T>): Promise<T> {
     const original = console.error;
@@ -1814,6 +1874,7 @@ describe('a judge that keeps failing tells the agent one time', () => {
     const forScout = { recipients: ['scout'] };
     await quietly(async () => {
       for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient', undefined, forAgent);
+      await answerFor(gate, judge, 'garden', forScout);
       for (let i = 0; i < 3; i++) await failFor(gate, judge, 'garden', undefined, forScout);
       await failFor(gate, judge, 'garden', undefined, forAgent);
       await failFor(gate, judge, 'ambient', undefined, forScout);
@@ -1827,6 +1888,23 @@ describe('a judge that keeps failing tells the agent one time', () => {
     assert.strictEqual(failingNotices(messages).length, 2, "scout's notice stays open");
     await quietly(() => answerFor(gate, judge, 'garden', forScout));
     assert.deepStrictEqual(answeringNotices(messages).map((m) => [ruleOf(m), m.audience]), [['ambient', ['agent']], ['garden', ['scout']]]);
+    gate.dispose();
+  });
+
+  it("J15d: a second agent that a rule's first failure reaches, in the gate's run of failures, gets the gate's notice, which a verdict for any rule ends", async () => {
+    const judge = scriptedJudge();
+    const { gate, messages } = makeGate(writeConfig('j15d.json', TWO_RULES), { judge: judge.fn, agents: ['agent', 'scout'] });
+    await quietly(async () => {
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient', undefined, { recipients: ['agent'] });
+      await failFor(gate, judge, 'garden', undefined, { recipients: ['scout'] });
+    });
+    assert.deepStrictEqual(failingNotices(messages).map((m) => [ruleOf(m), m.audience]), [['ambient', ['agent']], ['garden', ['scout']]]);
+    assert.ok(textOf(failingNotices(messages)[1]!).includes('failed its last 4 requests, for the wake rules "ambient" and "garden"'), textOf(failingNotices(messages)[1]!));
+    await quietly(() => answerFor(gate, judge, 'ambient', { recipients: ['agent'] }));
+    assert.deepStrictEqual(answeringNotices(messages).map((m) => [textOf(m), m.audience]), [
+      ['[Gate] The reply judge answers again for the wake rule "ambient".', ['agent']],
+      ['[Gate] The reply judge answers again.', ['scout']],
+    ]);
     gate.dispose();
   });
 
@@ -1850,6 +1928,98 @@ describe('a judge that keeps failing tells the agent one time', () => {
       for (let i = 0; i < 3; i++) await failFor(gate, judge, 'garden');
     });
     assert.deepStrictEqual(failingNotices(messages).map((m) => [ruleOf(m), m.audience]), [['ambient', ['agent']], ['garden', ['scout']]]);
+    gate.dispose();
+  });
+
+  it("J16: three rules whose judge fails, with batches in turn: the third failure writes one notice that names the three, gate_status has one note, and a verdict for any of them ends it", async () => {
+    const judge = scriptedJudge();
+    const { gate, messages } = makeGate(writeConfig('j16.json', THREE_RULES), { judge: judge.fn });
+    const notes = () => gate.getStatus().errors.filter((e) => e.includes('reply judge has failed'));
+    await quietly(async () => {
+      await failFor(gate, judge, 'ambient');
+      await failFor(gate, judge, 'garden');
+      assert.strictEqual(failingNotices(messages).length, 0);
+      await failFor(gate, judge, 'porch');
+      for (let i = 0; i < 3; i++) for (const rule of ['ambient', 'garden', 'porch']) await failFor(gate, judge, rule);
+    });
+    assert.strictEqual(failingNotices(messages).length, 1);
+    assert.ok(textOf(failingNotices(messages)[0]!).includes('failed its last 3 requests, for the wake rules "ambient", "garden" and "porch"'), textOf(failingNotices(messages)[0]!));
+    assert.deepStrictEqual(notes().length, 1, notes().join('\n'));
+    assert.ok(notes()[0]!.includes('failed its last 12 requests, for the rules "ambient", "garden" and "porch"'), notes()[0]);
+    await quietly(() => answerFor(gate, judge, 'garden'));
+    assert.deepStrictEqual(answeringNotices(messages).map(textOf), ['[Gate] The reply judge answers again.']);
+    gate.dispose();
+  });
+
+  it("J17: one rule whose judge fails three times in a row, beside a rule whose judge answers, is named alone, and the other rule's verdict doesn't end its notice", async () => {
+    const judge = scriptedJudge();
+    const { gate, messages } = makeGate(writeConfig('j17.json', TWO_RULES), { judge: judge.fn });
+    await quietly(async () => {
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient');
+      await answerFor(gate, judge, 'garden');
+    });
+    assert.deepStrictEqual(failingNotices(messages).map(ruleOf), ['ambient']);
+    assert.ok(textOf(failingNotices(messages)[0]!).includes('failed its last 3 requests for the wake rule "ambient"'));
+    assert.strictEqual(answeringNotices(messages).length, 0);
+    gate.dispose();
+  });
+
+  it("J18: after the gate's notice is over, a rule that has failed 3 times or more is named at its next failure", async () => {
+    const judge = scriptedJudge();
+    const { gate, messages } = makeGate(writeConfig('j18.json', THREE_RULES), { judge: judge.fn });
+    await quietly(async () => {
+      for (const rule of ['ambient', 'garden', 'ambient', 'garden', 'ambient']) await failFor(gate, judge, rule);
+      await answerFor(gate, judge, 'porch');
+      await failFor(gate, judge, 'ambient');
+    });
+    assert.deepStrictEqual(failingNotices(messages).map((m) => textOf(m).includes('for the wake rules') ? 'gate' : ruleOf(m)), ['gate', 'ambient']);
+    assert.ok(textOf(failingNotices(messages)[1]!).includes('failed its last 4 requests for the wake rule "ambient"'), textOf(failingNotices(messages)[1]!));
+    gate.dispose();
+  });
+
+  it("J20: a notice that compression took out of the agent's request, or that an undo removed, is written anew at the next failure, one time", async () => {
+    for (const how of ['left', 'gone'] as const) {
+      const judge = scriptedJudge();
+      const fallen = new Set<string>();
+      const { gate, messages } = makeGate(writeConfig(`j20-${how}.json`, JUDGED), { judge: judge.fn, rowStands: (_agent, id) => (fallen.has(id) ? how : 'held') });
+      await quietly(async () => {
+        for (let i = 0; i < 4; i++) await failFor(gate, judge, 'ambient');
+        assert.strictEqual(failingNotices(messages).length, 1, 'held: told');
+        fallen.add(failingNotices(messages)[0]!.id);
+        for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient');
+      });
+      assert.strictEqual(failingNotices(messages).length, 2, `${how}: one new notice, and none after it`);
+      assert.ok(textOf(failingNotices(messages)[1]!).includes('failed its last 5 requests'), textOf(failingNotices(messages)[1]!));
+      await quietly(() => answerFor(gate, judge, 'ambient'));
+      assert.strictEqual(answeringNotices(messages).length, 1, `${how}: one answer`);
+      gate.dispose();
+    }
+  });
+
+  it('J20b: "answers again" reaches an agent whose notice compression took out, and not one whose notice was removed', async () => {
+    for (const [how, answers] of [['left', 1], ['gone', 0]] as const) {
+      const judge = scriptedJudge();
+      let fallen: string | undefined;
+      const { gate, messages } = makeGate(writeConfig(`j20b-${how}.json`, JUDGED), { judge: judge.fn, judgeOnError: 'skip', rowStands: (_agent, id) => (id === fallen ? how : 'held') });
+      await quietly(async () => {
+        for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient');
+        fallen = failingNotices(messages)[0]!.id;
+        await answerFor(gate, judge, 'ambient');
+      });
+      assert.strictEqual(answeringNotices(messages).length, answers, how);
+      gate.dispose();
+    }
+  });
+
+  it("J21: a failing batch for an agent that doesn't read the slot tells the agents that the host stamps the notice for, and their own failing batch writes no second notice", async () => {
+    const judge = scriptedJudge();
+    const readersOf = (audience: readonly string[] | undefined) => (audience && audience.some((name) => name !== 'fork') ? audience.filter((name) => name !== 'fork') : ['agent']);
+    const { gate, messages } = makeGate(writeConfig('j21.json', JUDGED), { judge: judge.fn, agents: ['agent', 'fork'], readersOf });
+    await quietly(async () => {
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'ambient', undefined, { recipients: ['fork'] });
+      await failFor(gate, judge, 'ambient', undefined, { recipients: ['agent'] });
+    });
+    assert.deepStrictEqual(failingNotices(messages).map((m) => m.audience), [['agent']]);
     gate.dispose();
   });
 
@@ -2034,10 +2204,11 @@ describe('a judge that keeps failing tells the agent one time', () => {
       assert.strictEqual(notes().length, 1, 'three failures: a note');
       assert.ok(notes()[0]!.includes('failed its last 3 requests for the rule "ambient" (the newest: the call failed)'), notes()[0]);
       for (let i = 0; i < 3; i++) await failFor(gate, judge, 'garden');
-      assert.strictEqual(notes().length, 2, 'a note for each failing rule');
+      assert.deepStrictEqual(notes().length, 1, "one note for the gate's run");
+      assert.ok(notes()[0]!.includes('failed its last 6 requests, for the rules "ambient" and "garden"'), notes()[0]);
       await answerFor(gate, judge, 'ambient');
-      assert.strictEqual(notes().length, 1, 'a verdict ends its rule note');
-      assert.ok(notes()[0]!.includes('"garden"'), notes()[0]);
+      assert.strictEqual(notes().length, 1, "a verdict ends the run's note and its rule's");
+      assert.ok(notes()[0]!.includes('failed its last 3 requests for the rule "garden"'), notes()[0]);
     });
     gate.dispose();
   });
