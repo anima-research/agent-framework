@@ -22,13 +22,14 @@ function removalLines(t: TestContext): (name: string) => string[] {
 
 type Internals = {
   agents: Map<string, unknown>;
+  errorPolicy: ErrorPolicy;
   retryWaitWakers: Set<() => void>;
   activeStartRetries: Map<Promise<void>, string>;
   openLogical: Map<string, object>;
   turnRouting: Map<string, object>;
   activeTurnTokens: Map<string, number>;
   providerGates: Map<string, { primaryDepth: number }>;
-  providerGate(name: string): { auxiliaryInFlight: number; idleWaiters: Array<() => void> };
+  providerGate(name: string): { auxiliaryInFlight: number; idleWaiters: Array<() => void>; primaryDepth: number };
   pendingRequests: Array<{ agentName: string }>;
   providerWaits: { set(agentName: string, model: string, ms: number, why: string): void };
   eventGate: { onInferenceStarted(agentName: string): void; getStatus?(): unknown } | null;
@@ -44,8 +45,6 @@ class Gate {
   open!: () => void;
   readonly promise = new Promise<void>((resolve) => { this.open = resolve; });
 }
-
-const held = { gate: null as Gate | null, entered: false };
 
 class InputModule implements Module {
   readonly name = 'input';
@@ -68,12 +67,7 @@ class InputModule implements Module {
   async handleToolCall(_call: ToolCall): Promise<ToolResult> { return { success: false, isError: true, error: 'none' }; }
   async onProcess(event: ProcessEvent, _state: ProcessState): Promise<EventResponse> {
     if (event.type !== 'external-message') return {};
-    const metadata = (event as { metadata?: { to?: string | string[]; ping?: boolean; hold?: boolean } }).metadata;
-    if (metadata?.hold) {
-      held.entered = true;
-      await held.gate?.promise;
-      return {};
-    }
+    const metadata = (event as { metadata?: { to?: string | string[]; ping?: boolean } }).metadata;
     if (metadata?.ping) {
       this.log.push('ping handled');
       return {};
@@ -230,6 +224,62 @@ describe("a failed start's wait to retry", () => {
     assert.ok(h.log.includes('completed:a'), `runUntilIdle() returned once a's retry had answered: ${h.log.join(', ')}`);
   });
 
+  it("stopAgent during a wait with no end ends a's turn at once: one inference:aborted, the removal line, and its admission given back", async (t) => {
+    const removed = removalLines(t);
+    const h = await boot(t, { delayMs: Number.POSITIVE_INFINITY, start: true });
+    wake(h.fw, 'a');
+    await until("a's wait to retry", () => h.log.includes('waiting:a'));
+    assert.ok((h.i.providerGates.get('a')?.primaryDepth ?? 0) > 0, "control: a's turn holds its admission while it waits");
+    h.fw.stopAgent('a', { reason: 'zz-released' });
+    await within("a's turn to end", until("a's turn to end", () => aborts(h.traces, 'a').length > 0));
+    await retriesEnded(h);
+    assert.deepEqual(aborts(h.traces, 'a'), [GONE]);
+    assert.deepEqual(removed('a'), [`[turn] a: ${REMOVED}`]);
+    assert.equal(h.i.providerGates.get('a')?.primaryDepth ?? 0, 0, "a's admission is given back");
+    assert.equal(h.state.compiles, 1, 'no second compile');
+  });
+
+  it("stopAgent from inside the error policy's call, with a delay that has no end: a's turn ends at once, with one inference:aborted and the removal line", async (t) => {
+    const removed = removalLines(t);
+    const h = await boot(t, { delayMs: Number.POSITIVE_INFINITY, start: true });
+    const policy = h.i.errorPolicy;
+    const stopping: ErrorPolicy = Object.create(policy);
+    stopping.onInferenceError = (error, agentName, attempt) => {
+      const action = policy.onInferenceError(error, agentName, attempt);
+      if (agentName === 'a') h.fw.stopAgent('a', { reason: 'zz-released' });
+      return action;
+    };
+    h.i.errorPolicy = stopping;
+    wake(h.fw, 'a');
+    await within("a's turn to end", until("a's turn to end", () => aborts(h.traces, 'a').length > 0, 2_000));
+    await retriesEnded(h);
+    assert.deepEqual(aborts(h.traces, 'a'), [GONE]);
+    assert.deepEqual(removed('a'), [`[turn] a: ${REMOVED}`]);
+    assert.equal(h.state.compiles, 1, 'no second compile');
+  });
+
+  it("a start parked behind an auxiliary call whose agent is replaced during the park starts nothing under the name, and gives back its admission", async (t) => {
+    const h = await boot(t, { delayMs: 300, start: false });
+    Object.defineProperty(h.agent, 'primaryWaitsForAuxiliary', { value: true });
+    const gate = h.i.providerGate('a');
+    gate.auxiliaryInFlight = 1;
+    wake(h.fw, 'a');
+    await within('the pass that starts a', h.fw.runUntilIdle());
+    assert.equal(gate.idleWaiters.length, 1, "control: a's start waits behind the auxiliary call");
+    assert.ok(gate.primaryDepth > 0, 'control: the park holds the admission');
+    h.i.agents.set('a', Object.create(h.agent));
+    laterIncarnation(h, 'a');
+    const from = h.traces.length;
+    gate.auxiliaryInFlight = 0;
+    for (const resolve of gate.idleWaiters.splice(0)) resolve();
+    await until('the admission to be given back', () => gate.primaryDepth === 0);
+    await new Promise((resolve) => setImmediate(resolve));
+    const after = h.traces.slice(from).filter((e) => (e as { agentName?: string }).agentName === 'a').map((e) => e.type);
+    assert.deepEqual(after.filter((type) => type.startsWith('inference:')), [], `nothing under the name: ${after.join(', ')}`);
+    assert.equal(h.state.compiles, 0, 'no compile');
+    h.i.agents.set('a', h.agent);
+  });
+
   it("an agent that a listener stops as its turn starts leaves no event-gate window open once the start is dropped", async (t) => {
     const h = await boot(t, { delayMs: 50, start: true, gate: true });
     assert.ok(h.i.eventGate, 'control: the framework has an event gate');
@@ -258,6 +308,19 @@ describe("a failed start's wait to retry", () => {
     const dumped = lines.map((args) => String(args[0])).find((line) => line.startsWith('[diagnostics] '));
     assert.ok(dumped, `a diagnostics line: ${JSON.stringify(lines)}`);
     assert.deepEqual((JSON.parse(dumped.slice('[diagnostics] '.length)) as { startRetries: string[] }).startRetries, ['a']);
+  });
+
+  it("a listener of the wait's inference:waiting finds the start's retry already tracked", async (t) => {
+    const h = await boot(t, { delayMs: 300, start: true });
+    let seen: string[] | undefined;
+    h.fw.onTrace((event) => {
+      if (event.type === 'inference:waiting' && (event as { agentName?: string }).agentName === 'a' && seen === undefined) {
+        seen = [...h.i.activeStartRetries.values()];
+      }
+    });
+    wake(h.fw, 'a');
+    await until("a's wait to retry", () => seen !== undefined);
+    assert.deepEqual(seen, ['a']);
   });
 
   it('lets another agent and an event go first under runUntilIdle(), which returns once the retry has ended', async (t) => {
@@ -301,6 +364,31 @@ describe("a failed start's wait to retry", () => {
     await h.fw.resume();
     wake(h.fw, 'a');
     await until("a's next turn to answer", () => h.log.includes('completed:a'));
+  });
+
+  it("a second quiesce with abandon from inside the error policy's call, with a delay that has no end, abandons a's turn at once", async (t) => {
+    const h = await boot(t, { delayMs: Number.POSITIVE_INFINITY, start: true });
+    const hooks = new Gate();
+    h.input.hooksFor = 'a';
+    h.input.hooks = hooks;
+    wake(h.fw, 'a');
+    await within("a's hooks", h.input.hooksEntered.promise);
+    const first = await h.fw.quiesce({ timeoutMs: 50 });
+    assert.equal(first.drained, false, "control: the first quiesce times out with a's turn in its hooks");
+    const policy = h.i.errorPolicy;
+    const abandoning: ErrorPolicy = Object.create(policy);
+    let second: Promise<unknown> | undefined;
+    abandoning.onInferenceError = (error, agentName, attempt) => {
+      const action = policy.onInferenceError(error, agentName, attempt);
+      if (agentName === 'a') second = h.fw.quiesce({ abandon: true, timeoutMs: 50 });
+      return action;
+    };
+    h.i.errorPolicy = abandoning;
+    hooks.open();
+    await within("a's turn to end", until("a's turn to end", () => aborts(h.traces, 'a').length > 0, 2_000));
+    await retriesEnded(h);
+    await second;
+    assert.equal(h.state.compiles, 1, 'no second compile');
   });
 
   it('stopAgent during the wait: no retry, one inference:aborted that says why, one line on stderr, and its admission is given back', async (t) => {
@@ -392,8 +480,9 @@ describe("a failed start's wait to retry", () => {
     assert.match(String(ended), /the turn failed/, 'the run fails at once, as at a thrown start, and not at its watchdog');
   });
 
-  it('a job resumed under its name during the wait, in its turn: no retry, and no inference:aborted under the name', async (t) => {
-    const h = await boot(t, { delayMs: 1_500, start: true });
+  it("an ephemeral run that ends during a wait with no end: the old turn ends at the removal, and a job resumed under the name afterwards runs its own turn", async (t) => {
+    const removed = removalLines(t);
+    const h = await boot(t, { delayMs: Number.POSITIVE_INFINITY, start: true });
     const config = { model: 'zz-model', systemPrompt: 'system' };
     const kid = await h.fw.createEphemeralAgent({ name: 'kid', ...config });
     kid.contextManager.addMessage('user', [{ type: 'text', text: 'Do the task.' }]);
@@ -407,93 +496,21 @@ describe("a failed start's wait to retry", () => {
     const run = h.fw.runEphemeralToCompletion(kid.agent, kid.contextManager, { idleTimeoutMs: 150, idlePollMs: 20 }).then(() => null, (error: unknown) => error);
     await until('the wait to retry', () => h.log.includes('waiting:kid'));
     assert.match(String(await within("the first run's end", run, 8_000)), /stalled/, 'control: the idle watchdog ended the run');
-    assert.ok([...h.i.activeStartRetries.values()].includes('kid'), "control: the old turn's retry still waits");
+    await until("the old turn's end", () => aborts(h.traces, 'kid').length > 0, 2_000);
+    await retriesEnded(h);
+    assert.deepEqual(aborts(h.traces, 'kid'), [GONE]);
+    assert.deepEqual(removed('kid'), [`[turn] kid: ${REMOVED}`]);
     const resumed = await h.fw.resumeAgent('kid', config);
     resumed.contextManager.addMessage('user', [{ type: 'text', text: 'Go on.' }]);
-    const held = new Gate();
     let resumedCompiled = false;
     const go = resumed.agent.startStreamWithInjections.bind(resumed.agent);
     resumed.agent.startStreamWithInjections = (async (...args: Parameters<typeof go>) => {
       resumedCompiled = true;
-      await held.promise;
       return go(...args);
     }) as typeof resumed.agent.startStreamWithInjections;
-    const again = h.fw.runEphemeralToCompletion(resumed.agent, resumed.contextManager, { idleTimeoutMs: 10_000 }).then(() => null, (error: unknown) => error);
-    await until("the resumed job's compile", () => resumedCompiled);
-    assert.ok([...h.i.activeStartRetries.values()].includes('kid'), "control: the old turn's retry still waits while the resumed job is in its turn");
-    assert.equal(h.fw.getAgent('kid'), resumed.agent, 'control: the resumed job holds the name');
-    const token = h.i.activeTurnTokens.get('kid');
-    const from = h.traces.length;
-    await retriesEnded(h);
-    assert.deepEqual(aborts(h.traces.slice(from), 'kid'), [], 'no inference:aborted under the name the resumed job holds');
-    assert.equal(compiles, 1, "no compile from the old turn's retry");
-    assert.equal(h.i.activeTurnTokens.get('kid'), token, "the resumed turn's token is untouched");
-    held.open();
-    assert.equal(await within("the resumed run's end", again), null, "the resumed job's run ends without an error");
-  });
-
-  it('a job resumed under its name during the wait, not yet in its turn: no retry, and no inference:aborted under the name', async (t) => {
-    const h = await boot(t, { delayMs: 1_500, start: true });
-    const config = { model: 'zz-model', systemPrompt: 'system' };
-    const kid = await h.fw.createEphemeralAgent({ name: 'kid', ...config });
-    kid.contextManager.addMessage('user', [{ type: 'text', text: 'Do the task.' }]);
-    let compiles = 0;
-    const compile = kid.agent.startStreamWithInjections.bind(kid.agent);
-    kid.agent.startStreamWithInjections = (async (...args: Parameters<typeof compile>) => {
-      compiles++;
-      if (compiles === 1) throw new Error('zz compile failed');
-      return compile(...args);
-    }) as typeof kid.agent.startStreamWithInjections;
-    const run = h.fw.runEphemeralToCompletion(kid.agent, kid.contextManager, { idleTimeoutMs: 150, idlePollMs: 20 }).then(() => null, (error: unknown) => error);
-    await until('the wait to retry', () => h.log.includes('waiting:kid'));
-    assert.match(String(await within("the first run's end", run, 8_000)), /stalled/, 'control: the idle watchdog ended the run');
-    const resumed = await h.fw.resumeAgent('kid', config);
-    resumed.contextManager.addMessage('user', [{ type: 'text', text: 'Go on.' }]);
-    const gate = new Gate();
-    held.gate = gate;
-    held.entered = false;
-    let again: Promise<unknown> = Promise.resolve(null);
-    let from = 0;
-    try {
-      h.fw.pushEvent({ type: 'external-message', source: 'test', content: 'zz-hold', metadata: { hold: true } } as unknown as ProcessEvent);
-      await until('the scheduler to hold in an event', () => held.entered);
-      again = h.fw.runEphemeralToCompletion(resumed.agent, resumed.contextManager, { idleTimeoutMs: 10_000 }).then(() => null, (error: unknown) => error);
-      await until('the resumed job to hold the name', () => h.fw.getAgent('kid') === resumed.agent);
-      assert.ok([...h.i.activeStartRetries.values()].includes('kid'), "control: the old turn's retry still waits");
-      from = h.traces.length;
-      await retriesEnded(h);
-    } finally {
-      gate.open();
-      held.gate = null;
-    }
-    assert.deepEqual(aborts(h.traces.slice(from), 'kid'), [], 'no inference:aborted under the name the resumed job holds');
-    assert.equal(compiles, 1, "no compile from the old turn's retry");
-    assert.equal(await within("the resumed run's end", again), null, "the resumed job's run ends without an error");
-  });
-
-  it('a job resumed under its name during the wait, which ends before the wait does: no inference:aborted under the name', async (t) => {
-    const h = await boot(t, { delayMs: 1_500, start: true });
-    const config = { model: 'zz-model', systemPrompt: 'system' };
-    const kid = await h.fw.createEphemeralAgent({ name: 'kid', ...config });
-    kid.contextManager.addMessage('user', [{ type: 'text', text: 'Do the task.' }]);
-    let compiles = 0;
-    const compile = kid.agent.startStreamWithInjections.bind(kid.agent);
-    kid.agent.startStreamWithInjections = (async (...args: Parameters<typeof compile>) => {
-      compiles++;
-      if (compiles === 1) throw new Error('zz compile failed');
-      return compile(...args);
-    }) as typeof kid.agent.startStreamWithInjections;
-    const run = h.fw.runEphemeralToCompletion(kid.agent, kid.contextManager, { idleTimeoutMs: 150, idlePollMs: 20 }).then(() => null, (error: unknown) => error);
-    await until('the wait to retry', () => h.log.includes('waiting:kid'));
-    assert.match(String(await within("the first run's end", run, 8_000)), /stalled/, 'control: the idle watchdog ended the run');
-    const resumed = await h.fw.resumeAgent('kid', config);
-    resumed.contextManager.addMessage('user', [{ type: 'text', text: 'Go on.' }]);
     assert.equal(await within("the resumed run's end", h.fw.runEphemeralToCompletion(resumed.agent, resumed.contextManager, { idleTimeoutMs: 10_000 }).then(() => null, (error: unknown) => error)), null, "the resumed job's run ends without an error");
-    assert.ok(!h.fw.getAgent('kid'), 'control: the name is vacant again');
-    assert.ok([...h.i.activeStartRetries.values()].includes('kid'), "control: the old turn's retry still waits");
-    const from = h.traces.length;
-    await retriesEnded(h);
-    assert.deepEqual(aborts(h.traces.slice(from), 'kid'), [], 'no inference:aborted under the name that the resumed job took');
+    assert.ok(resumedCompiled, "control: the resumed job compiled its own turn");
+    assert.deepEqual(aborts(h.traces, 'kid'), [GONE], 'nothing more under the name');
     assert.equal(compiles, 1, "no compile from the old turn's retry");
   });
 
