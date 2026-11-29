@@ -5,6 +5,7 @@ import { MembraneError } from '@animalabs/membrane';
 import { ContextManager as StoreWindow } from '@animalabs/context-manager';
 import { createMockResponse, HeldStream, MockYieldingStream } from './helpers/mock-membrane.js';
 import { fixture, eventually, ok, TS } from './helpers/coalescing-fixture.js';
+import { refusalOriginMark } from '../src/main-refusal-origin.js';
 import type { MainRefusal } from '../src/main-refusal.js';
 import type { FrameworkConfig } from '../src/types/framework.js';
 
@@ -121,6 +122,40 @@ async function baseRig(t: TestContext, opts: { framework?: Partial<FrameworkConf
   };
   return { f, fw, streams, records, signals, marks, marked, stored, incoming, adminMention, answered, markSent };
 }
+
+it('mismatched refusal origins are dropped without changing the built-in answer', async (t) => {
+  for (const [label, channelId, messageRef] of [
+    ['different message', ROOM, 'm-1'],
+    ['different channel', GENERAL, 'm-2'],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const r = await baseRig(t);
+      const bridge = r.f.framework.getMainRefusalBridge();
+      const binding = bridge.serverBinding('editor');
+      assert.ok(binding);
+      const refuse = async () => {
+        r.streams.push(() => new MockYieldingStream([refusal()]));
+        // Inject a single inconsistent request so no admission or merge can
+        // discard its origin before the turn-routing guard sees it.
+        (r.fw as unknown as { pendingRequests: unknown[] }).pendingRequests.push({
+          agentName: 'agent', reason: 'mcpl:channel-incoming', source: 'editor', timestamp: Date.now(),
+          channelId: ROOM, channelServerId: 'editor', answersMessageId: 'm-2',
+          ...refusalOriginMark({ serverId: 'editor', binding, channelId, messageRef }),
+        });
+        await r.f.framework.runUntilIdle();
+      };
+      await refuse();
+      await eventually(() => r.marks.length === 1, 'built-in refusal reaction');
+      assert.deepEqual(r.marked(), [['add_reaction', 'room', 'm-2']]);
+
+      const signals: MainRefusal[] = [];
+      bridge.takeOwnership(signal => { signals.push(signal); });
+      await refuse();
+      assert.equal(signals.length, 1);
+      assert.equal(signals[0].origin, undefined);
+    });
+  }
+});
 
 // Run identical target assertions with and without bridge ownership.
 for (const owner of [false, true]) {

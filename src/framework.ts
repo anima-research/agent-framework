@@ -42943,11 +42943,10 @@ export class AgentFramework {
         if (!this.agents.has(agentName)) continue;
         this.pendingRequests.push({
           agentName,
-          ...refusalOriginMark(refusalOriginOf(event)),
           reason: 'wake-onboarding',
           source: event.serverId,
           timestamp: Date.now(),
-          ...(event.channelId ? { channelId: event.channelId, channelServerId: event.serverId, ...(event.answersMessageId ? { answersMessageId: event.answersMessageId } : {}) } : {}),
+          ...(event.channelId ? { channelId: event.channelId, channelServerId: event.serverId, ...(event.answersMessageId ? { answersMessageId: event.answersMessageId } : {}), ...refusalOriginMark(refusalOriginOf(event)) } : {}),
           addressed: isAddressedMessage(event.tags as string[] | undefined),
           ...this.readsRowFor(placements.get(agentName) ?? placement, agentName),
         });
