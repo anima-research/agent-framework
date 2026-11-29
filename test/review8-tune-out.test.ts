@@ -717,6 +717,26 @@ test("65 follow-up (Isaac-3593): a reader fork whose queued note can't be delive
   }
 });
 
+test("AF #619: a kept loss notice is written at the next release even while a branch move's channel decisions are unread", () => {
+  const errors = mock.method(console, 'error', () => {});
+  const h = epochSetup();
+  try {
+    h.enter();
+    h.state.held = true;
+    h.coordinator.cancel('disc', 'disc:guild:a', 'subconscious', 'by Subconscious', 'Someone asked for you.', 'Subconscious');
+    h.state.noticeFails = true;
+    ownRunLosesNote(h);
+    assert.deepEqual(h.lossNotices(), [], 'premise: the note and the notice of its loss were both refused');
+    (h.coordinator as unknown as { branchMoved(sameBranch: boolean, before: undefined, logsUnread: boolean): void }).branchMoved(false, undefined, true);
+    h.state.noticeFails = false;
+    h.coordinator.runDeferredCancels();
+    assert.equal(h.lossNotices().length, 1, 'the kept notice is written');
+  } finally {
+    h.coordinator.stop();
+    errors.mock.restore();
+  }
+});
+
 test("65 follow-up (Isaac-3593, round 3): a loss notice that can't be written is traced at its first failure, kept, and written at the next release; the cancel still ends the hold", () => {
   const errors = mock.method(console, 'error', () => {});
   const h = epochSetup();
