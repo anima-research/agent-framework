@@ -40,6 +40,7 @@ export function allExceptStateId(primary: string | null | undefined): string {
 const NO_READER_REFUSAL = "Nothing was tuned out: no reader is running here to read a held channel, and this host doesn't "
   + "hold one without a reader, so tune_out isn't available here, and calling it again won't change that. If "
   + 'you need channels diverted, ask whoever runs this host.';
+const HOLDS_UNREAD_REFUSAL = "Nothing was tuned out: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 
 /** Defaults for tune_out tool params. */
 export const TUNE_OUT_DEFAULTS = {
@@ -1178,6 +1179,7 @@ export class TuneOutCoordinator {
   /** The branch `runStartedAt` is a place on (currentBranch), where the host names one. */
   private runBranch: string | undefined;
   private holdsBranch: string | undefined;
+  private holdsUnread = false;
   /** Where this run's rows begin on each branch it has been on, by branch (branchMoved): a move back to one keeps its start. */
   private readonly runStarts = new Map<string, number | undefined>();
   /**
@@ -1407,7 +1409,8 @@ export class TuneOutCoordinator {
     // those a surgery's hold keeps in memory, which a branch move counts too.
     const held = new Set<string>();
     const holding = !moved || this.channelRegistry.tuneOutsOnRecord().length > 0 || this.getAllExcept() !== null;
-    for (const m of holding ? [...this.hooks.getStoredMessages(), ...(moved ? this.keptMessages() : [])] : []) {
+    const stored = holding ? this.hooks.getStoredMessages() : undefined;
+    for (const m of stored ? [...stored, ...(moved ? this.keptMessages() : [])] : []) {
       const meta = m.metadata as { tuneOut?: { epochId?: string }; serverId?: string; channelId?: string } | undefined;
       const epochId = meta?.tuneOut?.epochId;
       if (!meta || !epochId || !meta.channelId) continue;
@@ -1416,7 +1419,7 @@ export class TuneOutCoordinator {
     }
     for (const key of moved ? new Set([...held, ...this.divertedSinceInvocation.keys()]) : held) {
       const [serverId, channelId] = this.channelOf(key);
-      this.rebuildTally(serverId, channelId);
+      this.rebuildTally(serverId, channelId, stored);
     }
     this.pruneLooks();
   }
@@ -1820,6 +1823,7 @@ export class TuneOutCoordinator {
     // No reader: no hold. One nothing summarizes would hand the resident an
     // undated backlog all at once when it ends.
     if (!this.readerAvailable()) return { ok: false, error: NO_READER_REFUSAL };
+    if (this.holdsUnread) return { ok: false, error: HOLDS_UNREAD_REFUSAL };
     if (this.hooks.isForkBound({ serverId, channelId })) {
       return {
         ok: false,
@@ -3233,13 +3237,18 @@ export class TuneOutCoordinator {
    * moved, and the cache keeps any look a refused write held only there.
    * Never throws.
    */
-  branchMoved(sameBranch = false, before?: ReadonlyMap<string, string | undefined>): void {
+  branchMoved(sameBranch = false, before?: ReadonlyMap<string, string | undefined>, logsUnread = false): void {
     if (this.stopped) return;
     if (!sameBranch) {
       this.lastLooksCache = undefined;
       this.dispositionsCache = null;
     }
-    if (before) this.leaveBranch(before);
+    if (logsUnread) {
+      this.suspendHolds();
+    } else if (before) {
+      this.holdsUnread = false;
+      this.leaveBranch(before);
+    }
     try {
       const branch = this.branchNow();
       if (branch !== undefined && this.runStarts.has(branch)) {
@@ -3284,6 +3293,15 @@ export class TuneOutCoordinator {
     }
   }
 
+  private suspendHolds(): void {
+    this.holdsUnread = true;
+    for (const key of new Set([...this.cadenceTimers.keys(), ...this.expiryTimers.keys(), ...this.pendingWakes.keys()])) {
+      if (key === TuneOutCoordinator.SCOPE_KEY) this.clearScopeTimers();
+      else this.clearTimers(...this.channelOf(key));
+    }
+    this.divertedSinceInvocation.clear();
+  }
+
   private leaveBranch(before: ReadonlyMap<string, string | undefined>): void {
     const source = this.holdsBranch;
     const destination = this.branchNow();
@@ -3309,7 +3327,8 @@ export class TuneOutCoordinator {
     for (const key of [...this.divertedSinceInvocation.keys()]) if (!survives(key)) this.divertedSinceInvocation.delete(key);
     let highest = -1;
     for (const cursor of this.readerCursor.values()) if (cursor > highest) highest = cursor;
-    if (this.runBranch !== source || !fromSource || origin!.branchPoint < highest) {
+    const roundTrip = destination !== undefined && destination === source && this.runBranch === source;
+    if (!roundTrip && (this.runBranch !== source || !fromSource || origin!.branchPoint < highest)) {
       this.readerCursor.clear();
       this.readerReturned.clear();
     }
@@ -3344,6 +3363,10 @@ export class TuneOutCoordinator {
 
   branchFollowed(): void {
     if (this.stopped || this.timersStopped) return;
+    if (!this.readerAvailable()) {
+      this.releaseAll('reader-ended', 'its reader ended', { retry: true });
+      return;
+    }
     try {
       this.resumeHolds('branch-move');
     } catch (err) {
@@ -4407,6 +4430,7 @@ export class TuneOutCoordinator {
 
   /** The epoch holding this channel, or null. Pure: the admission stage's lookup. */
   holdFor(serverId: string, channelId: string): { epochId: string } | null {
+    if (this.holdsUnread) return null;
     // Precedence: a per-channel epoch keeps its own hold (cadence, budget,
     // stamp); the all-except scope holds whatever else is not the exception.
     const state = this.channelRegistry.getTuneOutState(serverId, channelId);
@@ -4525,6 +4549,7 @@ export class TuneOutCoordinator {
     source: string,
   ): { ok: true; params: AllExceptParams } | { ok: false; error: string } {
     if (!this.readerAvailable()) return { ok: false, error: NO_READER_REFUSAL };
+    if (this.holdsUnread) return { ok: false, error: HOLDS_UNREAD_REFUSAL };
     const read = this.readOptions(opts, {
       durationSeconds: null,
       cadenceSeconds: `for the default, ${TUNE_OUT_DEFAULTS.cadenceSeconds}`,
@@ -5195,7 +5220,7 @@ export class TuneOutCoordinator {
    * held since its last look (lastLooks). Nothing holding the channel leaves
    * no count.
    */
-  private rebuildTally(serverId: string, channelId: string): void {
+  private rebuildTally(serverId: string, channelId: string, stored?: readonly StoredMessage[]): void {
     const key = this.key(serverId, channelId);
     const hold = this.holdFor(serverId, channelId);
     if (!hold || !this.readerAvailable()) {
@@ -5205,7 +5230,7 @@ export class TuneOutCoordinator {
     const ofChannel = inChannelOf(serverId, channelId);
     const inEpoch = (m: Pick<StoredMessage, 'metadata'>): boolean =>
       (m.metadata as { tuneOut?: { epochId?: string } } | undefined)?.tuneOut?.epochId === hold.epochId && ofChannel(m);
-    const rows = this.hooks.getStoredMessages().filter(inEpoch);
+    const rows = (stored ?? this.hooks.getStoredMessages()).filter(inEpoch);
     let count: number;
     if (this.forkReader) {
       count = this.unhandedBacklog(this.handOffKey(hold.epochId, serverId, channelId), rows).length;

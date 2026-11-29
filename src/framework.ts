@@ -16734,11 +16734,11 @@ export class AgentFramework {
         } catch (error) {
           holdsFollow = false;
           this.channelLogsUnread = true;
-          console.error("[operator] the channel decisions of the branch moved to could not be read, so the channels and their tune-outs keep what they had until a later move or switchBranch() reads them, or a start:", error);
+          console.error("[operator] the channel decisions of the branch moved to could not be read, so the channels keep what they had, and no tune-out holds a message, until a later move or switchBranch() reads them, or a start:", error);
         }
       }
-      this.tuneOutCoordinator?.branchMoved(sameBranch, holdsFollow ? held : undefined);
-      if (holdsFollow) this.remarkKeptWrites();
+      this.tuneOutCoordinator?.branchMoved(sameBranch, holdsFollow ? held : undefined, reads && !holdsFollow);
+      if (reads) this.remarkKeptWrites();
       let active: string[] | undefined;
       try {
         active = this.tuneOutCoordinator?.activeEpochIds();

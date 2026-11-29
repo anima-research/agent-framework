@@ -3060,7 +3060,6 @@ export class ChannelRegistry {
     return maps;
   }
 
-
   /**
    * Record that `channelId` was most recently seen with `label` (and,
    * optionally, DM identity/classification fields). Called from every
