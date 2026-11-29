@@ -4579,7 +4579,7 @@ export class EventGate {
       try {
         this.tellJudgeState(policyName, record, failed, wake ? [...state.events, ...state.queued] : state.events);
       } catch (err) {
-        console.error(`[gate] Rule ${quotedValue(policyName)}: could not tell the agents of its reply judge's state, and its batch goes on:`, err);
+        console.error(`[gate] Rule ${quotedValue(policyName)}: could not tell the agents of its reply judge's state; its batch is still handled by onError:`, err);
       }
       if (this.disposed) return;
     }
