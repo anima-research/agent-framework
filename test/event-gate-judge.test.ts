@@ -1482,6 +1482,7 @@ describe('the framework wires the reply judge', () => {
     assert.strictEqual(agent.rowInLatestRequest(first), 'left', 'a request that held a newer row whole and none of it');
     note(compiled([body(first, false), body(second, true)]));
     assert.strictEqual(agent.rowInLatestRequest(first), 'held', 'a request that held it cut');
+    assert.strictEqual(agent.rowInLatestRequest(second), 'held', 'a request that held it whole');
     const third = cm.addMessage('user', [{ type: 'text', text: 'three' }]);
     assert.strictEqual(agent.rowInLatestRequest(third), 'held', 'stored after the newest row the latest request held');
     cm.removeMessage(first);
@@ -2224,6 +2225,22 @@ describe('a judge that keeps failing tells the agent one time', () => {
     gate.dispose();
   });
 
+  it("J10g: the gate's notice ends with no second notice when each rule it names is removed, and a new run tells again", async () => {
+    const judge = scriptedJudge();
+    const { gate, messages } = makeGate(writeConfig('j10g.json', THREE_RULES), { judge: judge.fn });
+    await quietly(async () => {
+      for (const rule of ['ambient', 'garden', 'ambient']) await failFor(gate, judge, rule);
+      assert.strictEqual(failingNotices(messages).length, 1, "the gate's notice");
+      gate.removePolicy('ambient');
+      gate.removePolicy('garden');
+      for (let i = 0; i < 3; i++) await failFor(gate, judge, 'porch');
+    });
+    assert.strictEqual(failingNotices(messages).length, 2);
+    assert.ok(textOf(failingNotices(messages)[1]!).includes('failed its last 3 requests for the wake rule "porch"'), textOf(failingNotices(messages)[1]!));
+    assert.strictEqual(answeringNotices(messages).length, 0);
+    gate.dispose();
+  });
+
   it('J10: when the named rule is removed, or its behavior changes, no notice says that the judge answers, and the next rule to fail 3 times in a row is named', async () => {
     for (const how of ['removed', 'changed'] as const) {
       const judge = scriptedJudge();
@@ -2260,7 +2277,7 @@ describe('a judge that keeps failing tells the agent one time', () => {
     gate.dispose();
   });
 
-  it("J11: gate_status's errors hold a note for a rule exactly while it has failed 3 times in a row or more", async () => {
+  it("J11: gate_status's errors hold a note while the gate's run of failures is 3 or more, and a note for a rule with 3 failures of its own that the run's note doesn't name", async () => {
     const judge = scriptedJudge();
     const { gate } = makeGate(writeConfig('j11.json', TWO_RULES), { judge: judge.fn });
     const notes = () => gate.getStatus().errors.filter((e) => e.includes('reply judge has failed'));

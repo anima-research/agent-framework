@@ -286,6 +286,7 @@ interface JudgeRecord {
 interface JudgeNotice {
   form: 'rule' | 'gate';
   policyName: string;
+  rules: readonly string[];
   agents: ReadonlySet<string>;
   placement: WritePlacement;
 }
@@ -3084,7 +3085,11 @@ export class EventGate {
       const record = this.judgeRecords.get(name);
       if (record) record.failing = 0;
     }
-    this.judgeNotices = this.judgeNotices.filter((n) => n.form === 'gate' || (!removed.includes(n.policyName) && !cleared.includes(n.policyName)));
+    const gone = new Set([...removed, ...cleared]);
+    this.judgeNotices = this.judgeNotices.flatMap((n) => {
+      const rules = n.rules.filter((name) => !gone.has(name));
+      return rules.length > 0 ? [{ ...n, rules }] : [];
+    });
     for (const name of [...removed, ...cleared]) {
       this.judgeRun.failing -= this.judgeRun.byRule.get(name) ?? 0;
       this.judgeRun.byRule.delete(name);
@@ -4630,7 +4635,7 @@ export class EventGate {
         const agents = new Set([...n.agents].filter((name) => !untold.includes(name)));
         return agents.size > 0 ? [{ ...n, agents }] : [];
       });
-      this.judgeNotices.push({ form, policyName, agents: new Set(untold), placement });
+      this.judgeNotices.push({ form, policyName, rules: form === 'rule' ? [policyName] : runRules, agents: new Set(untold), placement });
     }
   }
 
@@ -4659,7 +4664,7 @@ export class EventGate {
       this.addMessageFn('user', [{ type: 'text', text }], { system: true, kind, policyName }, undefined, placement, audience);
       return true;
     } catch (err) {
-      console.error(`[gate] Rule ${quotedValue(policyName)}: the notice that its reply judge ${kind === 'gate-judge-failing' ? 'keeps failing' : 'answers again'} may not have been written; ${kind === 'gate-judge-failing' ? 'a later failure of the rule that reaches an agent' : "the judge's next answer for the rule"} tries again:`, err);
+      console.error(`[gate] Rule ${quotedValue(policyName)}: the notice that its reply judge ${kind === 'gate-judge-failing' ? 'keeps failing' : 'answers again'} may not have been written; ${kind === 'gate-judge-failing' ? 'a later failure that reaches the agents tries again' : "the judge's next verdict that ends the notice tries again"}:`, err);
       return false;
     }
   }
@@ -5266,7 +5271,7 @@ export class EventGate {
       if (!record || record.failing < JUDGE_FAILING_STREAK || run?.rules.includes(name)) return [];
       return [
         `the reply judge has failed its last ${record.failing} requests for the rule ${quotedValue(name)} (the newest: ${record.last?.reason ?? ''}), `
-        + `so its batches ${fallback}; the host's judge model or provider may not serve it (GateOptions.judge)`,
+        + `so its batches ${fallback}`,
       ];
     })];
   }
