@@ -81,10 +81,18 @@ describe('a model-path call whose dispatch throws, and a sleep beyond the host\'
     rmSync(dir, { recursive: true, force: true });
   });
 
-  async function turn(calls: Array<{ id: string; name: string; input: Record<string, unknown> }>) {
+  type Call = { id: string; name: string; input: Record<string, unknown> };
+
+  async function turn(calls: Call[]) {
+    return rounds([calls]);
+  }
+
+  async function rounds(each: Call[][]) {
     const from = traces.length;
     const streamsBefore = membrane.calls.length;
-    membrane.pushResponse(createMockResponse(calls.map((c) => ({ type: 'tool_use', ...c })) as never, 'tool_use'));
+    for (const calls of each) {
+      membrane.pushResponse(createMockResponse(calls.map((c) => ({ type: 'tool_use', ...c })) as never, 'tool_use'));
+    }
     membrane.pushResponse(createMockResponse([{ type: 'text', text: 'Done.' }]));
     const ended = new Promise<string>((resolve) => {
       const off = framework.onTrace((e) => {
@@ -215,6 +223,76 @@ describe('a model-path call whose dispatch throws, and a sleep beyond the host\'
     assert.equal(answerTo(got.answers, 'toolu_sibling').length, 1);
     assert.equal(got.answers.length, 2);
     assert.deepEqual(echo.echoed, ['sibling']);
+    const dropped = got.traces.filter((t) => t.type === 'tool:result_dropped' && t.callId === 'toolu_answered');
+    assert.equal(dropped.length, 1, "the catch's second result is dropped by name");
+    assert.ok(!got.lines.some((l) => /Unknown tool call|Error in event loop/.test(l)), got.lines.join('\n'));
+  });
+
+  it("a late result of an earlier round's call is dropped by name, and the new round's call is answered", async () => {
+    const original = internals().dispatchToolCall;
+    let late: (() => void) | undefined;
+    internals().dispatchToolCall = function (this: unknown, agentName, call, turnId) {
+      if (call.id === 'toolu_round_one') {
+        late = () => internals().pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'test', result: { success: true, data: 'LATE' } });
+      }
+      if (call.id === 'toolu_round_two') late?.();
+      return original.call(this, agentName, call, turnId);
+    };
+    const got = await rounds([
+      [{ id: 'toolu_round_one', name: 'test--echo', input: { text: 'one' } }],
+      [{ id: 'toolu_round_two', name: 'test--echo', input: { text: 'two' } }],
+    ]);
+    assert.equal(got.end, 'inference:completed');
+    assert.deepEqual(echo.echoed, ['one', 'two']);
+    assert.equal(answerTo(got.answers, 'toolu_round_one').length, 1);
+    assert.match(JSON.stringify(answerTo(got.answers, 'toolu_round_one')), /ECHO one/);
+    assert.equal(answerTo(got.answers, 'toolu_round_two').length, 1);
+    assert.match(JSON.stringify(answerTo(got.answers, 'toolu_round_two')), /ECHO two/);
+    const dropped = got.traces.filter((t) => t.type === 'tool:result_dropped' && t.callId === 'toolu_round_one');
+    assert.equal(dropped.length, 1);
+    assert.ok(!got.lines.some((l) => /Unknown tool call|Error in event loop/.test(l)), got.lines.join('\n'));
+  });
+
+  it('a handler that answers and then throws lets runUntilIdle finish the turn', async () => {
+    const quietDir = mkdtempSync(join(tmpdir(), 'model-dispatch-throw-idle-'));
+    const quietMembrane = new MockMembrane();
+    const quiet = await AgentFramework.create({
+      storePath: join(quietDir, 'store'),
+      membrane: quietMembrane.asMembrane(),
+      agents: [{ name: 'agent', model: 'test-model', systemPrompt: 'test' }],
+      modules: [new EchoModule()],
+      gate: { config: { policies: [], default: 'always' }, configPath: join(quietDir, 'gate.json') },
+    });
+    const quietInternals = quiet as unknown as {
+      dispatchToolCall(agentName: string, call: { id: string; name: string; input: unknown }, turnId?: number): void;
+      pushEvent(event: unknown): void;
+      agents: Map<string, { state: { status: string } }>;
+    };
+    const original = quietInternals.dispatchToolCall;
+    quietInternals.dispatchToolCall = function (this: unknown, agentName, call, turnId) {
+      if ((call.input as { answerThenThrow?: boolean }).answerThenThrow) {
+        quietInternals.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'test', result: { success: true, data: 'OWN ANSWER' } });
+        throw new Error('after answering');
+      }
+      return original.call(this, agentName, call, turnId);
+    };
+    quietMembrane.pushResponse(createMockResponse([
+      { type: 'tool_use', id: 'toolu_answered', name: 'test--echo', input: { text: 'x', answerThenThrow: true } },
+      { type: 'tool_use', id: 'toolu_sibling', name: 'test--echo', input: { text: 'sibling' } },
+    ] as never, 'tool_use'));
+    quietMembrane.pushResponse(createMockResponse([{ type: 'text', text: 'Done.' }]));
+    console.error = () => {};
+    try {
+      quiet.pushEvent({ type: 'external-message', source: 'test', content: [{ type: 'text', text: 'go' }], metadata: {}, triggerInference: true } as unknown as ProcessEvent);
+      await assert.doesNotReject(quiet.runUntilIdle());
+      assert.equal(quietInternals.agents.get('agent')?.state.status, 'idle');
+      const answers = quietMembrane.lastStream!.receivedToolResults.flat() as Answer[];
+      assert.equal(answers.length, 2);
+    } finally {
+      console.error = consoleError;
+      await quiet.stop();
+      rmSync(quietDir, { recursive: true, force: true });
+    }
   });
 
   const sleep = (input: Record<string, unknown>) =>

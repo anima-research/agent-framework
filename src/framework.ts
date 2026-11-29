@@ -19818,6 +19818,19 @@ export class AgentFramework {
           agentStatus: agent.state.status,
           result: event.result,
         });
+      } else if (!agent.state.pending.has(event.callId)) {
+        console.warn(
+          `[framework] Dropping tool-result for agent '${event.agentName}' (callId=${event.callId}): ` +
+          `the call is no longer pending. It was answered already, or it belongs to an earlier round.`,
+        );
+        this.emitTrace({
+          type: 'tool:result_dropped',
+          agentName: event.agentName,
+          callId: event.callId,
+          agentStatus: agent.state.status,
+          result: event.result,
+        });
+        return;
       }
       // The round's last pending result: let modules catch up with what the
       // batch's tools did (the workspace scans `on-agent-action` mounts) before
