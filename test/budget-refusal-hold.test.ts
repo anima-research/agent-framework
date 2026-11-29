@@ -2714,10 +2714,11 @@ describe('a turn refused for budget while compression is pending waits idle, and
     });
   });
 
-  it("a merged start routed to its second member's channel, carrying a wait that no member carries, puts the folded request back in its own place, though it shares its first member's identity", async () => {
+  for (const stated of [false, true]) it(`a merged start routed to its second member's channel, carrying a wait that no member carries, puts the folded request back in its own place, though it shares its first member's identity${stated ? ', and a stated wait that holds the unfolded list keeps the two apart' : ''}`, async () => {
     await withCompression({ fitAt: Infinity, refuseFrom: 2 }, async (c) => {
       const t = await resident({ maintenanceIntervalMs: 0, replies: ['Hi', 'Answered other'] });
       t.internal.budgetHoldRecheckMs = 60_000;
+      const waits = t.internal.providerWaits as unknown as { set(agentName: string, model: string, ms: number, reason: string): unknown };
       try {
         const probe = { agentName: 'zz-nobody', reason: 'zz-probe', source: 'test', timestamp: Date.now() };
         t.internal.pendingRequests.push(probe);
@@ -2744,7 +2745,12 @@ describe('a turn refused for budget while compression is pending waits idle, and
           [MERGED]: [first, second],
         } as unknown as (typeof t.internal.pendingRequests)[number]);
         await t.framework.suppressMessages('prime', { messageIds: [t.rowWith('go').id] });
+        if (stated) waits.set('prime', 'test-model', 60_000, 'zz wait');
         await t.internal.processInferenceRequests();
+        if (stated) {
+          t.framework.releaseProviderWait('prime', 'test-model', 'test');
+          await t.internal.processInferenceRequests();
+        }
         assert.ok(await pollUntil(() => t.of('inference:aborted').length === 1), 'the start carrying the wait was dropped, its row gone');
         assert.ok(await pollUntil(() => t.stored().includes('Answered other')), 'its first member runs as its own turn');
       } finally {

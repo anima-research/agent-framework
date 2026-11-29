@@ -23469,7 +23469,10 @@ export class AgentFramework {
           const wait = budgetWaitOf(r);
           const waitMarked = wait !== undefined && !batch.some((m) => budgetWaitOf(m) !== undefined);
           if (waitMarked && !batch.some((m) => this.sameInferenceRequest(m, r))) {
+            // Put back beside its batch, the start is the held turn, not its
+            // first member, so it takes an identity of its own (heldAs).
             const { [MERGED_BATCH]: _batch, ...folded } = r as MarkedRequest;
+            folded[REQUEST_ID] = ++nextRequestId;
             return [...batch, folded];
           }
           const own = r.wakeChannels?.filter((c) => !batch.some((m) => m.wakeChannels?.some((x) => sameChannel(x, c))));
