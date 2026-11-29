@@ -2002,7 +2002,7 @@ export class TuneOutCoordinator {
    * one is left. Never throws.
    */
   runDeferredCancels(): void {
-    if (this.stopped || this.holdsUnread) return;
+    if (this.stopped) return;
     if (this.deferredCancels.size === 0 && this.lossNotices.size === 0 && !this.markerPending && !this.lossRecordUnread) return;
     if (this.writesHeldNow()) {
       // Writes are held for some agent. A loss notice is held only where
@@ -2030,6 +2030,7 @@ export class TuneOutCoordinator {
       this.markerPending = this.runMarker();
     }
     this.writePendingMarker();
+    if (this.holdsUnread) return;
     let failed = false;
     for (const key of [...this.deferredCancels.keys()]) {
       if (this.stopped) break;
