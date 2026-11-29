@@ -25,9 +25,9 @@
     doesn't wake them.
   - A move can fail to read the channel logs. The host then logs the error,
     and the channels keep their decisions. After such a failure, no tune-out
-    holds a message until the logs are read. Until then, `tune_out` refuses
-    as well. So the resident gets every message of a channel they tuned out,
-    and nothing tells them why. A switch to the current branch reads the
-    logs again, and so does any other move.
+    holds a message until the logs are read. Until then, `tune_out` and
+    `cancel_tuneout` refuse as well. So the resident gets every message of a
+    channel they tuned out, and nothing tells them why. A switch to the
+    current branch reads the logs again, and so does any other move.
   - After a move, the subconscious now reads its standing notes from the new
     branch.
