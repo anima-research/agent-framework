@@ -19821,7 +19821,7 @@ export class AgentFramework {
       } else if (!agent.state.pending.has(event.callId)) {
         console.warn(
           `[framework] Dropping tool-result for agent '${event.agentName}' (callId=${event.callId}): ` +
-          `the call is no longer pending. It was answered already, or it belongs to an earlier round.`,
+          `the agent has no pending call with this id.`,
         );
         this.emitTrace({
           type: 'tool:result_dropped',
