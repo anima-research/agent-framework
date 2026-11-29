@@ -41,6 +41,7 @@ const NO_READER_REFUSAL = "Nothing was tuned out: no reader is running here to r
   + "hold one without a reader, so tune_out isn't available here, and calling it again won't change that. If "
   + 'you need channels diverted, ask whoever runs this host.';
 const HOLDS_UNREAD_REFUSAL = "Nothing was tuned out: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
+const HOLDS_UNREAD_CANCEL = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 
 /** Defaults for tune_out tool params. */
 export const TUNE_OUT_DEFAULTS = {
@@ -2001,7 +2002,7 @@ export class TuneOutCoordinator {
    * one is left. Never throws.
    */
   runDeferredCancels(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.holdsUnread) return;
     if (this.deferredCancels.size === 0 && this.lossNotices.size === 0 && !this.markerPending && !this.lossRecordUnread) return;
     if (this.writesHeldNow()) {
       // Writes are held for some agent. A loss notice is held only where
@@ -4088,6 +4089,7 @@ export class TuneOutCoordinator {
     /** The lifecycle state the channel returns to (a tool close ends in 'closed'). */
     nextState: 'open' | 'closed' = 'open',
   ): { ok: true; deferred?: true; noteDropped?: true } | { ok: false; error: string } {
+    if (this.holdsUnread) return { ok: false, error: HOLDS_UNREAD_CANCEL };
     return this.endTuneOut(serverId, channelId, source, reason, subconsciousNote, noteAuthor, nextState);
   }
 
@@ -4444,6 +4446,7 @@ export class TuneOutCoordinator {
 
   /** The channel unprefixed speech lands in while an all-except hold is active, with its server, else null. */
   focusChannel(): ChannelRef | null {
+    if (this.holdsUnread) return null;
     const except = this.getAllExcept()?.params.except;
     return except ? { serverId: except.serverId, channelId: except.channelId } : null;
   }
@@ -4705,6 +4708,7 @@ export class TuneOutCoordinator {
     note?: string,
     noteAuthor?: string,
   ): { ok: true; deferred?: true; noteDropped?: true } | { ok: false; error: string } {
+    if (this.holdsUnread) return { ok: false, error: HOLDS_UNREAD_CANCEL };
     return this.endAllExcept(source, reason, note, noteAuthor);
   }
 
