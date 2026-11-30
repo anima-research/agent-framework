@@ -26079,7 +26079,7 @@ export class AgentFramework {
     const what = `${mutation.kind === 'edit' ? 'an edit' : 'a removal'} of row ${mutation.id}`;
     try {
       if (!this.storeOrKeepMutation(agent, mutation, () => ({ ...write, heldAt: Date.now(), heldOrder: ++this.heldWritesKept }), true)) {
-        console.error(`[surgery] ${what}, kept in memory, found no such row on the branch the move landed on, so it is skipped`);
+        console.error(`[surgery] ${what}, kept in memory, found no such row on the branch the move landed on (that branch doesn't hold it, or an earlier change kept in this hold removed it), so it is skipped`);
       }
     } catch (error) {
       console.error(`[surgery] ${what}, kept in memory, threw at the release, and may or may not have taken effect:`, error);
@@ -36350,9 +36350,11 @@ export class AgentFramework {
     const slot = this.registry.ownSlotOf(agent.name);
     const reads = (write: HeldMutation): boolean =>
       write.heldFor === agent || sameSlot(this.registry.ownSlotOf(write.heldFor.name), slot);
-    const mutations = [...(this.surgeryHeldWrites ?? []), ...[...(this.heldForRecovery?.values() ?? [])].flat()]
-      .filter((write): write is HeldMutation => 'mutation' in write && reads(write))
-      .sort((a, b) => a.heldOrder - b.heldOrder);
+    const mutations: HeldMutation[] = [];
+    for (const queue of [this.surgeryHeldWrites ?? [], ...(this.heldForRecovery?.values() ?? [])]) {
+      for (const write of queue) if ('mutation' in write && reads(write)) mutations.push(write);
+    }
+    mutations.sort((a, b) => a.heldOrder - b.heldOrder);
     if (mutations.length === 0) return undefined;
     const cm = agent.getContextManager();
     const rows = new Map<MessageId, ContentBlock[] | null>();

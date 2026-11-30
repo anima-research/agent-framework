@@ -640,4 +640,24 @@ describe("a module's edits and removals while the store is held", () => {
     open();
     await rollback;
   });
+
+  it("a second removal of one row during a hold doesn't throw, and the release skips it with a log line", async () => {
+    const { inHold, open, move } = gatedSwitch();
+    await inHold;
+    ctx().removeMessage(ids[1]!);
+    ctx().removeMessage(ids[1]!);
+    assert.equal(framework.getHostModeStatus().deferredWrites, 2, 'both wait');
+    const logged: string[] = [];
+    const quiet = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args.map(String).join(' ')); };
+    try {
+      open();
+      await move;
+    } finally {
+      console.error = quiet;
+    }
+    assert.deepEqual(texts(), ['m1', 'm3', 'm4', 'm5']);
+    assert.equal(logged.filter((line) => line.includes('or an earlier change kept in this hold removed it), so it is skipped')).length, 1, logged.join('\n'));
+    assert.deepEqual(lostAlerts(), []);
+  });
 });

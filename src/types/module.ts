@@ -526,7 +526,8 @@ export interface ModuleContext {
    *
    * While edits and removals wait in memory (editMessage), it shows them.
    * A removed row reads as null, and so does each row of its body. An
-   * edited row has its new content.
+   * edited row has its new content as given, also a `tool_use` input that
+   * the store would mend when it applies the edit.
    */
   getMessage(id: MessageId): ModuleMessage | null;
 
@@ -551,7 +552,8 @@ export interface ModuleContext {
    *
    * While edits and removals wait in memory (editMessage), the rows show
    * them where they would reach the store that the query reads, as
-   * getMessage does. The count leaves out the rows that a removal takes.
+   * getMessage does, with an edit's content as given. The count leaves out
+   * the rows that a removal takes.
    */
   queryMessages(filter: MessageQuery, opts?: { forAgent?: string }): MessageQueryResult;
 

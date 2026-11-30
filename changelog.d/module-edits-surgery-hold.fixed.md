@@ -15,8 +15,9 @@
   module's `getMessage` and `queryMessages` show the changes that wait, and
   its `findMessageByExternalId` keeps a removed row's entry. A malformed
   edit, an edit of a shard, and a change of a row that the store doesn't
-  hold still throw at once. Two kinds of edit no longer throw at the module
-  during a hold. One is an edit that the store refuses at the release, such
-  as one that would split a tool pair. The other is an edit of a row that an
-  earlier change in the same hold removed. The release logs each, and where
-  the store threw, a `store-held-lost` alert tells the operator.
+  hold still throw at once. Two kinds of change no longer throw at the
+  module during a hold. One is an edit that the store refuses at the
+  release, such as one that would split a tool pair. The other is a change
+  of a row that an earlier change in the same hold removed, such as a
+  second removal of one row. The release logs each, and where the store
+  threw, a `store-held-lost` alert tells the operator.
