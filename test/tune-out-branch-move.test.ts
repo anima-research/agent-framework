@@ -902,6 +902,22 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
 
       const close = await registry.handleChannelToolCall('channel_close', { channelId: 'noisy' }, { kind: 'agent', agentName: 'agent' });
       assert.deepEqual([close.success, close.error], [false, UNREAD_CANCEL], 'a close is refused for the unread decisions, not as a tuned-out channel');
+      const other = await registry.handleChannelToolCall('channel_close', { channelId: 'work' }, { kind: 'agent', agentName: 'agent' });
+      assert.deepEqual([other.success, other.error], [false, UNREAD_CANCEL], "so is a close of a channel open on the branch left, whose decision on this branch wasn't read");
+      assert.equal(registry.getDesiredState('editor', 'work'), 'open', 'and nothing was written for it');
+      const open = await registry.handleChannelToolCall('channel_open', { channelId: 'work' }, { kind: 'agent', agentName: 'agent' });
+      assert.deepEqual([open.success, open.error], [false, UNREAD_CANCEL], 'and an open');
+      const decline = await registry.handleChannelToolCall('channel_decline', { channelId: 'work', messageId: 'm-none' }, { kind: 'agent', agentName: 'agent' });
+      assert.deepEqual([decline.success, decline.error], [false, UNREAD_CANCEL], 'and a decline');
+      const housekeeping = await (registry as unknown as { handleChannelToolCall(tool: string, input: Record<string, unknown>, caller: { kind: 'module'; moduleName: string }): Promise<{ success: boolean; error?: string; isError?: boolean }> })
+        .handleChannelToolCall('channel_close', { channelId: 'work', source: 'subscription-gc', overrideExplicitOpen: true }, { kind: 'module', moduleName: 'subscription-gc' });
+      assert.deepEqual([housekeeping.success, housekeeping.error, housekeeping.isError], [false, UNREAD_CANCEL, false], "a module's close is refused too, as one it stands down on");
+      const list = await registry.handleChannelToolCall('channel_list', {}, { kind: 'agent', agentName: 'agent' }) as unknown as { data: Array<{ id: string; desired: string }> };
+      assert.deepEqual(list.data.filter((c) => ['work', 'noisy'].includes(c.id)).map((c) => [c.id, c.desired]).sort(), [['noisy', 'unknown'], ['work', 'unknown']],
+        "the list says this branch's decisions are unknown");
+      const note = (f.framework as unknown as { tunedOutSendNote(agent: string, channel: { serverId: string; channelId: string }): string | undefined })
+        .tunedOutSendNote('agent', { serverId: 'editor', channelId: 'noisy' });
+      assert.equal(note, undefined, "a send into the channel isn't told that it stays tuned out");
       assert.deepEqual(f.framework.listPolicyEpochs(), [], 'no tune-out is listed in force');
       const reader = await coordinatorOf(f).handleSubconsciousTool('cancel_tuneout', { channelId: 'work' });
       assert.deepEqual([reader.success, reader.error], [false, UNREAD_CANCEL], "the reader's cancel says the same before it looks the channel up");
@@ -915,7 +931,7 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
     } finally { error.mock.restore(); await f.close(); }
   });
 
-  it("while a move's channel logs are unread, closing the excepted channel of the branch left's focus is refused for that reason alone (AF #619 R2-1)", async () => {
+  it("while a move's channel logs are unread, closing the excepted channel of the branch left's focus is refused as any close is, and ends nothing (AF #619 R2-1)", async () => {
     const f = await withSub();
     const error = mock.method(console, 'error', () => {});
     try {
@@ -934,8 +950,12 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
       } finally { registry.store.getStateJson = read; }
 
       const close = await registry.handleChannelToolCall('channel_close', { channelId: 'work' }, { kind: 'agent', agentName: 'agent' });
-      assert.equal(close.success, false);
-      assert.equal(close.error, `The close wasn't recorded: ${UNREAD_CANCEL}`);
+      assert.deepEqual([close.success, close.error], [false, UNREAD_CANCEL], 'as any close is while the decisions are unread');
+      await f.send('channels/changed', { removed: ['work'] });
+      const gone = await registry.handleChannelToolCall('channel_close', { channelId: 'work' }, { kind: 'agent', agentName: 'agent' });
+      assert.deepEqual([gone.success, gone.error], [false, 'No channel has the id "work", so nothing ran. channel_list shows the channel ids.'],
+        'and once its server no longer registers it, the name is no focus: none holds');
+      assert.ok(coordinatorOf(f).getAllExcept(), "and the branch left's focus wasn't ended by either close");
     } finally { error.mock.restore(); await f.close(); }
   });
 
@@ -963,8 +983,10 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
       assert.match(unread[0]!.message, /switchBranch\(\)/, 'it names the recovery');
       assert.deepEqual(alerts.filter((a) => a.kind === 'channel-logs-unread-clear'), [], 'premise: not cleared yet');
 
+      error.mock.resetCalls();
       await moves(f).switchBranch(branchNow(f));
-      assert.equal(alerts.filter((a) => a.kind === 'channel-logs-unread-clear').length, 1, 'the read clears it');
+      assert.deepEqual(alerts.filter((a) => a.kind === 'channel-logs-unread-clear').map((a) => a.message), ['the channel decisions of the branch moved to were read again'], 'the read clears it');
+      assert.ok(error.mock.calls.some((c) => String(c.arguments[0]).startsWith('[operator] the channel decisions of the branch moved to were read again')), 'and says so on stderr');
       await moves(f).switchBranch(branchNow(f));
       assert.equal(alerts.filter((a) => a.kind === 'channel-logs-unread-clear').length, 1, 'and a later move clears nothing again');
     } finally { error.mock.restore(); await f.close(); }
