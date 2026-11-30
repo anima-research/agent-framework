@@ -230,6 +230,8 @@ export type DesiredChannelState = 'open' | 'closed' | 'tuned-out';
  * must keep arriving for the subconscious); the divert-don't-wake behavior
  * is applied downstream at ingestion.
  */
+export const CHANNEL_DECISIONS_UNREAD = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
+
 export interface TuneOutParams {
   /** Identity of this tune-out epoch. Stamped into diverted messages
    *  (`metadata.tuneOut = { epochId }`) for permanent main-view exclusion
@@ -1415,6 +1417,7 @@ export class ChannelRegistry {
    *  Provenance is kept so reconcile can tell a pure default (nobody ever
    *  decided) from a real decision (agent-tool, invitation-declined, …). */
   private desiredStates = new Map<string, DesiredStateEntry>();
+  private decisionsUnread = false;
 
   /** One-time migration inputs from the retired recipe auto-open policy. */
   private legacyPolicies = new Map<string, 'auto' | 'manual' | string[]>();
@@ -1785,8 +1788,16 @@ export class ChannelRegistry {
    * (`mcpl:channel-reconcile-failed`), and the other channels go on.
    */
   branchMoved(): void {
-    const lifecycle = this.readLifecycleLog();
-    const labels = this.readLabelHistoryLog();
+    let lifecycle;
+    let labels;
+    try {
+      lifecycle = this.readLifecycleLog();
+      labels = this.readLabelHistoryLog();
+    } catch (err) {
+      this.decisionsUnread = true;
+      throw err;
+    }
+    this.decisionsUnread = false;
     if (!lifecycle || !labels) return;
     this.desiredStates = lifecycle.desiredStates;
     this.migratedLegacyPolicies = lifecycle.migratedLegacyPolicies;
@@ -4352,6 +4363,14 @@ export class ChannelRegistry {
    * never reach the agent.
    */
   private tunedOutRefusal(tool: string, entry: ChannelEntry): ToolResult {
+    if (this.decisionsUnread) {
+      return {
+        success: false,
+        isError: true,
+        error: CHANNEL_DECISIONS_UNREAD,
+        data: { refusal: 'decisions-unread', channelId: entry.descriptor.id, serverId: entry.serverId },
+      };
+    }
     return {
       success: false,
       isError: true,

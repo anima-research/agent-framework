@@ -136,7 +136,7 @@ import { isSilentHeartbeatMarker, isVisiblyEmptyContent, NON_STRING_TEXT_PLACEHO
 import { isProseTargetToken, parseProsePrefix, parseHybridProsePrefix } from './mcpl/prose-grammar.js';
 import { detectKnownToolWrapperProse } from './tool-wrapper-prose-guard.js';
 import { InferenceRouter } from './mcpl/inference-router.js';
-import { ChannelRegistry, TUNE_OUT_REPLACED, connectorText, desiredStateInLog, destinationKey, journalToolDescription, NON_HOLDER_CHANNEL_DESCRIPTIONS, NO_CHANNEL_EXAMPLE, NO_PERSON_EXAMPLE, qualifiedChannelName, sameChannel, type ChannelRef, type ChannelToolOrigin, type PublishDestination, type PublishOutcome, type SelectedForOpening } from './mcpl/channel-registry.js';
+import { ChannelRegistry, CHANNEL_DECISIONS_UNREAD, TUNE_OUT_REPLACED, connectorText, desiredStateInLog, destinationKey, journalToolDescription, NON_HOLDER_CHANNEL_DESCRIPTIONS, NO_CHANNEL_EXAMPLE, NO_PERSON_EXAMPLE, qualifiedChannelName, sameChannel, type ChannelRef, type ChannelToolOrigin, type PublishDestination, type PublishOutcome, type SelectedForOpening } from './mcpl/channel-registry.js';
 import { KEEP_IDLE_MS, KEEP_NEWEST, ProseDraftStore, draftState, uncertainAttempt, type Draft, type DraftAttempt, type DraftReason, type DraftState, type InheritedRisk } from './prose-drafts.js';
 import { ConversationRouter, CONVERSATION_ROUTING_DEPRECATION_NOTICE } from './mcpl/conversation-router.js';
 import {
@@ -13131,7 +13131,7 @@ export class AgentFramework {
    * agent nor a task: ending one leaves both running.
    */
   listPolicyEpochs(): PolicyEpoch[] {
-    if (!this.channelRegistry) return [];
+    if (!this.channelRegistry || this.channelLogsUnread) return [];
     const owner = this.registry.primary();
     const epochs: PolicyEpoch[] = [];
     for (const entry of this.channelRegistry.listChannelsRaw()) {
@@ -16730,11 +16730,17 @@ export class AgentFramework {
       if (reads) {
         try {
           this.channelRegistry?.branchMoved();
-          this.channelLogsUnread = false;
+          if (this.channelLogsUnread) {
+            this.channelLogsUnread = false;
+            this.opsAlert('channel-logs-unread-clear', 'framework', 'the channel decisions were read again: tune-outs hold messages again', { skipLog: true });
+          }
         } catch (error) {
           holdsFollow = false;
           this.channelLogsUnread = true;
           console.error("[operator] the channel decisions of the branch moved to could not be read, so the channels keep what they had, and no tune-out holds a message, until a later move or switchBranch() reads them, or a start:", error);
+          this.opsAlert('channel-logs-unread', 'framework',
+            "the channel decisions of the branch moved to couldn't be read, so no tune-out holds a message on this host and tune_out refuses, "
+            + `until switchBranch() to the current branch, a later move or a start reads them: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
       this.tuneOutCoordinator?.branchMoved(sameBranch, holdsFollow ? held : undefined, reads && !holdsFollow);
@@ -37269,6 +37275,9 @@ export class AgentFramework {
           const scope = coordinator.getAllExcept();
           if (!scope || scope.params.except.serverId !== serverId || scope.params.except.channelId !== channelId) return undefined;
           const unregistered = opts?.unregistered === true;
+          if (this.channelLogsUnread) {
+            throw new Error(`${unregistered ? "The focus on it wasn't ended" : "The close wasn't recorded"}: ${CHANNEL_DECISIONS_UNREAD}`);
+          }
           const { epochId } = scope.params;
           // Whether this hold has ended, read when an answer is built: after
           // the close's transport round-trip, during which a release that

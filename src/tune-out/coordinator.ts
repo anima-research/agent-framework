@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto';
 import { authorLine, authorNamed, beginsWithAuthorLine } from '../author-presentation.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import type { StoredMessage } from '@animalabs/context-manager';
-import { qualifiedChannelName, type ChannelRef, type ChannelRegistry, type TuneOutParams } from '../mcpl/channel-registry.js';
+import { qualifiedChannelName, CHANNEL_DECISIONS_UNREAD as HOLDS_UNREAD_CANCEL, type ChannelRef, type ChannelRegistry, type TuneOutParams } from '../mcpl/channel-registry.js';
 import type { McplServerRegistry } from '../mcpl/server-registry.js';
 import { CapabilityGrant } from '../mcpl/capability-grant.js';
 import { isMarkerTagged } from '../mcpl/tags.js';
@@ -42,7 +42,6 @@ const NO_READER_REFUSAL = "Nothing was tuned out: no reader is running here to r
   + 'you need channels diverted, ask whoever runs this host.';
 const HOLDS_UNREAD_REFUSAL = "Nothing was tuned out: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 const HOLDS_UNREAD_CHECK = "No tune-out holds now: this host couldn't read its channel decisions after a branch move, so none holds until it reads them again.";
-const HOLDS_UNREAD_CANCEL = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 
 /** Defaults for tune_out tool params. */
 export const TUNE_OUT_DEFAULTS = {
@@ -1494,6 +1493,7 @@ export class TuneOutCoordinator {
 
   /** The epochs of the tune-outs active now, a channel's and the all-except hold (the anchor's branchMoved reads them). */
   activeEpochIds(): string[] {
+    if (this.holdsUnread) return [];
     return this.activeStarts().map((e) => e.epochId);
   }
 
@@ -1668,6 +1668,7 @@ export class TuneOutCoordinator {
    * is never written over then.
    */
   subconsciousWindowFixed(epochIds: readonly string[], ordinal: number, inForce = true): boolean {
+    if (this.holdsUnread) return false;
     if (!this.ordinalsKept()) return true;
     const active = new Set(this.activeStarts().map((e) => e.epochId));
     const state = this.readWindowState();
@@ -4477,6 +4478,10 @@ export class TuneOutCoordinator {
       clearTimeout(this.releaseRetry);
       this.releaseRetry = null;
     }
+    if (this.holdsUnread) {
+      console.error(`[tune-out] nothing was released (${reason}): this host couldn't read its channel decisions after a branch move, so no tune-out holds now, and the next read releases them`);
+      return;
+    }
     let failed = false;
     // What the registry has on record, registered or not: at a start the
     // channels aren't registered yet, so listActive() would find none.
@@ -5576,6 +5581,7 @@ export class TuneOutCoordinator {
         return { success: true, data: { delivered: true } };
       }
       case 'cancel_tuneout': {
+        if (this.holdsUnread) return { success: false, error: HOLDS_UNREAD_CANCEL, isError: true };
         const name = String(input.channelId ?? '');
         const note = typeof input.text === 'string' && input.text.trim() ? input.text.trim() : undefined;
         const endScope = (): { success: boolean; data?: unknown; error?: string; isError?: boolean } => {
