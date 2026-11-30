@@ -90,7 +90,7 @@ interface Run {
 }
 
 /** What a turn's harness adds beside the agent's settings: framework config, modules, a first wake that is a heartbeat, the messages after the first wake (`And next?` alone when left out), labels the stand-in registry resolves, and the channel tools it offers (a script sees only those). */
-type TurnOptions = { framework?: Record<string, unknown>; modules?: Module[]; heartbeat?: boolean; next?: string[]; resolves?: Record<string, string>; channelTools?: ToolDefinition[]; registry?: boolean; targets?: string[]; thinkContinues?: boolean };
+type TurnOptions = { framework?: Record<string, unknown>; modules?: Module[]; heartbeat?: boolean; next?: string[]; resolves?: Record<string, string>; channelTools?: ToolDefinition[]; registry?: boolean; targets?: string[]; thinkContinues?: boolean; silent?: boolean };
 
 async function turn(mode: 'native' | 'xml', replies: Reply[], settings: Record<string, unknown> = {}, opts: TurnOptions = {}): Promise<Run> {
   const requests: string[] = [];
@@ -181,6 +181,12 @@ async function turn(mode: 'native' | 'xml', replies: Reply[], settings: Record<s
     framework.start();
     if (opts.heartbeat) {
       (framework as unknown as { pendingRequests: unknown[] }).pendingRequests.push({ agentName: 'resident', timestamp: Date.now(), reason: 'heartbeat', source: 'heartbeat' });
+    } else if (opts.silent) {
+      // A silent scheduled wake, shaped as the heartbeat scheduler queues one.
+      (framework as unknown as { pendingRequests: unknown[] }).pendingRequests.push({
+        agentName: 'resident', timestamp: Date.now(), reason: 'heartbeat', source: 'heartbeat',
+        suppressProse: true, silentHeartbeat: { eventId: 'test-silent', serverId: 'heartbeat' },
+      });
     } else {
       framework.pushEvent({ type: 'external-message', source: 'test', content: 'go', metadata: {} } as unknown as ProcessEvent);
     }
@@ -889,6 +895,20 @@ describe("the private think policy without a channel registry, across a restart,
     // A restart on the XML path leaves round 1's words to the restart's notice; only the next answer routes.
     assert.deepEqual(run.routed, [NEXT]);
     assert.ok(!replyTexts(run).some((t) => t.includes('<function_call')), replyTexts(run).join(' | '));
+  });
+
+  // R8-1: a silent turn that a framework retry continues gets a fresh routing
+  // object and copies the XML round's flag across (a budget restart instead
+  // resumes the turn's own object). Without the copy the retry's cut opener
+  // would be stored as a plain cut reply under an output-limit note.
+  it("keeps back a silent turn's retried first response cut inside its opener's name, after an XML round", async () => {
+    const retryOnce = { errorPolicy: { maxRetries: 1, onInferenceError: (_e: Error, _a: string, attempt: number) => (attempt < 1 ? { retry: true as const, delayMs: 0 } : { retry: false as const }) } };
+    const run = await turn('xml', [XML_EAST_ROUND, { fail: 400 }, { xml: 'Private musing.\n\n<function_call', stop: 'max_tokens' }], PRIVATE, { silent: true, framework: retryOnce });
+    assert.deepEqual(run.moves, [{ dir: 'east' }], 'premise: the XML round ran');
+    assert.ok(run.requests.length >= 4, `premise: the failed request was retried (${run.requests.length} requests)`);
+    assert.ok(!replyTexts(run).some((t) => t.includes('<function_call')), replyTexts(run).join(' | '));
+    assert.equal(outputLimitNotes(run).length, 0, 'the tool-block notice tells the agent, not an output-limit note');
+    assert.ok(run.rows.some((row) => row.content.some((block) => block.type === 'text' && String(block.text).startsWith('[tool-boundary]'))), 'the tool-block notice is written');
   });
 
   it("routes a restart's first response cut inside its opener under the public policy", async () => {
