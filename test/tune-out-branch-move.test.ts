@@ -909,6 +909,9 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
 
       await moves(f).switchBranch(branchNow(f));
       assert.equal(registry.getDesiredState('editor', 'noisy'), 'open', "the next read gives the branch's own decision");
+      enter(f, 'noisy');
+      const again = await registry.handleChannelToolCall('channel_close', { channelId: 'noisy' }, { kind: 'agent', agentName: 'agent' });
+      assert.match(again.error ?? '', /is tuned out/, "after the read, a tuned-out channel's close is refused as such again");
     } finally { error.mock.restore(); await f.close(); }
   });
 
