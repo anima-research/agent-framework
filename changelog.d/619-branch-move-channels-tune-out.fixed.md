@@ -26,10 +26,11 @@
   - A move can fail to read the channel logs. The host then raises an ops
     alert, `channel-logs-unread`, and the channels keep their decisions.
     After such a failure, no tune-out holds a message until the logs are
-    read. Until then, `tune_out`, `cancel_tuneout` and the channel tools
-    refuse to change a tune-out, and they say why. So the resident gets
-    every message of a channel they tuned out. A switch to the current
-    branch reads the logs again, and so does any other move. That read
-    raises `channel-logs-unread-clear`.
+    read. Until then, `tune_out` and `cancel_tuneout` refuse. On every
+    channel, `channel_open`, `channel_close` and `channel_decline` refuse
+    too, and each one says why. So the resident gets every message of a
+    channel they tuned out. A switch to the current branch reads the logs
+    again, and so does any other move. That read raises
+    `channel-logs-unread-clear`.
   - After a move, the subconscious now reads its standing notes from the new
     branch.
