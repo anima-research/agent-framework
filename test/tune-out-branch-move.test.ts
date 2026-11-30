@@ -21,12 +21,13 @@ type Coordinator = {
   hooks: { getStoredMessages(): unknown[] };
   noteDisposition(key: string, text: string): void;
   getDispositionsInjection(): { content: Array<{ text: string }> } | null;
+  handleSubconsciousTool(name: string, input: Record<string, unknown>): Promise<{ success: boolean; error?: string }>;
 };
 type Registry = {
   getDesiredState(serverId: string, channelId: string): string | undefined;
   getTuneOutState(serverId: string, channelId: string): { params: { epochId: string; startedAtSequence: number } } | null;
   channels: Map<string, { open: boolean }>;
-  handleChannelToolCall(tool: string, input: Record<string, unknown>): Promise<{ success: boolean; error?: string }>;
+  handleChannelToolCall(tool: string, input: Record<string, unknown>, caller?: { kind: 'agent'; agentName: string }): Promise<{ success: boolean; error?: string }>;
   enterTuneOut(serverId: string, channelId: string, params: TuneOutParams, source: string): void;
   recordTuneOutWake(serverId: string, channelId: string): unknown;
   readCoordinatorState(stateId: string): unknown;
@@ -48,6 +49,7 @@ type Moves = {
 
 const key = (channelId: string): string => JSON.stringify(['editor', channelId]);
 const SCOPE = 'all-except';
+const UNREAD_CANCEL = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 const text = (t: string): ContentBlock => ({ type: 'text', text: t } as ContentBlock);
 const coordinatorOf = (f: Fixture): Coordinator => internals(f).tuneOutCoordinator as unknown as Coordinator;
 const registryOf = (f: Fixture): Registry => internals(f).channelRegistry as unknown as Registry;
@@ -876,6 +878,135 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
       assert.equal(registry.getDesiredState('editor', 'late'), 'open', 'opened by the policy there too');
       await eventually(() => told() === 1, 'told on the branch moved to');
     } finally { await f.close(); }
+  });
+
+  it("while a move's channel logs are unread, the channel tools, the tune-outs listed in force and the reader's cancel say that no tune-out holds (AF #619 R2-1)", async () => {
+    const f = await withSub();
+    const error = mock.method(console, 'error', () => {});
+    try {
+      await registerOpen(f, 'work', 'noisy');
+      const before = write(f, 'before the tune-out');
+      enter(f, 'noisy');
+      write(f, 'after the tune-out');
+      const registry = registryOf(f);
+      assert.equal(f.framework.listPolicyEpochs().length, 1, 'premise: one tune-out in force');
+      const read = registry.store.getStateJson.bind(registry.store);
+      registry.store.getStateJson = (id: string) => {
+        if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+        return read(id);
+      };
+      try {
+        await moves(f).rollbackToMessage('agent', { messageId: before });
+      } finally { registry.store.getStateJson = read; }
+      assert.equal(registry.getDesiredState('editor', 'noisy'), 'tuned-out', "premise: the channels kept the branch left's decisions");
+
+      const close = await registry.handleChannelToolCall('channel_close', { channelId: 'noisy' }, { kind: 'agent', agentName: 'agent' });
+      assert.deepEqual([close.success, close.error], [false, UNREAD_CANCEL], 'a close is refused for the unread decisions, not as a tuned-out channel');
+      assert.deepEqual(f.framework.listPolicyEpochs(), [], 'no tune-out is listed in force');
+      const reader = await coordinatorOf(f).handleSubconsciousTool('cancel_tuneout', { channelId: 'work' });
+      assert.deepEqual([reader.success, reader.error], [false, UNREAD_CANCEL], "the reader's cancel says the same before it looks the channel up");
+      assert.deepEqual(coordinatorOf(f).activeEpochIds(), [], "the subconscious's window waits on no tune-out");
+
+      await moves(f).switchBranch(branchNow(f));
+      assert.equal(registry.getDesiredState('editor', 'noisy'), 'open', "the next read gives the branch's own decision");
+    } finally { error.mock.restore(); await f.close(); }
+  });
+
+  it("while a move's channel logs are unread, closing the excepted channel of the branch left's focus is refused for that reason alone (AF #619 R2-1)", async () => {
+    const f = await withSub();
+    const error = mock.method(console, 'error', () => {});
+    try {
+      await registerOpen(f, 'work', 'noisy');
+      const before = write(f, 'before the hold');
+      assert.ok(coordinatorOf(f).enterAllExcept({ serverId: 'editor', channelId: 'work' }, { durationSeconds: 3600 }, 'agent-tool').ok);
+      write(f, 'during the hold');
+      const registry = registryOf(f);
+      const read = registry.store.getStateJson.bind(registry.store);
+      registry.store.getStateJson = (id: string) => {
+        if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+        return read(id);
+      };
+      try {
+        await moves(f).rollbackToMessage('agent', { messageId: before });
+      } finally { registry.store.getStateJson = read; }
+
+      const close = await registry.handleChannelToolCall('channel_close', { channelId: 'work' }, { kind: 'agent', agentName: 'agent' });
+      assert.equal(close.success, false);
+      assert.equal(close.error, `The close wasn't recorded: ${UNREAD_CANCEL}`);
+    } finally { error.mock.restore(); await f.close(); }
+  });
+
+  it("a move whose channel logs can't be read raises an ops alert that names the recovery, and the next read raises its clear (AF #619 R2-2)", async () => {
+    const f = await withSub();
+    const error = mock.method(console, 'error', () => {});
+    const alerts: Array<{ kind: string; message: string }> = [];
+    f.framework.onTrace((e) => { if (e.type === 'ops:alert') alerts.push({ kind: (e as { kind: string }).kind, message: (e as { message: string }).message }); });
+    try {
+      await registerOpen(f, 'work', 'noisy');
+      const before = write(f, 'before the tune-out');
+      enter(f, 'noisy');
+      write(f, 'after the tune-out');
+      const registry = registryOf(f);
+      const read = registry.store.getStateJson.bind(registry.store);
+      registry.store.getStateJson = (id: string) => {
+        if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+        return read(id);
+      };
+      try {
+        await moves(f).rollbackToMessage('agent', { messageId: before });
+      } finally { registry.store.getStateJson = read; }
+      const unread = alerts.filter((a) => a.kind === 'channel-logs-unread');
+      assert.equal(unread.length, 1, 'one alert');
+      assert.match(unread[0]!.message, /switchBranch\(\)/, 'it names the recovery');
+      assert.deepEqual(alerts.filter((a) => a.kind === 'channel-logs-unread-clear'), [], 'premise: not cleared yet');
+
+      await moves(f).switchBranch(branchNow(f));
+      assert.equal(alerts.filter((a) => a.kind === 'channel-logs-unread-clear').length, 1, 'the read clears it');
+      await moves(f).switchBranch(branchNow(f));
+      assert.equal(alerts.filter((a) => a.kind === 'channel-logs-unread-clear').length, 1, 'and a later move clears nothing again');
+    } finally { error.mock.restore(); await f.close(); }
+  });
+
+  it("a move to a branch that holds two channels reads the stored messages once, to count what their reader hasn't seen (AF #619 R1-5)", async () => {
+    const f = await withSub();
+    try {
+      await registerOpen(f, 'work', 'noisy', 'loud');
+      const before = write(f, 'before the holds');
+      enter(f, 'noisy');
+      enter(f, 'loud');
+      write(f, 'after the holds');
+      const { sourceBranch } = await moves(f).rollbackToMessage('agent', { messageId: before });
+      const coordinator = coordinatorOf(f);
+      let reads = 0;
+      const get = coordinator.hooks.getStoredMessages;
+      coordinator.hooks.getStoredMessages = () => { reads++; return get(); };
+      await moves(f).switchBranch(sourceBranch);
+      assert.ok(coordinator.holdFor('editor', 'noisy') && coordinator.holdFor('editor', 'loud'), 'premise: both held again');
+      assert.equal(reads, 1);
+    } finally { await f.close(); }
+  });
+
+  it("after the persistent reader ends, a switch to a branch that holds a channel releases it, and its backlog reaches the resident (AF #619 R1-1)", async () => {
+    const f = await withSub();
+    const error = mock.method(console, 'error', () => {});
+    try {
+      await registerOpen(f, 'work', 'noisy');
+      const before = write(f, 'before the tune-out');
+      enter(f, 'noisy');
+      await arrive(f, 'noisy', 'm-noisy-held', 'held on the branch that tuned it out');
+      assert.equal(held(find(f, 'held on the branch that tuned it out')), true, 'premise: held');
+      const { sourceBranch } = await moves(f).rollbackToMessage('agent', { messageId: before });
+      f.framework.stopAgent((internals(f) as unknown as { subconsciousAgentName: string }).subconsciousAgentName);
+
+      await moves(f).switchBranch(sourceBranch);
+
+      assert.equal(registryOf(f).getTuneOutState('editor', 'noisy'), null, 'released at the switch');
+      const release = stored(f).find((m) => (m.metadata as { kind?: string } | undefined)?.kind === 'tune-out-cancel');
+      assert.ok(release, 'a release is stored for the resident');
+      assert.match(textOf(release!), /held on the branch that tuned it out/, 'with the backlog');
+      f.present();
+      assert.ok(inWindow(f, textOf(release!).slice(0, 40)), "in the resident's window");
+    } finally { error.mock.restore(); await f.close(); }
   });
 
   it('a host with no reader releases a hold that the branch moved to holds, once the move releases the writes', async () => {

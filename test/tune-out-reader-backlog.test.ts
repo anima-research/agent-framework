@@ -302,6 +302,41 @@ describe('reader forks and the messages a tune-out holds', () => {
     w.coordinator.stop();
   });
 
+  it("while the channel decisions are unread after a move, the subconscious's window waits on no tune-out and fixes no start (AF #619 R2-1)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ subconscious: true, branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    const coordinator = w.coordinator as unknown as { activeEpochIds(): string[]; subconsciousWindowFixed(epochIds: readonly string[], ordinal: number, inForce?: boolean): boolean };
+    assert.deepEqual(coordinator.activeEpochIds(), [EPOCH], 'premise: the tune-out is active');
+    w.moveTo('clean', undefined, true);
+    errors.mock.resetCalls();
+    assert.deepEqual(coordinator.activeEpochIds(), [], 'no tune-out is active for the window');
+    assert.equal(coordinator.subconsciousWindowFixed([EPOCH], 3), false, 'a start is not fixed: the anchor tries again after a read');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("a reader that ends while the channel decisions are unread releases nothing and arms no retry, and the next read releases the holds of the branch moved to (AF #619 R2-3)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ subconscious: true, branches: true, forks: false });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    w.moveTo('other', undefined, true);
+    errors.mock.resetCalls();
+    w.endReader();
+    const lines = errors.mock.calls.map((c) => String(c.arguments[0]));
+    assert.equal(lines.length, 1, `one line: ${JSON.stringify(lines)}`);
+    assert.match(lines[0]!, /the next read releases them/);
+    assert.equal((w.coordinator as unknown as { releaseRetry: unknown }).releaseRetry, null, 'no retry is armed');
+    errors.mock.resetCalls();
+    w.moveTo('elsewhere', undefined, false, () => w.tuneOut(200, { epochId: 'epoch-B' }));
+    w.followed();
+    assert.equal(w.coordinator.holdFor(SERVER, NOISY), null, 'the read released the hold of the branch moved to');
+    assert.deepEqual([w.internals.cadenceTimers.size], [0], 'and no timer is armed');
+    w.coordinator.stop();
+  });
+
   it("a move from a branch to itself, as a failed rollback's return to its source, keeps what reader forks were handed (AF #619)", (t) => {
     const errors = t.mock.method(console, 'error', () => {});
     const w = world({ branches: true });
