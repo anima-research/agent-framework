@@ -4612,7 +4612,7 @@ export class ChannelRegistry {
         label: entry.descriptor.label,
         direction: entry.descriptor.direction,
         open: entry.open,
-        desired: this.getDesiredState(entry.serverId, entry.descriptor.id) ?? 'unknown',
+        desired: this.decisionsUnread ? 'unknown' : this.getDesiredState(entry.serverId, entry.descriptor.id) ?? 'unknown',
         serverId: entry.serverId,
       });
     }
@@ -5430,7 +5430,7 @@ export class ChannelRegistry {
     // open would silently discard the epoch (and its pending backlog dump).
     // Cancelling is the tune-out coordinator's flow, reached via its own
     // tool — refuse with the pointer rather than eat the state.
-    if (this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
+    if (this.decisionsUnread || this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
       return this.tunedOutRefusal('channel_open', entry);
     }
 
@@ -5598,7 +5598,7 @@ export class ChannelRegistry {
     // say, and the agent closes the channel after that. A module's close
     // that certified an idle lease, which the guard above lets through, is
     // refused too, as a refusal it stands down on rather than an error.
-    if (this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
+    if (this.decisionsUnread || this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
       const refusal = this.tunedOutRefusal('channel_close', entry);
       return isModuleOrigin ? { ...refusal, isError: false } : refusal;
     }
@@ -5817,7 +5817,7 @@ export class ChannelRegistry {
     // and a decline recorded over it would end it without its cancel, so the
     // backlog it diverted would never reach the agent. Its cancel is what ends
     // it, as channel_open's refusal of a tuned-out channel says.
-    if (this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
+    if (this.decisionsUnread || this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
       return this.tunedOutRefusal('channel_decline', entry);
     }
     // Refused only for a channel open at the transport. One decided open

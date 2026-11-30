@@ -136,7 +136,7 @@ import { isSilentHeartbeatMarker, isVisiblyEmptyContent, NON_STRING_TEXT_PLACEHO
 import { isProseTargetToken, parseProsePrefix, parseHybridProsePrefix } from './mcpl/prose-grammar.js';
 import { detectKnownToolWrapperProse } from './tool-wrapper-prose-guard.js';
 import { InferenceRouter } from './mcpl/inference-router.js';
-import { ChannelRegistry, CHANNEL_DECISIONS_UNREAD, TUNE_OUT_REPLACED, connectorText, desiredStateInLog, destinationKey, journalToolDescription, NON_HOLDER_CHANNEL_DESCRIPTIONS, NO_CHANNEL_EXAMPLE, NO_PERSON_EXAMPLE, qualifiedChannelName, sameChannel, type ChannelRef, type ChannelToolOrigin, type PublishDestination, type PublishOutcome, type SelectedForOpening } from './mcpl/channel-registry.js';
+import { ChannelRegistry, TUNE_OUT_REPLACED, connectorText, desiredStateInLog, destinationKey, journalToolDescription, NON_HOLDER_CHANNEL_DESCRIPTIONS, NO_CHANNEL_EXAMPLE, NO_PERSON_EXAMPLE, qualifiedChannelName, sameChannel, type ChannelRef, type ChannelToolOrigin, type PublishDestination, type PublishOutcome, type SelectedForOpening } from './mcpl/channel-registry.js';
 import { KEEP_IDLE_MS, KEEP_NEWEST, ProseDraftStore, draftState, uncertainAttempt, type Draft, type DraftAttempt, type DraftReason, type DraftState, type InheritedRisk } from './prose-drafts.js';
 import { ConversationRouter, CONVERSATION_ROUTING_DEPRECATION_NOTICE } from './mcpl/conversation-router.js';
 import {
@@ -9835,7 +9835,7 @@ export class AgentFramework {
   private tunedOutSendNote(agentName: string, channel: ChannelRef): string | undefined {
     try {
       const registry = this.channelRegistry;
-      if (!registry || this.registry.homeChannel(agentName) !== undefined) return undefined;
+      if (!registry || this.registry.homeChannel(agentName) !== undefined || this.channelLogsUnread) return undefined;
       if (registry.getDesiredState(channel.serverId, channel.channelId) !== 'tuned-out') return undefined;
       if (!this.closedChannelNoteOn(agentName)) return undefined;
       // How it ends is tune_out's own refusals' sentence, which names the
@@ -16732,7 +16732,8 @@ export class AgentFramework {
           this.channelRegistry?.branchMoved();
           if (this.channelLogsUnread) {
             this.channelLogsUnread = false;
-            this.opsAlert('channel-logs-unread-clear', 'framework', 'the channel decisions were read again: tune-outs hold messages again', { skipLog: true });
+            console.error('[operator] the channel decisions of the branch moved to were read again');
+            this.opsAlert('channel-logs-unread-clear', 'framework', 'the channel decisions of the branch moved to were read again', { skipLog: true });
           }
         } catch (error) {
           holdsFollow = false;
@@ -37275,9 +37276,6 @@ export class AgentFramework {
           const scope = coordinator.getAllExcept();
           if (!scope || scope.params.except.serverId !== serverId || scope.params.except.channelId !== channelId) return undefined;
           const unregistered = opts?.unregistered === true;
-          if (this.channelLogsUnread) {
-            throw new Error(`${unregistered ? "The focus on it wasn't ended" : "The close wasn't recorded"}: ${CHANNEL_DECISIONS_UNREAD}`);
-          }
           const { epochId } = scope.params;
           // Whether this hold has ended, read when an answer is built: after
           // the close's transport round-trip, during which a release that
