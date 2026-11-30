@@ -975,8 +975,9 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
         if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
         return read(id);
       };
+      let sourceBranch = '';
       try {
-        await moves(f).rollbackToMessage('agent', { messageId: before });
+        ({ sourceBranch } = await moves(f).rollbackToMessage('agent', { messageId: before }));
       } finally { registry.store.getStateJson = read; }
       const unread = alerts.filter((a) => a.kind === 'channel-logs-unread');
       assert.equal(unread.length, 1, 'one alert');
@@ -987,8 +988,8 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
       await moves(f).switchBranch(branchNow(f));
       assert.deepEqual(alerts.filter((a) => a.kind === 'channel-logs-unread-clear').map((a) => a.message), ['the channel decisions of the branch moved to were read again'], 'the read clears it');
       assert.ok(error.mock.calls.some((c) => String(c.arguments[0]).startsWith('[operator] the channel decisions of the branch moved to were read again')), 'and says so on stderr');
-      await moves(f).switchBranch(branchNow(f));
-      assert.equal(alerts.filter((a) => a.kind === 'channel-logs-unread-clear').length, 1, 'and a later move clears nothing again');
+      await moves(f).switchBranch(sourceBranch);
+      assert.equal(alerts.filter((a) => a.kind === 'channel-logs-unread-clear').length, 1, 'and a later move that reads clears nothing again');
     } finally { error.mock.restore(); await f.close(); }
   });
 
@@ -999,7 +1000,9 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
       const before = write(f, 'before the holds');
       enter(f, 'noisy');
       enter(f, 'loud');
-      write(f, 'after the holds');
+      await arrive(f, 'noisy', 'm-noisy-held', 'held on noisy');
+      await arrive(f, 'loud', 'm-loud-held', 'held on loud');
+      assert.ok(held(find(f, 'held on noisy')) && held(find(f, 'held on loud')), 'premise: each hold holds a row to count');
       const { sourceBranch } = await moves(f).rollbackToMessage('agent', { messageId: before });
       const coordinator = coordinatorOf(f);
       let reads = 0;
