@@ -23,11 +23,13 @@
     hold it. If the new branch also has a tune-out on that channel, the message
     stays held. Otherwise the message now reaches the resident, but it
     doesn't wake them.
-  - A move can fail to read the channel logs. The host then logs the error,
-    and the channels keep their decisions. After such a failure, no tune-out
-    holds a message until the logs are read. Until then, `tune_out` and
-    `cancel_tuneout` refuse as well. So the resident gets every message of a
-    channel they tuned out, and nothing tells them why. A switch to the
-    current branch reads the logs again, and so does any other move.
+  - A move can fail to read the channel logs. The host then raises an ops
+    alert, `channel-logs-unread`, and the channels keep their decisions.
+    After such a failure, no tune-out holds a message until the logs are
+    read. Until then, `tune_out`, `cancel_tuneout` and the channel tools
+    refuse to change a tune-out, and they say why. So the resident gets
+    every message of a channel they tuned out. A switch to the current
+    branch reads the logs again, and so does any other move. That read
+    raises `channel-logs-unread-clear`.
   - After a move, the subconscious now reads its standing notes from the new
     branch.
