@@ -1935,6 +1935,8 @@ describe('a judge that keeps failing tells the agent one time', () => {
       await failFor(gate, judge, 'garden');
       assert.strictEqual(failingNotices(messages).length, 0);
       await failFor(gate, judge, 'porch');
+      assert.deepStrictEqual(notes().length, 1, notes().join('\n'));
+      assert.ok(notes()[0]!.includes('failed its last 3 requests, for the rules "ambient", "garden" and "porch"'), notes()[0]);
       for (let i = 0; i < 3; i++) for (const rule of ['ambient', 'garden', 'porch']) await failFor(gate, judge, rule);
     });
     assert.strictEqual(failingNotices(messages).length, 1);
@@ -1943,6 +1945,8 @@ describe('a judge that keeps failing tells the agent one time', () => {
     assert.ok(notes()[0]!.includes('failed its last 12 requests, for the rules "ambient", "garden" and "porch"'), notes()[0]);
     await quietly(() => answerFor(gate, judge, 'garden'));
     assert.deepStrictEqual(answeringNotices(messages).map(textOf), ['[Gate] The reply judge answers again.']);
+    assert.deepStrictEqual(failingNotices(messages).map(ruleOf), ['porch'], 'the failing notice carries the rule whose batch failed');
+    assert.deepStrictEqual(answeringNotices(messages).map(ruleOf), ['garden'], 'the second notice carries the rule whose verdict ended it');
     gate.dispose();
   });
 

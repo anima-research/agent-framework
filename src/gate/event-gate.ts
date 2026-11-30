@@ -4595,7 +4595,7 @@ export class EventGate {
   private tellJudgeState(policyName: string, record: JudgeRecord, failed: boolean, events: readonly PendingEvent[]): void {
     if (this.judgeRecords.get(policyName) !== record) return;
     if (!failed) {
-      this.endJudgeNotices((n) => n.form === 'gate' || n.policyName === policyName, (n) => (n.form === 'gate'
+      this.endJudgeNotices(policyName, (n) => n.form === 'gate' || n.policyName === policyName, (n) => (n.form === 'gate'
         ? `[${NOTICE_TAG.gate}] The reply judge answers again.`
         : `[${NOTICE_TAG.gate}] The reply judge answers again for the wake rule ${quotedValue(n.policyName)}.`));
       return;
@@ -4629,10 +4629,10 @@ export class EventGate {
     }
   }
 
-  private endJudgeNotices(ends: (notice: JudgeNotice) => boolean, text: (notice: JudgeNotice) => string): void {
+  private endJudgeNotices(policyName: string, ends: (notice: JudgeNotice) => boolean, text: (notice: JudgeNotice) => string): void {
     for (const notice of this.judgeNotices.filter(ends)) {
       if (this.disposed) return;
-      if (!this.writeJudgeNotice('gate-judge-answers', notice.policyName, text(notice), [...notice.agents])) continue;
+      if (!this.writeJudgeNotice('gate-judge-answers', policyName, text(notice), [...notice.agents])) continue;
       this.judgeNotices = this.judgeNotices.filter((n) => n !== notice);
     }
   }
