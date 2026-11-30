@@ -10422,10 +10422,11 @@ export class AgentFramework {
   //
   // While quiesced: runLoop, store sync, the maintenance timer, and the
   // liveness watchdog all keep running. Wakes park in pendingRequests
-  // (coalesced per reason) and fire at resume; MCPL events buffer on the
-  // paused data planes; gate debounces buffer in the gate. Background
-  // code-execution scripts are NOT stopped (they hold no turn token) — they
-  // are reported in the status so the operator sees what still acts.
+  // (coalesced by the park's key; see processInferenceRequests) and fire at
+  // resume; MCPL events buffer on the paused data planes; gate debounces
+  // buffer in the gate. Background code-execution scripts are NOT stopped
+  // (they hold no turn token) — they are reported in the status so the
+  // operator sees what still acts.
   //
   // NOTE: do not call quiesce() from inside a queue event handler — the drain
   // wait depends on the event loop continuing to run.
