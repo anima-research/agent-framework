@@ -5118,6 +5118,7 @@ export class AgentFramework {
   /** A release of the tune-outs on record with no reader (releaseTuneOutsWithoutReader) that met held writes, to run once they are stored. */
   private releaseWithoutReaderWaits = false;
   private channelLogsUnread = false;
+  private channelLogsUnreadSince = 0;
   /** How many writes this process has kept in memory (SurgeryHeldWrite.heldOrder): their arrival order across agents. */
   private heldWritesKept = 0;
   /**
@@ -16733,15 +16734,17 @@ export class AgentFramework {
           if (this.channelLogsUnread) {
             this.channelLogsUnread = false;
             console.error('[operator] the channel decisions of the branch moved to were read again');
-            this.opsAlert('channel-logs-unread-clear', 'framework', 'the channel decisions of the branch moved to were read again', { skipLog: true });
+            this.opsAlert('channel-logs-unread-clear', 'framework', 'the channel decisions of the branch moved to were read again', { skipLog: true, key: String(this.channelLogsUnreadSince) });
           }
         } catch (error) {
           holdsFollow = false;
+          if (!this.channelLogsUnread) this.channelLogsUnreadSince = Date.now();
           this.channelLogsUnread = true;
           console.error("[operator] the channel decisions of the branch moved to could not be read, so the channels keep what they had, and no tune-out holds a message, until a later move or switchBranch() reads them, or a start:", error);
           this.opsAlert('channel-logs-unread', 'framework',
             "the channel decisions of the branch moved to couldn't be read, so no tune-out holds a message on this host and tune_out refuses, "
-            + `until switchBranch() to the current branch, a later move or a start reads them: ${error instanceof Error ? error.message : String(error)}`);
+            + `until switchBranch() to the current branch, a later move or a start reads them: ${error instanceof Error ? error.message : String(error)}`,
+            { key: String(this.channelLogsUnreadSince) });
         }
       }
       this.tuneOutCoordinator?.branchMoved(sameBranch, holdsFollow ? held : undefined, reads && !holdsFollow);

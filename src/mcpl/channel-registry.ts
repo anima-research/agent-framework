@@ -223,6 +223,8 @@ const CHANNEL_LABEL_HISTORY_LOG_ID = 'mcpl/channel-label-history';
 
 export type DesiredChannelState = 'open' | 'closed' | 'tuned-out';
 
+export const CHANNEL_DECISIONS_UNREAD = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
+
 /**
  * Parameters of an active tune-out (issue #77), carried on the
  * 'desired-state' record entering the tuned-out state and projected into
@@ -230,8 +232,6 @@ export type DesiredChannelState = 'open' | 'closed' | 'tuned-out';
  * must keep arriving for the subconscious); the divert-don't-wake behavior
  * is applied downstream at ingestion.
  */
-export const CHANNEL_DECISIONS_UNREAD = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
-
 export interface TuneOutParams {
   /** Identity of this tune-out epoch. Stamped into diverted messages
    *  (`metadata.tuneOut = { epochId }`) for permanent main-view exclusion
@@ -3793,7 +3793,7 @@ export class ChannelRegistry {
    * discovered later use their server bootstrap preference, otherwise closed.
    */
   private migrateLegacyPolicy(serverId: string, channels: ChannelDescriptor[]): void {
-    if (this.migratedLegacyPolicies.has(serverId)) return;
+    if (this.decisionsUnread || this.migratedLegacyPolicies.has(serverId)) return;
 
     const policy = this.legacyPolicies.get(serverId) ?? 'manual';
     const allowList = Array.isArray(policy) ? new Set(policy) : undefined;
@@ -3839,6 +3839,7 @@ export class ChannelRegistry {
    * existing non-default source and never re-fire).
    */
   private ensureInitialDesiredState(serverId: string, channel: ChannelDescriptor): boolean {
+    if (this.decisionsUnread) return false;
     const byPolicy = this.policyWantsOpen(serverId, channel);
     const wantsOpen = channel.initiallyOpen === true || byPolicy;
     const existing = this.desiredStates.get(this.lifecycleKey(serverId, channel.id));
@@ -4661,6 +4662,7 @@ export class ChannelRegistry {
     source: 'agent-tool' | 'opened-by-reply' | 'opened-by-delivery',
     history?: ChannelHistoryRequest,
   ): Promise<{ result: ChannelsOpenResult; opened: boolean }> {
+    if (this.decisionsUnread) throw new Error(CHANNEL_DECISIONS_UNREAD);
     const transportOnly = source !== 'agent-tool';
     const key = this.lifecycleKey(entry.serverId, entry.descriptor.id);
     if (transportOnly) {
@@ -5545,6 +5547,10 @@ export class ChannelRegistry {
       closeSource = input.source;
     }
 
+    if (this.decisionsUnread) {
+      const refusal = this.tunedOutRefusal('channel_close', entry);
+      return isModuleOrigin ? { ...refusal, isError: false } : refusal;
+    }
     const alreadyDesiredClosed = this.getDesiredState(entry.serverId, input.channelId) === 'closed';
     if (!entry.open && alreadyDesiredClosed && !this.hasPendingLifecycle(entry) &&
         !this.unconfirmedChannelTargets.has(entry)) {
@@ -5598,7 +5604,7 @@ export class ChannelRegistry {
     // say, and the agent closes the channel after that. A module's close
     // that certified an idle lease, which the guard above lets through, is
     // refused too, as a refusal it stands down on rather than an error.
-    if (this.decisionsUnread || this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
+    if (this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
       const refusal = this.tunedOutRefusal('channel_close', entry);
       return isModuleOrigin ? { ...refusal, isError: false } : refusal;
     }
