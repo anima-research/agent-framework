@@ -196,7 +196,7 @@ export function assertThinkingBinding(setting: string, value: AgentConfig['think
 }
 
 /**
- * Refuse an agent config whose `promptCaching`, `toolResultGuard`,
+ * Refuse an agent config whose `promptCaching`, `floatingCacheMarker`, `toolResultGuard`,
  * `toolWrapperProseGuard`, `primaryWaitsForAuxiliary`, `turnInputsPin`, `thinking.enabled`, `thinkingBinding.dropBlock`,
  * `thinkingBinding.binds` or `refusalHandling.autoRewind` holds anything but true or false
  * (assertBooleanSetting, where null counts as left out), or whose `thinking`, `thinkingBinding` or
@@ -217,6 +217,11 @@ export function assertAgentSwitches(config: AgentConfig): void {
     `${agent} promptCaching`,
     config.promptCaching,
     'true or leaving it out marks requests for prompt caching, and false leaves the markers off, for transports that refuse them',
+  );
+  assertBooleanSetting(
+    `${agent} floatingCacheMarker`,
+    config.floatingCacheMarker,
+    'true asks membrane to float a cache marker between native tool rounds, and false or leaving it out keeps the membrane default',
   );
   if (holdsSettings(`${agent} thinking`, config.thinking, '{ enabled: true }')) {
     assertBooleanSetting(
@@ -394,6 +399,7 @@ export class Agent {
   readonly cacheTtl: NonNullable<AgentConfig['cacheTtl']>;
   /** Emit prompt-cache markers on requests (see AgentConfig.promptCaching). */
   readonly promptCaching: boolean;
+  private readonly floatingCacheMarker: boolean;
   /** Prefill scaffold user message (see AgentConfig.prefillUserMessage). */
   readonly prefillUserMessage?: string;
   /** Provider-specific request parameters forwarded unchanged by Membrane. */
@@ -535,6 +541,7 @@ export class Agent {
     this.clock = resolveClockConfig(config.name, config.clock);
     this.cacheTtl = config.cacheTtl ?? '1h';
     this.promptCaching = config.promptCaching !== false;
+    this.floatingCacheMarker = config.floatingCacheMarker === true;
     this.pinsTurnInputs = config.turnInputsPin !== false;
     this.prefillUserMessage = config.prefillUserMessage;
     this.providerParams = config.providerParams;
@@ -2337,14 +2344,14 @@ export class Agent {
 
   /**
    * The request fields that come from this agent's own settings: its model
-   * config, thinking binding, prompt caching and cache TTL, prefill message,
+   * config, thinking binding, prompt caching settings, prefill message,
    * provider parameters and participant name. Every request the agent sends
    * takes them from here, a framework turn's (assembleActivationRequest) and
    * the direct API's (runInferenceWithInjections), so a setting reaches both
    * or neither.
    */
   private requestSettings(): Pick<NormalizedRequest,
-    'config' | 'promptCaching' | 'cacheTtl' | 'prefillUserMessage' | 'providerParams' | 'assistantParticipant'> {
+    'config' | 'promptCaching' | 'cacheTtl' | 'floatingCacheMarker' | 'prefillUserMessage' | 'providerParams' | 'assistantParticipant'> {
     const thinking = this.requestThinking();
     return {
       config: {
@@ -2355,6 +2362,7 @@ export class Agent {
       },
       promptCaching: this.promptCaching,
       cacheTtl: this.cacheTtl,
+      ...(this.floatingCacheMarker && { floatingCacheMarker: true }),
       ...(this.prefillUserMessage && { prefillUserMessage: this.prefillUserMessage }),
       ...(this.providerParams && { providerParams: this.providerParams }),
       assistantParticipant: this.presentAs,

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Agent } from '../src/agent.js';
 import type { ContextManager } from '@animalabs/context-manager';
-import type { Membrane } from '@animalabs/membrane';
+import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
 import type { KvUnifiedRequestHooks } from '../src/kv-unified-wire.js';
 
 test('agent wires immutable-prefix and exact wire receipt only for kv-unified', async () => {
@@ -66,6 +66,33 @@ test('agent leaves marker ownership unchanged for non-kv strategies', async () =
   assert.equal((request as typeof request & KvUnifiedRequestHooks).cacheMarkers, undefined);
   assert.equal(compileOptions, undefined);
 });
+
+for (const enabled of [true, false, undefined]) {
+  test(`kv-unified sends the floating cache marker opt-in to membrane: ${enabled}`, async () => {
+    const cm = {
+      getStrategy: () => ({ isKvUnifiedEnabled: () => true }),
+      setToolDefinitions: () => {},
+      compile: async () => ({ messages: [], systemInjections: [] }),
+    } as unknown as ContextManager;
+    const sent: NormalizedRequest[] = [];
+    const membrane = {
+      streamYielding: (request: NormalizedRequest) => { sent.push(request); return {} as never; },
+    } as unknown as Membrane;
+    const agent = new Agent({
+      name: 'resident', model: 'test', systemPrompt: 'system',
+      ...(enabled === undefined ? {} : { floatingCacheMarker: enabled }),
+    }, cm, membrane);
+
+    await agent.startStreamWithInjections([], undefined);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.cacheMarkers, 'cm-owned');
+    if (enabled === true) {
+      assert.equal(sent[0]!.floatingCacheMarker, true);
+    } else {
+      assert.equal(Object.hasOwn(sent[0]!, 'floatingCacheMarker'), false);
+    }
+  });
+}
 
 test('a new activation closes the receipt flight its predecessor left open before it submits', async () => {
   const order: string[] = [];

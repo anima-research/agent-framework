@@ -152,6 +152,26 @@ A turn keeps the messages it opened with whole: at a start that opens a turn, th
 
 Before inference, modules and MCPL hooks can inject additional context via `gatherContext()`. An `afterUser` injection is stored in the agent's window, as the message `compile()` would have placed after the last user message, so it stays where the agent saw it: the replies after it keep their thinking, and the cache keeps the turns before it. A source's unchanged content isn't stored again while the copy the agent will read as current has it whole: the one its last request held, or a newer one a start stored whose compile then didn't record (it threw, or the start failed before it); once a fold has summarized it or the strategy's window has passed it, it's stored again, as one more row. Where a changed one lands right after the agent's own latest message, with no one else's message between, `[Continue]` still ends the request, after it. A stored row is history to the strategy, capped, sharded, budgeted and folded like any message. Its metadata carries `system: true`, `kind: 'context-injection'` and `contextInjection: { agent, namespace, contentHash, part, parts }`, which `storedInjectionMarkOf` reads, and every other agent's view leaves it out. A module's injection can set `placedEachCompile: true` to be placed by `compile()` at each start instead, near the end, at the cost of the thinking of every reply after its old place.
 
+#### Floating cache marker for tool loops
+
+Set `floatingCacheMarker: true` in an agent's `AgentConfig` to ask membrane
+to mark the growing tail of a native tool loop for prompt caching. With
+kv-unified, context-manager marks the initial compile but not the tool results
+appended between rounds. The floating marker lets later rounds cache-read that
+tail instead of paying uncached input for it again.
+
+The opt-in is off by default: omitting it or setting it to `false` preserves
+membrane's existing defaults. Prompt caching must be enabled and the adapter
+must support cache markers. Use membrane 0.10.0 or newer for kv-unified; the
+0.8 and 0.9 lines silently ignore the opt-in on those requests. The dependency
+range is unchanged. Hosts that build `AgentConfig` from recipes must forward
+the setting.
+
+Each eligible follow-up round incurs a cache write. If all four breakpoint
+slots are occupied under kv-unified, membrane drops the earliest message
+marker that context-manager placed to make room, never a system or tools marker. This can
+save on long loops with growing tool output, but may cost more on short loops.
+
 #### Legacy reasoning-loss notices
 
 Rows marked with both `metadata.system === true` and

@@ -136,6 +136,14 @@ export interface AgentConfig {
   promptCaching?: boolean;
 
   /**
+   * Opt in to membrane's floating cache marker for native tool-loop follow-ups
+   * (including kv-unified). Defaults to off: false or omitted leaves membrane's
+   * own defaults unchanged. With kv-unified, membrane 0.10.0 and later
+   * support the opt-in; the 0.8 and 0.9 lines silently ignore it.
+   */
+  floatingCacheMarker?: boolean;
+
+  /**
    * A synthetic user message for a request whose formatted conversation
    * would otherwise begin with the assistant (e.g. chapterx's
    * `<cmd>cat untitled.txt</cmd>` CLI-sim scaffold). A non-empty value is
