@@ -26079,7 +26079,7 @@ export class AgentFramework {
     const what = `${mutation.kind === 'edit' ? 'an edit' : 'a removal'} of row ${mutation.id}`;
     try {
       if (!this.storeOrKeepMutation(agent, mutation, () => ({ ...write, heldAt: Date.now(), heldOrder: ++this.heldWritesKept }), true)) {
-        console.error(`[surgery] ${what}, kept in memory, found no such row on the branch the move landed on (that branch doesn't hold it, or an earlier change kept in this hold removed it), so it is skipped`);
+        console.error(`[surgery] ${what}, kept in memory, found no such row on the branch the move landed on (that branch doesn't hold it, or an earlier change applied at this release removed it), so it is skipped`);
       }
     } catch (error) {
       console.error(`[surgery] ${what}, kept in memory, threw at the release, and may or may not have taken effect:`, error);

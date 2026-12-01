@@ -657,7 +657,28 @@ describe("a module's edits and removals while the store is held", () => {
       console.error = quiet;
     }
     assert.deepEqual(texts(), ['m1', 'm3', 'm4', 'm5']);
-    assert.equal(logged.filter((line) => line.includes('or an earlier change kept in this hold removed it), so it is skipped')).length, 1, logged.join('\n'));
+    assert.equal(logged.filter((line) => line.includes('or an earlier change applied at this release removed it), so it is skipped')).length, 1, logged.join('\n'));
+    assert.deepEqual(lostAlerts(), []);
+  });
+
+  it("a second removal of one row while the manager refuses its work is skipped at the recovery's release, with a line that names no hold", async () => {
+    await refuseWork();
+    ctx().removeMessage(ids[1]!);
+    ctx().removeMessage(ids[1]!);
+    assert.equal(framework.getHostModeStatus().deferredWrites, 2, 'both wait for the recovery');
+    const logged: string[] = [];
+    const quiet = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args.map(String).join(' ')); };
+    try {
+      await framework.switchBranch('main');
+    } finally {
+      console.error = quiet;
+    }
+    assert.deepEqual(texts(), ['m1', 'm3', 'm4', 'm5']);
+    const skipped = logged.filter((line) => line.includes('so it is skipped'));
+    assert.equal(skipped.length, 1, logged.join('\n'));
+    assert(skipped[0]!.includes('or an earlier change applied at this release removed it'), skipped[0]);
+    assert(!skipped[0]!.includes('this hold'), skipped[0]);
     assert.deepEqual(lostAlerts(), []);
   });
 });
