@@ -221,6 +221,29 @@ async function rewindRig(
 }
 
 const refused = (partial?: string) => createMockResponse(partial ? [text(partial)] : [], 'refusal');
+
+test('main-turn refusal alerts preserve provider category presence without changing stats', async () => {
+  for (const category of ['test-category', 'unknown', undefined]) {
+    const refusal = {
+      ...refused(), raw: { request: {}, response: { stop_details: category === undefined ? {} : { category } } },
+    };
+    const rig = await rewindRig([[refusal], [refusal]], {});
+    try {
+      const alerts: Array<Record<string, unknown> | undefined> = [];
+      rig.framework.onTrace((event) => {
+        if (event.type === 'ops:alert' && event.kind === 'refusal') alerts.push(event.data);
+      });
+      await rig.say('first question', 1);
+      await rig.say('second question', 2);
+      const derived = category ?? 'unknown';
+      const stats = rig.framework['refusalStats'].get('scout');
+      assert.equal(stats?.lastCategory, derived);
+      assert.deepEqual(stats?.byCategory, { [derived]: 2 });
+      assert.deepEqual(alerts, [category === undefined ? { streak: 2 } : { category, streak: 2 }]);
+    } finally { await rig.close(); }
+  }
+});
+
 const markerOf = (request: NormalizedRequest) => {
   const last = request.messages.at(-1)!;
   const said = JSON.stringify(last.content);
