@@ -223,7 +223,7 @@ async function rewindRig(
 const refused = (partial?: string) => createMockResponse(partial ? [text(partial)] : [], 'refusal');
 
 test('main-turn refusal alerts preserve provider category presence without changing stats', async () => {
-  for (const category of ['test-category', 'unknown', undefined]) {
+  for (const category of ['test-category', 'unknown', undefined, null]) {
     const refusal = {
       ...refused(), raw: { request: {}, response: { stop_details: category === undefined ? {} : { category } } },
     };
@@ -239,7 +239,8 @@ test('main-turn refusal alerts preserve provider category presence without chang
       const stats = rig.framework['refusalStats'].get('scout');
       assert.equal(stats?.lastCategory, derived);
       assert.deepEqual(stats?.byCategory, { [derived]: 2 });
-      assert.deepEqual(alerts, [category === undefined ? { streak: 2 } : { category, streak: 2 }]);
+      assert.deepEqual(alerts, [category == null ? { streak: 2 } : { category, streak: 2 }]);
+      if (category == null) assert.equal(Object.hasOwn(alerts[0]!, 'category'), false, 'no category key at all');
     } finally { await rig.close(); }
   }
 });
