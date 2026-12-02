@@ -2,8 +2,26 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Agent } from '../src/agent.js';
 import type { ContextManager } from '@animalabs/context-manager';
-import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
+import { Membrane, NativeFormatter } from '@animalabs/membrane';
+import type { NormalizedRequest, ProviderAdapter, ProviderRequest, ProviderResponse } from '@animalabs/membrane';
 import type { KvUnifiedRequestHooks } from '../src/kv-unified-wire.js';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** The membrane version actually installed (the CI floor legs install 0.8.0 and 0.9.0). */
+function installedMembraneVersion(): string {
+  let dir = dirname(fileURLToPath(import.meta.resolve('@animalabs/membrane')));
+  for (;;) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { name?: string; version?: string };
+      if (pkg.name === '@animalabs/membrane' && pkg.version) return pkg.version;
+    } catch { /* no package.json here; keep climbing */ }
+    const up = dirname(dir);
+    if (up === dir) throw new Error('could not find @animalabs/membrane package.json');
+    dir = up;
+  }
+}
 
 test('agent wires immutable-prefix and exact wire receipt only for kv-unified', async () => {
   let compileOptions: unknown;
@@ -86,10 +104,10 @@ for (const enabled of [true, false, undefined]) {
     await agent.startStreamWithInjections([], undefined);
     assert.equal(sent.length, 1);
     assert.equal(sent[0]!.cacheMarkers, 'cm-owned');
-    if (enabled === true) {
-      assert.equal(sent[0]!.floatingCacheMarker, true);
+    if (enabled === undefined) {
+      assert.equal(Object.hasOwn(sent[0]!, 'floatingCacheMarker'), false, 'left out, the request is as before');
     } else {
-      assert.equal(Object.hasOwn(sent[0]!, 'floatingCacheMarker'), false);
+      assert.equal(sent[0]!.floatingCacheMarker, enabled, 'true and false both reach membrane');
     }
   });
 }
@@ -134,4 +152,112 @@ test('a new activation closes the receipt flight its predecessor left open befor
   assert.deepEqual(first.drainKvSubmissionIds?.(), []);
   // The successor's own flight is still live for its usage event.
   assert.equal(second.takeKvSubmission?.()?.wireReceipt.requestHash, 'wire-2');
+});
+
+/**
+ * The setting through a real Membrane, to the second call of a native tool
+ * loop: an in-process adapter that declares markers on every block (as
+ * Anthropic's and Bedrock's do) answers the first call with a tool call and
+ * the second with text, and records which messages carry cache_control.
+ */
+class ScriptedAdapter implements ProviderAdapter {
+  readonly name = 'scripted';
+  readonly sendsCacheMarkersOn = true as const;
+  /** Per call, the index of each message with a cache_control block, and the last message's block types. */
+  readonly calls: Array<{ marked: number[]; lastTypes: string[] }> = [];
+  supportsModel(): boolean { return true; }
+  async complete(): Promise<ProviderResponse> { throw new Error('not used'); }
+  async stream(request: ProviderRequest): Promise<ProviderResponse> {
+    const messages = request.messages as Array<{ content: unknown }>;
+    const blocks = (m: { content: unknown }) => (Array.isArray(m.content) ? m.content : []) as Array<Record<string, unknown>>;
+    this.calls.push({
+      marked: messages.flatMap((m, i) => blocks(m).some((b) => b.cache_control) ? [i] : []),
+      lastTypes: blocks(messages.at(-1)!).map((b) => String(b.type)),
+    });
+    const first = this.calls.length === 1;
+    return {
+      content: first ? [{ type: 'tool_use', id: 'call-1', name: 'probe', input: {} }] : [{ type: 'text', text: 'done' }],
+      stopReason: first ? 'tool_use' : 'end_turn',
+      usage: { inputTokens: 1, outputTokens: 1 },
+      model: 'test',
+      raw: {},
+      rawRequest: request,
+    };
+  }
+}
+
+async function toolLoop(kvUnified: boolean, floatingCacheMarker: boolean | undefined, defaultFloatingCacheMarker?: boolean) {
+  const text = (t: string) => [{ type: 'text', text: t }];
+  // Eight alternating messages; a kv-unified compile marks four of them, all the slots.
+  const messages = Array.from({ length: 8 }, (_, i) => ({
+    participant: i % 2 === 0 ? 'user' : 'resident',
+    content: text(`m${i}`),
+    ...(kvUnified && i % 2 === 0 ? { cacheBreakpoint: true } : {}),
+  }));
+  messages.push({ participant: 'user', content: text('go') });
+  const cm = {
+    getStrategy: () => ({ isKvUnifiedEnabled: () => kvUnified, beginKvUnifiedSubmission: () => {} }),
+    setToolDefinitions: () => {},
+    compile: async () => ({ messages, systemInjections: [] }),
+  } as unknown as ContextManager;
+  const adapter = new ScriptedAdapter();
+  const membrane = new Membrane(adapter, {
+    formatter: new NativeFormatter(),
+    ...(defaultFloatingCacheMarker === undefined ? {} : { defaultFloatingCacheMarker }),
+  });
+  const agent = new Agent({
+    name: 'resident', model: 'test', systemPrompt: 'system',
+    ...(floatingCacheMarker === undefined ? {} : { floatingCacheMarker }),
+  }, cm, membrane);
+  const tools = [{ name: 'probe', description: 'probe', inputSchema: { type: 'object' as const, properties: {} } }];
+  const { stream } = await agent.startStreamWithInjections(tools, undefined);
+  for await (const event of stream) {
+    if (event.type === 'tool-calls') stream.provideToolResults(event.calls.map((call) => ({ toolUseId: call.id, content: 'ok' })));
+    if (event.type === 'error') throw (event as { error: Error }).error;
+    if (event.type === 'complete' || event.type === 'aborted') break;
+  }
+  assert.equal(adapter.calls.length, 2, 'a tool round and the round after it');
+  const [first, second] = adapter.calls as [ScriptedAdapter['calls'][number], ScriptedAdapter['calls'][number]];
+  assert.deepEqual(second.lastTypes, ['tool_result'], 'the second call ends on the tool results');
+  return { first: first.marked, second: second.marked, last: 10 };
+}
+
+// Membrane floats a cm-owned request's marker from 0.10.0; before that the
+// float needs membrane-owned markers, so kv-unified keeps the compile's.
+const [major, minor] = installedMembraneVersion().split('.').map(Number) as [number, number];
+const floatsCmOwned = major > 0 || minor >= 10;
+
+test(`kv-unified with floatingCacheMarker true ${floatsCmOwned ? 'floats onto the tool results, taking the earliest message marker' : 'keeps the compile\'s markers before membrane 0.10'}`, async () => {
+  const { first, second, last } = await toolLoop(true, true);
+  assert.deepEqual(first, [0, 2, 4, 6]);
+  assert.deepEqual(second, floatsCmOwned ? [2, 4, 6, last] : first);
+});
+
+for (const setting of [undefined, false]) {
+  test(`kv-unified with floatingCacheMarker ${setting} keeps the compile's markers on the next round`, async () => {
+    const { first, second } = await toolLoop(true, setting);
+    assert.deepEqual(first, [0, 2, 4, 6]);
+    assert.deepEqual(second, first);
+  });
+}
+
+test('membrane-placed markers float by membrane\'s default when the setting is left out, and false turns that off', async () => {
+  const unset = await toolLoop(false, undefined);
+  assert.ok(unset.second.includes(unset.last), `membrane's default floats onto the tool results: ${unset.second}`);
+  const off = await toolLoop(false, false);
+  assert.equal(off.second.includes(off.last), false, `false sends no float: ${off.second}`);
+  assert.deepEqual(off.second, off.first.filter((i) => i < off.last));
+});
+
+test('the agent\'s setting overrides the Membrane\'s defaultFloatingCacheMarker, and leaving it out keeps it', async () => {
+  // kv-unified, Membrane default on: false keeps the compile's markers; left out, the default floats (0.10+).
+  const kvOff = await toolLoop(true, false, true);
+  assert.deepEqual(kvOff.second, kvOff.first);
+  const kvUnset = await toolLoop(true, undefined, true);
+  assert.deepEqual(kvUnset.second, floatsCmOwned ? [2, 4, 6, kvUnset.last] : kvUnset.first);
+  // Membrane-placed markers, Membrane default off: true floats anyway.
+  const nonKvOn = await toolLoop(false, true, false);
+  assert.ok(nonKvOn.second.includes(nonKvOn.last), `true floats onto the tool results: ${nonKvOn.second}`);
+  const nonKvUnset = await toolLoop(false, undefined, false);
+  assert.equal(nonKvUnset.second.includes(nonKvUnset.last), false, `the default's false applies: ${nonKvUnset.second}`);
 });

@@ -154,23 +154,26 @@ Before inference, modules and MCPL hooks can inject additional context via `gath
 
 #### Floating cache marker for tool loops
 
-Set `floatingCacheMarker: true` in an agent's `AgentConfig` to ask membrane
-to mark the growing tail of a native tool loop for prompt caching. With
-kv-unified, context-manager marks the initial compile but not the tool results
-appended between rounds. The floating marker lets later rounds cache-read that
-tail instead of paying uncached input for it again.
+`floatingCacheMarker` in an agent's `AgentConfig` is sent as the request's
+`floatingCacheMarker`, which asks membrane to float a cache marker onto the
+later rounds of a native tool loop. With kv-unified, context-manager marks the
+initial compile but not the tool results appended between rounds.
 
-The opt-in is off by default: omitting it or setting it to `false` preserves
-membrane's existing defaults. Prompt caching must be enabled and the adapter
-must support cache markers. Use membrane 0.10.0 or newer for kv-unified; the
-0.8 and 0.9 lines silently ignore the opt-in on those requests. The dependency
-range is unchanged. Hosts that build `AgentConfig` from recipes must forward
-the setting.
+`true` asks for the float and `false` turns it off. Either overrides the
+Membrane's `defaultFloatingCacheMarker`. Left out (or `null`), nothing is sent,
+the request is as before, and membrane's default applies: the Membrane's
+`defaultFloatingCacheMarker` when it sets one; otherwise on for requests whose
+markers membrane places, and off for kv-unified's.
+The per-agent setting is for a Membrane shared by agents whose loops differ.
 
-Each eligible follow-up round incurs a cache write. If all four breakpoint
-slots are occupied under kv-unified, membrane drops the earliest message
-marker that context-manager placed to make room, never a system or tools marker. This can
-save on long loops with growing tool output, but may cost more on short loops.
+A float needs prompt caching on and a native tool loop. XML-mode requests and
+direct calls do not float. On kv-unified requests membrane floats from 0.10.0;
+the 0.8 and 0.9 lines ignore the setting there. The dependency range is
+unchanged. Whether a round gets a float, and where it lands, is membrane's and
+the adapter's call. Membrane drops another marker to make room only for an
+eligible float; which marker it drops is also its call.
+
+Hosts that build `AgentConfig` from recipes must forward the setting.
 
 #### Legacy reasoning-loss notices
 

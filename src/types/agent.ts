@@ -136,10 +136,14 @@ export interface AgentConfig {
   promptCaching?: boolean;
 
   /**
-   * Opt in to membrane's floating cache marker for native tool-loop follow-ups
-   * (including kv-unified). Defaults to off: false or omitted leaves membrane's
-   * own defaults unchanged. With kv-unified, membrane 0.10.0 and later
-   * support the opt-in; the 0.8 and 0.9 lines silently ignore it.
+   * Sent as the request's `floatingCacheMarker`: asks membrane to float a
+   * cache marker onto the later rounds of a native tool loop. `true` asks
+   * for it and `false` turns it off, either overriding the Membrane's
+   * `defaultFloatingCacheMarker`; left out, nothing is sent and membrane's
+   * default applies. Floats need prompt caching on; XML-mode requests and
+   * direct calls do not float. On kv-unified requests it needs membrane
+   * 0.10.0 or later. Placement is membrane's and the adapter's. See the
+   * README's "Floating cache marker for tool loops".
    */
   floatingCacheMarker?: boolean;
 

@@ -221,7 +221,8 @@ export function assertAgentSwitches(config: AgentConfig): void {
   assertBooleanSetting(
     `${agent} floatingCacheMarker`,
     config.floatingCacheMarker,
-    'true asks membrane to float a cache marker between native tool rounds, and false or leaving it out keeps the membrane default',
+    'true asks membrane to float a cache marker onto each later round of a native tool loop, false asks it not to, ' +
+      'and leaving it out keeps membrane\'s default',
   );
   if (holdsSettings(`${agent} thinking`, config.thinking, '{ enabled: true }')) {
     assertBooleanSetting(
@@ -399,7 +400,8 @@ export class Agent {
   readonly cacheTtl: NonNullable<AgentConfig['cacheTtl']>;
   /** Emit prompt-cache markers on requests (see AgentConfig.promptCaching). */
   readonly promptCaching: boolean;
-  private readonly floatingCacheMarker: boolean;
+  /** Sent as the request's floatingCacheMarker when set (see AgentConfig.floatingCacheMarker). */
+  private readonly floatingCacheMarker: boolean | undefined;
   /** Prefill scaffold user message (see AgentConfig.prefillUserMessage). */
   readonly prefillUserMessage?: string;
   /** Provider-specific request parameters forwarded unchanged by Membrane. */
@@ -541,7 +543,7 @@ export class Agent {
     this.clock = resolveClockConfig(config.name, config.clock);
     this.cacheTtl = config.cacheTtl ?? '1h';
     this.promptCaching = config.promptCaching !== false;
-    this.floatingCacheMarker = config.floatingCacheMarker === true;
+    this.floatingCacheMarker = config.floatingCacheMarker ?? undefined;
     this.pinsTurnInputs = config.turnInputsPin !== false;
     this.prefillUserMessage = config.prefillUserMessage;
     this.providerParams = config.providerParams;
@@ -2362,7 +2364,7 @@ export class Agent {
       },
       promptCaching: this.promptCaching,
       cacheTtl: this.cacheTtl,
-      ...(this.floatingCacheMarker && { floatingCacheMarker: true }),
+      ...(this.floatingCacheMarker !== undefined && { floatingCacheMarker: this.floatingCacheMarker }),
       ...(this.prefillUserMessage && { prefillUserMessage: this.prefillUserMessage }),
       ...(this.providerParams && { providerParams: this.providerParams }),
       assistantParticipant: this.presentAs,
