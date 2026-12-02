@@ -980,7 +980,7 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
     });
   }
 
-  it("while a move's channel logs are unread, a server's registration writes no first decision and migrates no legacy policy, and the next read gives each channel its decision (AF #619 R3-1)", async () => {
+  it("while a move's channel logs are unread, a server's registration writes no first decision, migrates no legacy policy and leaves the channel as its server has it, and the next read gives each channel its decision (AF #619 R3-1, R4-2)", async () => {
     const f = await withSub();
     const error = mock.method(console, 'error', () => {});
     try {
@@ -997,9 +997,13 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
         await moves(f).rollbackToMessage('agent', { messageId: before });
       } finally { registry.store.getStateJson = read; }
 
+      const requests = f.requests.length;
       await f.send('channels/register', { channels: [{ id: 'fresh', type: 'discord', label: 'fresh', initiallyOpen: true, metadata: { channelType: 'guild_text' } }] });
       await eventually(() => (registry as unknown as { entryAt(ref: { serverId: string; channelId: string }): unknown }).entryAt({ serverId: 'editor', channelId: 'fresh' }) !== undefined, 'registered');
+      await eventually(() => registry.channelLifecycleTails.size === 0, 'its lifecycle work settled');
       assert.equal(registry.getDesiredState('editor', 'fresh'), undefined, 'no first decision is written while the decisions are unread');
+      assert.deepEqual(f.requests.slice(requests).filter((m) => m === 'channels/open' || m === 'channels/close'), [],
+        'and the host asks its server neither to open nor to close it (AF #619 R4-2)');
       const internal = registry as unknown as { migratedLegacyPolicies: Set<string>; migrateLegacyPolicy(serverId: string, channels: Array<{ id: string; initiallyOpen?: boolean }>): void };
       internal.migratedLegacyPolicies.delete('editor');
       internal.migrateLegacyPolicy('editor', [{ id: 'other', initiallyOpen: true }]);
@@ -1007,6 +1011,93 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
 
       await moves(f).switchBranch(branchNow(f));
       assert.equal(registry.getDesiredState('editor', 'fresh'), 'open', 'the next read gives it the decision its registration would');
+    } finally { error.mock.restore(); await f.close(); }
+  });
+
+  it("while a move's channel logs are unread, the resident's words into a closed channel that nobody closed go into it as it stands, and decide nothing (AF #619 R4-1)", async () => {
+    const f = await withSub();
+    const error = mock.method(console, 'error', () => {});
+    try {
+      await registerOpen(f, 'work');
+      await f.send('channels/register', { channels: [{ id: 'quiet', type: 'discord', label: 'quiet', metadata: { channelType: 'guild_text' } }] });
+      const registry = registryOf(f);
+      await eventually(() => registry.getDesiredState('editor', 'quiet') === 'closed', 'premise: closed by default');
+      await eventually(() => registry.channelLifecycleTails.size === 0, 'premise: no lifecycle work queued');
+      const before = write(f, 'before');
+      write(f, 'after');
+      const read = registry.store.getStateJson.bind(registry.store);
+      registry.store.getStateJson = (id: string) => {
+        if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+        return read(id);
+      };
+      try {
+        await moves(f).rollbackToMessage('agent', { messageId: before });
+      } finally { registry.store.getStateJson = read; }
+      await eventually(() => registry.channelLifecycleTails.size === 0, 'no lifecycle work queued');
+      const internal = registry as unknown as {
+        publish(conversationId: string, text: string, target: { serverId?: string; channelId: string }): Promise<{ status: string; reason?: string }>;
+        speechOpens(ref: { serverId: string; channelId: string }): boolean;
+        openIfClosedForSend(channelId: string): Promise<{ status: string }>;
+      };
+      const quiet = { serverId: 'editor', channelId: 'quiet' };
+      assert.equal(internal.speechOpens(quiet), false, "a reply there opens nothing, as the channel's invitation then says");
+      const requests = f.requests.length;
+      const posts = f.published.length;
+      const out = await internal.publish('agent', 'hello there', quiet);
+      assert.equal(out.status, 'delivered', `the words go out: ${out.reason ?? ''}`);
+      assert.equal(f.published.length, posts + 1, 'one post reaches the server');
+      assert.equal((await internal.openIfClosedForSend('quiet')).status, 'stays-closed', 'a send leaves the channel as it stands');
+      assert.ok(!f.requests.slice(requests).includes('channels/open'), 'and nothing asks the server to open it');
+
+      await moves(f).switchBranch(branchNow(f));
+      assert.equal(registry.getDesiredState('editor', 'quiet'), 'closed', 'no decision was written over the one the read finds');
+      assert.equal(internal.speechOpens(quiet), true, 'and after the read, a reply opens it, as before');
+    } finally { error.mock.restore(); await f.close(); }
+  });
+
+  it("a send's open that is out when a move fails to read the channel logs, and fails after it, puts back no decision, so the tune-out of the branch moved to stays (AF #619 R4-5)", async () => {
+    const f = await withSub();
+    const error = mock.method(console, 'error', () => {});
+    try {
+      await registerOpen(f, 'work', 'noisy');
+      const before = write(f, 'before the tune-out');
+      enter(f, 'noisy');
+      await arrive(f, 'noisy', 'm-noisy-held', 'held on the branch that tuned it out');
+      assert.equal(held(find(f, 'held on the branch that tuned it out')), true, 'premise: held');
+      const { sourceBranch } = await moves(f).rollbackToMessage('agent', { messageId: before });
+      const registry = registryOf(f);
+      const internal = registry as unknown as {
+        handleChannelToolCall(tool: string, input: Record<string, unknown>, caller: { kind: 'module'; moduleName: string }): Promise<{ success: boolean; error?: string }>;
+        entryAt(ref: { serverId: string; channelId: string }): { open: boolean } | undefined;
+        openIfClosedForSend(channelId: string): Promise<{ status: string }>;
+      };
+      const gc = await internal.handleChannelToolCall('channel_close', { channelId: 'noisy', source: 'subscription-gc', overrideExplicitOpen: true }, { kind: 'module', moduleName: 'subscription-gc' });
+      assert.equal(gc.success, true, `premise: housekeeping closed it on the branch the rollback made: ${gc.error ?? ''}`);
+      await eventually(() => internal.entryAt({ serverId: 'editor', channelId: 'noisy' })?.open === false, 'closed at the transport');
+      await eventually(() => registry.channelLifecycleTails.size === 0, 'premise: no lifecycle work queued');
+      f.holdReplies('channels/open');
+      const sent = f.requests.length;
+      const opening = internal.openIfClosedForSend('noisy').catch((err: unknown) => err);
+      await eventually(() => f.requests.slice(sent).includes('channels/open'), "premise: the send's open is out");
+      const read = registry.store.getStateJson.bind(registry.store);
+      registry.store.getStateJson = (id: string) => {
+        if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+        return read(id);
+      };
+      try {
+        await moves(f).switchBranch(sourceBranch);
+      } finally { registry.store.getStateJson = read; }
+      f.releaseReplies({ fail: true });
+      await opening;
+      await eventually(() => registry.channelLifecycleTails.size === 0, 'the failed open settled');
+
+      await moves(f).switchBranch(branchNow(f));
+      assert.equal(registry.getDesiredState('editor', 'noisy'), 'tuned-out', 'the read finds the tune-out of the branch moved to');
+      assert.ok(registry.getTuneOutState('editor', 'noisy'), 'still on record');
+      assert.ok(coordinatorOf(f).cancel('editor', 'noisy', 'agent-tool', 'agent request').ok, 'and its cancel runs');
+      await f.framework.runUntilIdle();
+      const release = stored(f).find((m) => (m.metadata as { kind?: string } | undefined)?.kind === 'tune-out-cancel');
+      assert.ok(release && /held on the branch that tuned it out/.test(textOf(release)), 'delivering what it held');
     } finally { error.mock.restore(); await f.close(); }
   });
 
@@ -1061,6 +1152,7 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
       const unread = alerts.filter((a) => a.kind === 'channel-logs-unread');
       assert.equal(unread.length, 1, 'one alert');
       assert.match(unread[0]!.message, /switchBranch\(\)/, 'it names the recovery');
+      assert.match(unread[0]!.message, /records no channel decision/, 'and says what the stretch freezes (AF #619 R4-3)');
       assert.deepEqual(alerts.filter((a) => a.kind === 'channel-logs-unread-clear'), [], 'premise: not cleared yet');
 
       error.mock.resetCalls();
