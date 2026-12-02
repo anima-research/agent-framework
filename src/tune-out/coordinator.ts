@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto';
 import { authorLine, authorNamed, beginsWithAuthorLine } from '../author-presentation.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import type { StoredMessage } from '@animalabs/context-manager';
-import { qualifiedChannelName, type ChannelRef, type ChannelRegistry, type TuneOutParams } from '../mcpl/channel-registry.js';
+import { qualifiedChannelName, CHANNEL_DECISIONS_UNREAD as HOLDS_UNREAD_CANCEL, type ChannelRef, type ChannelRegistry, type TuneOutParams } from '../mcpl/channel-registry.js';
 import type { McplServerRegistry } from '../mcpl/server-registry.js';
 import { CapabilityGrant } from '../mcpl/capability-grant.js';
 import { isMarkerTagged } from '../mcpl/tags.js';
@@ -30,11 +30,18 @@ import type { TraceEventInput } from '../types/trace.js';
 
 /** The options a tune-out call can give. */
 type TuneOutOption = 'durationSeconds' | 'cadenceSeconds' | 'backlogCap' | 'maxWakes';
+type ResumeOccasion = 'start' | 'branch-move';
+
+export function allExceptStateId(primary: string | null | undefined): string {
+  return `tune-out/${primary ?? 'default'}/all-except`;
+}
 
 /** A hold asked for with no reader to watch it: there is none (a reader ended, or none was configured). */
 const NO_READER_REFUSAL = "Nothing was tuned out: no reader is running here to read a held channel, and this host doesn't "
   + "hold one without a reader, so tune_out isn't available here, and calling it again won't change that. If "
   + 'you need channels diverted, ask whoever runs this host.';
+const HOLDS_UNREAD_REFUSAL = "Nothing was tuned out: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
+const HOLDS_UNREAD_CHECK = "No tune-out holds now: this host couldn't read its channel decisions after a branch move, so none holds until it reads them again.";
 
 /** Defaults for tune_out tool params. */
 export const TUNE_OUT_DEFAULTS = {
@@ -375,6 +382,8 @@ export interface TuneOutCheck {
   channels: Array<{ serverId: string; channelId: string; epochId: string; held: number; expiresAtMs?: number }>;
   /** Up to `peekLimit` newest held lines of the peeked channel, oldest first. */
   peek?: string[];
+  /** Why nothing holds: a branch move couldn't read the channel decisions. */
+  unread?: string;
 }
 
 /** The most characters of a note's first line a boot's notice of an unrecorded stop quotes (askedCancelOf). */
@@ -1172,6 +1181,8 @@ export class TuneOutCoordinator {
   private runStartedAt: number | undefined;
   /** The branch `runStartedAt` is a place on (currentBranch), where the host names one. */
   private runBranch: string | undefined;
+  private holdsBranch: string | undefined;
+  private holdsUnread = false;
   /** Where this run's rows begin on each branch it has been on, by branch (branchMoved): a move back to one keeps its start. */
   private readonly runStarts = new Map<string, number | undefined>();
   /**
@@ -1327,34 +1338,52 @@ export class TuneOutCoordinator {
     } catch (err) {
       console.error(`[tune-out] the holds on record could not be read for the last stop's stamp, so none is checked against it: ${thrownReason(err)}`);
     }
+    this.resumeHolds('start');
+    // A loss told to the subconscious before the stop whose turn the stop
+    // lost is given its turn again; then a loss notice a stop left kept in
+    // the store is written, the holds' state above restored first, which it
+    // reads; then those for the holds the last stop didn't stamp.
+    this.askTurnsForUnreadLosses();
+    this.noteUnstampedStop(onRecord, this.restoreLossNotices(), bootHead);
+    // And the resident, of a hold still in force whose release reached it
+    // before the last stop, its end not recorded (tellResidentUnended).
+    this.tellResidentUnended(onRecord, bootHead);
+  }
+
+  private resumeHolds(occasion: ResumeOccasion): void {
+    const moved = occasion === 'branch-move';
+    const meanwhile = moved ? 'by the end of the branch move' : 'while the process was down';
     for (const { serverId, channelId, params } of this.listActive()) {
+      const key = this.key(serverId, channelId);
+      const kept = moved && (this.cadenceTimers.has(key) || this.expiryTimers.has(key));
       // An epoch whose deadline passed while the process was down cancels
       // immediately — the resident gets their backlog on the schedule they
       // committed to, not whenever the host happened to restart.
       const inForce = (): boolean => this.channelRegistry.getTuneOutState(serverId, channelId)?.params.epochId === params.epochId;
-      const expired = params.expiresAtMs !== undefined && params.expiresAtMs <= Date.now();
+      const expired = !kept && params.expiresAtMs !== undefined && params.expiresAtMs <= Date.now();
       if (expired) {
         try {
           this.cancel(serverId, channelId, 'duration', 'duration elapsed');
           continue;
         } catch (err) {
           if (!inForce()) {
-            console.error(`[tune-out] ${this.shown(serverId, channelId)} reached its end time while the process was down and its cancel ended it, but a step after the end failed:`, err);
+            console.error(`[tune-out] ${this.shown(serverId, channelId)} reached its end time ${meanwhile} and its cancel ended it, but a step after the end failed:`, err);
             continue;
           }
-          console.error(`[tune-out] ${this.shown(serverId, channelId)} reached its end time while the process was down, and its cancel failed, so it stays tuned out and its cancel is tried again in ${EXPIRY_RETRY_MS / 1000} s:`, err);
+          console.error(`[tune-out] ${this.shown(serverId, channelId)} reached its end time ${meanwhile}, and its cancel failed, so it stays tuned out and its cancel is tried again in ${EXPIRY_RETRY_MS / 1000} s:`, err);
         }
       }
-      this.startCadence(serverId, channelId, params.cadenceSeconds);
+      if (!kept) this.startCadence(serverId, channelId, params.cadenceSeconds);
       const wakeCount = this.channelRegistry.getTuneOutState(serverId, channelId)?.wakeCount ?? 0;
       if (wakeCount > params.maxWakes) {
-        this.cancelPastBudget(serverId, channelId, params.maxWakes, 'start');
-      } else {
+        this.cancelPastBudget(serverId, channelId, params.maxWakes, occasion);
+      } else if (!kept) {
         this.armExpiry(serverId, channelId, expired ? { ...params, expiresAtMs: Date.now() + EXPIRY_RETRY_MS } : params);
       }
     }
     const scope = this.getAllExcept();
-    if (scope) {
+    const scopeKept = moved && (this.cadenceTimers.has(TuneOutCoordinator.SCOPE_KEY) || this.expiryTimers.has(TuneOutCoordinator.SCOPE_KEY));
+    if (scope && !scopeKept) {
       // Whether the hold is still in force, and so anchors the subconscious,
       // is read from the record below (anchorSubconscious), as a channel's is.
       if (scope.params.expiresAtMs <= Date.now()) {
@@ -1362,9 +1391,9 @@ export class TuneOutCoordinator {
           this.cancelAllExcept('duration', 'duration elapsed');
         } catch (err) {
           if (this.getAllExcept()?.params.epochId !== scope.params.epochId) {
-            console.error('[tune-out] the all-except hold reached its end time while the process was down and its release ended it, but a step after the end failed:', err);
+            console.error(`[tune-out] the all-except hold reached its end time ${meanwhile} and its release ended it, but a step after the end failed:`, err);
           } else {
-            console.error(`[tune-out] the all-except hold reached its end time while the process was down, and its release failed, so it stays in force and its release is tried again in ${EXPIRY_RETRY_MS / 1000} s:`, err);
+            console.error(`[tune-out] the all-except hold reached its end time ${meanwhile}, and its release failed, so it stays in force and its release is tried again in ${EXPIRY_RETRY_MS / 1000} s:`, err);
             this.armScopeTimers({ ...scope.params, expiresAtMs: Date.now() + EXPIRY_RETRY_MS });
           }
         }
@@ -1379,30 +1408,23 @@ export class TuneOutCoordinator {
     // What each held channel's reader hasn't looked at was counted in
     // memory, so it is counted again from the held rows: without it, a
     // channel held across the restart gets no cadence look until something
-    // new arrives. Every held message is stored as it arrives (#291), so the
-    // stored rows are all of them.
+    // new arrives. Every held message is stored as it arrives (#291), except
+    // those a surgery's hold keeps in memory, which a branch move counts too.
     const held = new Set<string>();
-    for (const m of this.hooks.getStoredMessages()) {
+    const holding = !moved || this.channelRegistry.tuneOutsOnRecord().length > 0 || this.getAllExcept() !== null;
+    const stored = holding ? this.hooks.getStoredMessages() : undefined;
+    for (const m of stored ? [...stored, ...(moved ? this.keptMessages() : [])] : []) {
       const meta = m.metadata as { tuneOut?: { epochId?: string }; serverId?: string; channelId?: string } | undefined;
       const epochId = meta?.tuneOut?.epochId;
       if (!meta || !epochId || !meta.channelId) continue;
       const key = this.key(meta.serverId ?? '', meta.channelId);
       if (!held.has(key) && this.holdFor(meta.serverId ?? '', meta.channelId)?.epochId === epochId) held.add(key);
     }
-    for (const key of held) {
+    for (const key of moved ? new Set([...held, ...this.divertedSinceInvocation.keys()]) : held) {
       const [serverId, channelId] = this.channelOf(key);
-      this.rebuildTally(serverId, channelId);
+      this.rebuildTally(serverId, channelId, stored);
     }
     this.pruneLooks();
-    // A loss told to the subconscious before the stop whose turn the stop
-    // lost is given its turn again; then a loss notice a stop left kept in
-    // the store is written, the holds' state above restored first, which it
-    // reads; then those for the holds the last stop didn't stamp.
-    this.askTurnsForUnreadLosses();
-    this.noteUnstampedStop(onRecord, this.restoreLossNotices(), bootHead);
-    // And the resident, of a hold still in force whose release reached it
-    // before the last stop, its end not recorded (tellResidentUnended).
-    this.tellResidentUnended(onRecord, bootHead);
   }
 
   /**
@@ -1471,6 +1493,7 @@ export class TuneOutCoordinator {
 
   /** The epochs of the tune-outs active now, a channel's and the all-except hold (the anchor's branchMoved reads them). */
   activeEpochIds(): string[] {
+    if (this.holdsUnread) return [];
     return this.activeStarts().map((e) => e.epochId);
   }
 
@@ -1645,6 +1668,7 @@ export class TuneOutCoordinator {
    * is never written over then.
    */
   subconsciousWindowFixed(epochIds: readonly string[], ordinal: number, inForce = true): boolean {
+    if (this.holdsUnread) return false;
     if (!this.ordinalsKept()) return true;
     const active = new Set(this.activeStarts().map((e) => e.epochId));
     const state = this.readWindowState();
@@ -1804,6 +1828,7 @@ export class TuneOutCoordinator {
     // No reader: no hold. One nothing summarizes would hand the resident an
     // undated backlog all at once when it ends.
     if (!this.readerAvailable()) return { ok: false, error: NO_READER_REFUSAL };
+    if (this.holdsUnread) return { ok: false, error: HOLDS_UNREAD_REFUSAL };
     if (this.hooks.isForkBound({ serverId, channelId })) {
       return {
         ok: false,
@@ -2009,6 +2034,7 @@ export class TuneOutCoordinator {
       this.markerPending = this.runMarker();
     }
     this.writePendingMarker();
+    if (this.holdsUnread) return;
     let failed = false;
     for (const key of [...this.deferredCancels.keys()]) {
       if (this.stopped) break;
@@ -2865,6 +2891,7 @@ export class TuneOutCoordinator {
       // past what the notice told of.
       this.runStartedAt = bootHead;
       this.runBranch = this.branchNow();
+      this.holdsBranch = this.runBranch;
       if (this.runBranch !== undefined) this.runStarts.set(this.runBranch, bootHead);
       this.carriedBound = {
         ...(since !== undefined ? { runStartedAt: since } : {}), ...(stampBranch !== undefined ? { branch: stampBranch } : {}),
@@ -3216,9 +3243,18 @@ export class TuneOutCoordinator {
    * moved, and the cache keeps any look a refused write held only there.
    * Never throws.
    */
-  branchMoved(sameBranch = false): void {
+  branchMoved(sameBranch = false, before?: ReadonlyMap<string, string | undefined>, logsUnread = false): void {
     if (this.stopped) return;
-    if (!sameBranch) this.lastLooksCache = undefined;
+    if (!sameBranch) {
+      this.lastLooksCache = undefined;
+      this.dispositionsCache = null;
+    }
+    if (logsUnread) {
+      this.suspendHolds();
+    } else if (before) {
+      this.holdsUnread = false;
+      this.leaveBranch(before);
+    }
     try {
       const branch = this.branchNow();
       if (branch !== undefined && this.runStarts.has(branch)) {
@@ -3260,6 +3296,87 @@ export class TuneOutCoordinator {
       if (this.markerPending) this.armDeferredRetry();
     } catch (err) {
       console.error(`[tune-out] the stop stamp and loss record could not be moved to the store's new branch: ${thrownReason(err)}`);
+    }
+  }
+
+  private suspendHolds(): void {
+    this.holdsUnread = true;
+    for (const key of new Set([...this.cadenceTimers.keys(), ...this.expiryTimers.keys(), ...this.pendingWakes.keys()])) {
+      if (key === TuneOutCoordinator.SCOPE_KEY) this.clearScopeTimers();
+      else this.clearTimers(...this.channelOf(key));
+    }
+    this.divertedSinceInvocation.clear();
+  }
+
+  private leaveBranch(before: ReadonlyMap<string, string | undefined>): void {
+    const source = this.holdsBranch;
+    const destination = this.branchNow();
+    this.holdsBranch = destination;
+    this.scopeCache = undefined;
+    let origin: { parent: string; branchPoint: number } | undefined;
+    try {
+      origin = destination === undefined ? undefined : this.hooks.branchOrigin?.(destination);
+    } catch (err) {
+      console.error(`[tune-out] where the branch moved to was made from couldn't be read, so what reader forks were handed is forgotten and a later fork may be handed some of it again: ${thrownReason(err)}`);
+      origin = undefined;
+    }
+    const fromSource = origin !== undefined && source !== undefined && origin.parent === source;
+    const survives = (key: string): boolean => {
+      const was = before?.get(key);
+      return was !== undefined && was === this.epochHolding(key);
+    };
+    for (const key of new Set([...this.cadenceTimers.keys(), ...this.expiryTimers.keys(), ...this.pendingWakes.keys()])) {
+      if (survives(key)) continue;
+      if (key === TuneOutCoordinator.SCOPE_KEY) this.clearScopeTimers();
+      else this.clearTimers(...this.channelOf(key));
+    }
+    for (const key of [...this.divertedSinceInvocation.keys()]) if (!survives(key)) this.divertedSinceInvocation.delete(key);
+    let highest = -1;
+    for (const cursor of this.readerCursor.values()) if (cursor > highest) highest = cursor;
+    const roundTrip = destination !== undefined && destination === source;
+    if (!roundTrip && (!fromSource || origin!.branchPoint < highest)) {
+      this.readerCursor.clear();
+      this.readerReturned.clear();
+    }
+  }
+
+  private epochHolding(key: string): string | undefined {
+    try {
+      if (key === TuneOutCoordinator.SCOPE_KEY) return this.getAllExcept()?.params.epochId;
+      return this.holdFor(...this.channelOf(key))?.epochId;
+    } catch (err) {
+      let what = 'the all-except hold';
+      if (key !== TuneOutCoordinator.SCOPE_KEY) {
+        const [serverId, channelId] = this.channelOf(key);
+        try {
+          what = `the tune-out of ${this.shown(serverId, channelId)}`;
+        } catch {
+          what = `the tune-out of ${channelId}`;
+        }
+      }
+      console.error(`[tune-out] whether ${what} still holds couldn't be read at the branch move, so its timers, any wake waiting to be sent and its count are dropped: ${thrownReason(err)}`);
+      return undefined;
+    }
+  }
+
+  heldEpochs(): Map<string, string | undefined> {
+    const held = new Map<string, string | undefined>();
+    for (const key of new Set([
+      ...this.cadenceTimers.keys(), ...this.expiryTimers.keys(), ...this.pendingWakes.keys(), ...this.divertedSinceInvocation.keys(),
+    ])) held.set(key, this.epochHolding(key));
+    return held;
+  }
+
+  branchFollowed(): void {
+    if (this.stopped || this.timersStopped) return;
+    if (!this.readerAvailable()) {
+      this.releaseAll('reader-ended', 'its reader ended', { retry: true });
+      return;
+    }
+    try {
+      this.resumeHolds('branch-move');
+    } catch (err) {
+      console.error(`[tune-out] the holds on the branch moved to could not all be resumed, so a hold may run without its timers or its count until a later move or a start: ${thrownReason(err)}`);
     }
   }
 
@@ -3526,10 +3643,10 @@ export class TuneOutCoordinator {
           } catch {
             still = undefined;
           }
-          const later = scope ? 'A later all-except hold' : `A later tune-out of ${shown}`;
+          const other = scope ? 'Another all-except hold' : `Another tune-out of ${shown}`;
           why += still
-            ? ` ${later} is in force now, which your cancel was not for.`
-            : ` ${later}, which your cancel was not for, was in force when your cancel was dropped`
+            ? ` ${other} is in force now, which your cancel was not for.`
+            : ` ${other}, which your cancel was not for, was in force when your cancel was dropped`
               + `${still === false ? ', and has ended since' : ''}.`;
         }
       } else if (drop.reason === 'stopped') {
@@ -3977,6 +4094,7 @@ export class TuneOutCoordinator {
     /** The lifecycle state the channel returns to (a tool close ends in 'closed'). */
     nextState: 'open' | 'closed' = 'open',
   ): { ok: true; deferred?: true; noteDropped?: true } | { ok: false; error: string } {
+    if (this.holdsUnread) return { ok: false, error: HOLDS_UNREAD_CANCEL };
     return this.endTuneOut(serverId, channelId, source, reason, subconsciousNote, noteAuthor, nextState);
   }
 
@@ -4319,6 +4437,7 @@ export class TuneOutCoordinator {
 
   /** The epoch holding this channel, or null. Pure: the admission stage's lookup. */
   holdFor(serverId: string, channelId: string): { epochId: string } | null {
+    if (this.holdsUnread) return null;
     // Precedence: a per-channel epoch keeps its own hold (cadence, budget,
     // stamp); the all-except scope holds whatever else is not the exception.
     const state = this.channelRegistry.getTuneOutState(serverId, channelId);
@@ -4332,6 +4451,7 @@ export class TuneOutCoordinator {
 
   /** The channel unprefixed speech lands in while an all-except hold is active, with its server, else null. */
   focusChannel(): ChannelRef | null {
+    if (this.holdsUnread) return null;
     const except = this.getAllExcept()?.params.except;
     return except ? { serverId: except.serverId, channelId: except.channelId } : null;
   }
@@ -4341,7 +4461,7 @@ export class TuneOutCoordinator {
   // ==========================================================================
 
   private get scopeStateId(): string {
-    return `tune-out/${this.hooks.primaryName() ?? 'default'}/all-except`;
+    return allExceptStateId(this.hooks.primaryName());
   }
 
   /**
@@ -4357,6 +4477,10 @@ export class TuneOutCoordinator {
     if (this.releaseRetry) {
       clearTimeout(this.releaseRetry);
       this.releaseRetry = null;
+    }
+    if (this.holdsUnread) {
+      console.error(`[tune-out] nothing was released (${reason}): this host couldn't read its channel decisions after a branch move, so no tune-out holds now, and the next read releases them`);
+      return;
     }
     let failed = false;
     // What the registry has on record, registered or not: at a start the
@@ -4437,6 +4561,7 @@ export class TuneOutCoordinator {
     source: string,
   ): { ok: true; params: AllExceptParams } | { ok: false; error: string } {
     if (!this.readerAvailable()) return { ok: false, error: NO_READER_REFUSAL };
+    if (this.holdsUnread) return { ok: false, error: HOLDS_UNREAD_REFUSAL };
     const read = this.readOptions(opts, {
       durationSeconds: null,
       cadenceSeconds: `for the default, ${TUNE_OUT_DEFAULTS.cadenceSeconds}`,
@@ -4592,6 +4717,7 @@ export class TuneOutCoordinator {
     note?: string,
     noteAuthor?: string,
   ): { ok: true; deferred?: true; noteDropped?: true } | { ok: false; error: string } {
+    if (this.holdsUnread) return { ok: false, error: HOLDS_UNREAD_CANCEL };
     return this.endAllExcept(source, reason, note, noteAuthor);
   }
 
@@ -4776,6 +4902,7 @@ export class TuneOutCoordinator {
 
   /** What is held right now — per-channel epochs and the scope — without releasing. */
   check(opts: { peek?: { serverId?: string; channelId: string }; peekLimit?: number } = {}): TuneOutCheck {
+    if (this.holdsUnread) return { allExcept: null, channels: [], unread: HOLDS_UNREAD_CHECK };
     // Stored, and kept by a surgery's hold until its release (residentMessages).
     const stored = this.residentMessages();
     // Held now: an epoch's messages no earlier release of it covered, which
@@ -4963,7 +5090,7 @@ export class TuneOutCoordinator {
     this.pendingWakes.set(key, { count: 1, timer });
   }
 
-  private cancelPastBudget(serverId: string, channelId: string, maxWakes: number, from: 'wake' | 'start' = 'wake'): void {
+  private cancelPastBudget(serverId: string, channelId: string, maxWakes: number, from: 'wake' | ResumeOccasion = 'wake'): void {
     const key = this.key(serverId, channelId);
     const existing = this.expiryTimers.get(key);
     if (existing) clearTimeout(existing);
@@ -4974,11 +5101,12 @@ export class TuneOutCoordinator {
           this.clearTimers(serverId, channelId);
         }
       } catch (err) {
-        if (first && from === 'start') {
+        if (first && from !== 'wake') {
+          const at = from === 'start' ? 'at start' : 'at the branch move';
           if (this.channelRegistry.getTuneOutState(serverId, channelId)) {
-            console.error(`[tune-out] ${this.shown(serverId, channelId)} was past its wake budget at start, and its cancel failed, so it stays tuned out and its cancel is tried again in ${EXPIRY_RETRY_MS / 1000} s:`, err);
+            console.error(`[tune-out] ${this.shown(serverId, channelId)} was past its wake budget ${at}, and its cancel failed, so it stays tuned out and its cancel is tried again in ${EXPIRY_RETRY_MS / 1000} s:`, err);
           } else {
-            console.error(`[tune-out] ${this.shown(serverId, channelId)} was past its wake budget at start and its cancel ended it, but a step after the end failed:`, err);
+            console.error(`[tune-out] ${this.shown(serverId, channelId)} was past its wake budget ${at} and its cancel ended it, but a step after the end failed:`, err);
           }
         } else {
           this.timerFailed('wake', serverId, channelId, err);
@@ -5087,11 +5215,15 @@ export class TuneOutCoordinator {
 
   /** How many of the writes the framework keeps in memory (getSurgeryHeldMessages) `keep` keeps; 0 where they can't be read. */
   private keptInMemory(keep: (m: Pick<StoredMessage, 'metadata'>) => boolean): number {
+    return this.keptMessages().filter(keep).length;
+  }
+
+  private keptMessages(): Array<Pick<StoredMessage, 'metadata'>> {
     try {
-      return (this.hooks.getSurgeryHeldMessages?.() ?? []).filter(keep).length;
+      return this.hooks.getSurgeryHeldMessages?.() ?? [];
     } catch (err) {
       console.error('[tune-out] could not read the writes a surgery holds in memory, so none is counted:', err);
-      return 0;
+      return [];
     }
   }
 
@@ -5102,7 +5234,7 @@ export class TuneOutCoordinator {
    * held since its last look (lastLooks). Nothing holding the channel leaves
    * no count.
    */
-  private rebuildTally(serverId: string, channelId: string): void {
+  private rebuildTally(serverId: string, channelId: string, stored?: readonly StoredMessage[]): void {
     const key = this.key(serverId, channelId);
     const hold = this.holdFor(serverId, channelId);
     if (!hold || !this.readerAvailable()) {
@@ -5112,7 +5244,7 @@ export class TuneOutCoordinator {
     const ofChannel = inChannelOf(serverId, channelId);
     const inEpoch = (m: Pick<StoredMessage, 'metadata'>): boolean =>
       (m.metadata as { tuneOut?: { epochId?: string } } | undefined)?.tuneOut?.epochId === hold.epochId && ofChannel(m);
-    const rows = this.hooks.getStoredMessages().filter(inEpoch);
+    const rows = (stored ?? this.hooks.getStoredMessages()).filter(inEpoch);
     let count: number;
     if (this.forkReader) {
       count = this.unhandedBacklog(this.handOffKey(hold.epochId, serverId, channelId), rows).length;
@@ -5120,7 +5252,7 @@ export class TuneOutCoordinator {
       const mark = this.lastLooks()?.[hold.epochId]?.[key];
       count = mark === undefined ? rows.length : rows.filter((m) => m.sequence > mark).length;
     }
-    this.divertedSinceInvocation.set(key, count);
+    this.divertedSinceInvocation.set(key, count + this.keptInMemory(inEpoch));
   }
 
   private get lastLooksStateId(): string {
@@ -5449,6 +5581,7 @@ export class TuneOutCoordinator {
         return { success: true, data: { delivered: true } };
       }
       case 'cancel_tuneout': {
+        if (this.holdsUnread) return { success: false, error: HOLDS_UNREAD_CANCEL, isError: true };
         const name = String(input.channelId ?? '');
         const note = typeof input.text === 'string' && input.text.trim() ? input.text.trim() : undefined;
         const endScope = (): { success: boolean; data?: unknown; error?: string; isError?: boolean } => {
