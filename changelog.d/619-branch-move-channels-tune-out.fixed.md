@@ -28,9 +28,11 @@
     After such a failure, no tune-out holds a message until the logs are
     read. Until then, `tune_out` and `cancel_tuneout` refuse. On every
     channel, `channel_open`, `channel_close` and `channel_decline` refuse
-    too, and each one says why. A send or a reply can't open a closed
-    channel then either. So the resident gets every message of a channel
-    they tuned out. A switch to the current branch reads the logs again, and
-    so does any other move. That read raises `channel-logs-unread-clear`.
+    too, and each one says why. A send or a reply into a closed channel
+    doesn't open it, but the words still go out. So the resident gets each
+    message that reaches the host, even from a channel they tuned out. But a
+    channel closed at its server stays closed until the next read. A switch
+    to the current branch reads the logs again, and so does any other move.
+    That read raises `channel-logs-unread-clear`.
   - After a move, the subconscious now reads its standing notes from the new
     branch.
