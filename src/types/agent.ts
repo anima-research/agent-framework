@@ -136,6 +136,18 @@ export interface AgentConfig {
   promptCaching?: boolean;
 
   /**
+   * Sent as the request's `floatingCacheMarker`: asks membrane to float a
+   * cache marker onto the later rounds of a native tool loop. `true` asks
+   * for it and `false` turns it off, either overriding the Membrane's
+   * `defaultFloatingCacheMarker`; left out, nothing is sent and membrane's
+   * default applies. Floats need prompt caching on; XML-mode requests and
+   * direct calls do not float. On kv-unified requests it needs membrane
+   * 0.10.0 or later. Placement is membrane's and the adapter's. See the
+   * README's "Floating cache marker for tool loops".
+   */
+  floatingCacheMarker?: boolean;
+
+  /**
    * A synthetic user message for a request whose formatted conversation
    * would otherwise begin with the assistant (e.g. chapterx's
    * `<cmd>cat untitled.txt</cmd>` CLI-sim scaffold). A non-empty value is

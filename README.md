@@ -152,6 +152,29 @@ A turn keeps the messages it opened with whole: at a start that opens a turn, th
 
 Before inference, modules and MCPL hooks can inject additional context via `gatherContext()`. An `afterUser` injection is stored in the agent's window, as the message `compile()` would have placed after the last user message, so it stays where the agent saw it: the replies after it keep their thinking, and the cache keeps the turns before it. A source's unchanged content isn't stored again while the copy the agent will read as current has it whole: the one its last request held, or a newer one a start stored whose compile then didn't record (it threw, or the start failed before it); once a fold has summarized it or the strategy's window has passed it, it's stored again, as one more row. Where a changed one lands right after the agent's own latest message, with no one else's message between, `[Continue]` still ends the request, after it. A stored row is history to the strategy, capped, sharded, budgeted and folded like any message. Its metadata carries `system: true`, `kind: 'context-injection'` and `contextInjection: { agent, namespace, contentHash, part, parts }`, which `storedInjectionMarkOf` reads, and every other agent's view leaves it out. A module's injection can set `placedEachCompile: true` to be placed by `compile()` at each start instead, near the end, at the cost of the thinking of every reply after its old place.
 
+#### Floating cache marker for tool loops
+
+`floatingCacheMarker` in an agent's `AgentConfig` is sent as the request's
+`floatingCacheMarker`, which asks membrane to float a cache marker onto the
+later rounds of a native tool loop. With kv-unified, context-manager marks the
+initial compile but not the tool results appended between rounds.
+
+`true` asks for the float and `false` turns it off. Either overrides the
+Membrane's `defaultFloatingCacheMarker`. Left out (or `null`), nothing is sent,
+the request is as before, and membrane's default applies: the Membrane's
+`defaultFloatingCacheMarker` when it sets one; otherwise on for requests whose
+markers membrane places, and off for kv-unified's.
+The per-agent setting is for a Membrane shared by agents whose loops differ.
+
+A float needs prompt caching on and a native tool loop. XML-mode requests and
+direct calls do not float. On kv-unified requests membrane floats from 0.10.0;
+the 0.8 and 0.9 lines ignore the setting there. The dependency range is
+unchanged. Whether a round gets a float, and where it lands, is membrane's and
+the adapter's call. Membrane drops another marker to make room only for an
+eligible float; which marker it drops is also its call.
+
+Hosts that build `AgentConfig` from recipes must forward the setting.
+
 #### Legacy reasoning-loss notices
 
 Rows marked with both `metadata.system === true` and
