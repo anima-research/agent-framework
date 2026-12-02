@@ -3926,6 +3926,7 @@ export class ChannelRegistry {
         if (!server || !CapabilityGrant.of(server).has('channels.lifecycle')) throw this.lifecycleRefusal(serverId);
         const descriptor = entry.descriptor;
         const desired = this.getDesiredState(serverId, channelId);
+        if (desired === undefined && this.decisionsUnread) return { open: entry.open };
         const open = desired === 'open' || desired === 'tuned-out';
         // Per-RPC timeouts do not bound a stream of promptly successful but
         // continually superseded receipts. Bound this whole operation, then
@@ -4709,7 +4710,7 @@ export class ChannelRegistry {
           { cause: err },
         );
       }
-      if (wrote) {
+      if (wrote && !this.decisionsUnread) {
         try {
           this.setDesiredState(entry.serverId, entry.descriptor.id, replaced.state, replaced.source);
         } catch (putBackErr) {
@@ -5223,12 +5224,14 @@ export class ChannelRegistry {
    *  (MODULE_CLOSE_SOURCE), which stands against the agent's own speech
    *  whatever the channel's transport is; or its server is up and this host
    *  doesn't direct its lifecycle (lifecycleWithheld), so nothing opens
-   *  there. A wait or an open that failed gives way to such a registration,
+   *  there; or this host couldn't read its channel decisions after a
+   *  branch move (decisionsUnread), so no open may be decided for the
+   *  words. A wait or an open that failed gives way to such a registration,
    *  as when the agent closed the channel while the words waited, since
    *  there's nothing for the words to wait for (refusalGivesWay). */
   private speechLeavesAsItStands(entry: ChannelEntry | undefined): entry is ChannelEntry {
     if (!entry) return false;
-    return this.closeDecided(refOf(entry)) || this.lifecycleWithheld(entry.serverId);
+    return this.decisionsUnread || this.closeDecided(refOf(entry)) || this.lifecycleWithheld(entry.serverId);
   }
 
   /** Whether words a wait or an open refused go into the channel after all:

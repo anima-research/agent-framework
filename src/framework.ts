@@ -16742,7 +16742,8 @@ export class AgentFramework {
           this.channelLogsUnread = true;
           console.error("[operator] the channel decisions of the branch moved to could not be read, so the channels keep what they had, and no tune-out holds a message, until a later move or switchBranch() reads them, or a start:", error);
           this.opsAlert('channel-logs-unread', 'framework',
-            "the channel decisions of the branch moved to couldn't be read, so no tune-out holds a message on this host and tune_out refuses, "
+            "the channel decisions of the branch moved to couldn't be read, so this host records no channel decision, no tune-out holds a message, "
+            + 'and the agent can\'t open, close, decline or tune out a channel, '
             + `until switchBranch() to the current branch, a later move or a start reads them: ${error instanceof Error ? error.message : String(error)}`,
             { key: String(this.channelLogsUnreadSince) });
         }
