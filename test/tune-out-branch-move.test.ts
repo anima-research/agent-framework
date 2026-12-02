@@ -605,7 +605,7 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
 
         assert.ok(!stored(f).some((m) => textOf(m).includes('cut by the rollback')), "the agent's context followed the move");
         const said = error.mock.calls.map((c) => String(c.arguments[0]));
-        assert.ok(said.some((s) => s.includes('the channel decisions of the branch moved to could not be read, so the channels keep what they had, and no tune-out holds a message,')), 'the read failure is told');
+        assert.ok(said.some((s) => s.includes("[operator] the channel decisions of the branch moved to couldn't be read, so this host records no channel decision, no tune-out holds a message,")), 'the read failure is told');
         assert.ok(!said.some((s) => s.includes('following a branch move failed')), 'and the move went on past it');
         assert.equal(registry.getDesiredState('editor', 'noisy'), 'tuned-out', 'the channels kept what they had');
         assert.ok(cadence !== undefined, 'premise: the hold had its cadence');
@@ -1153,6 +1153,8 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
       assert.equal(unread.length, 1, 'one alert');
       assert.match(unread[0]!.message, /switchBranch\(\)/, 'it names the recovery');
       assert.match(unread[0]!.message, /records no channel decision/, 'and says what the stretch freezes (AF #619 R4-3)');
+      const line = error.mock.calls.map((c) => String(c.arguments[0])).find((l) => l.startsWith('[operator] the channel decisions of the branch moved to'));
+      assert.ok(line?.includes(unread[0]!.message.slice(0, unread[0]!.message.indexOf(': injected'))), `and its stderr line says the same: ${line ?? 'none'}`);
       assert.deepEqual(alerts.filter((a) => a.kind === 'channel-logs-unread-clear'), [], 'premise: not cleared yet');
 
       error.mock.resetCalls();
@@ -1275,6 +1277,42 @@ describe('a branch move takes the channels and holds of the branch moved to', ()
       assert.equal(waits(), 1, "the switch found the branch's hold, and its release waited for the writes the switch held");
       assert.equal(registry.getTuneOutState('editor', 'noisy'), null, 'released at the move, as at a start');
       assert.equal(registry.getDesiredState('editor', 'noisy'), 'open');
+    } finally { error.mock.restore(); await f.close(); }
+  });
+
+  it("a host with no reader runs no waiting release while a move's channel logs are unread, so the branch left's holds write nothing on the branch moved to", async () => {
+    const f = await fixture();
+    const error = mock.method(console, 'error', () => {});
+    try {
+      await registerOpen(f, 'work', 'noisy');
+      const before = write(f, 'before the hold');
+      write(f, 'after');
+      const registry = registryOf(f);
+      assert.equal(internals(f).tuneOutCoordinator ?? null, null, 'premise: no reader, so no coordinator');
+      const read = registry.store.getStateJson.bind(registry.store);
+      const logHere = () => JSON.stringify(read('mcpl/channel-lifecycle'));
+      const sourceLog = logHere();
+      const { sourceBranch } = await moves(f).rollbackToMessage('agent', { messageId: before });
+      registry.enterTuneOut('editor', 'noisy', {
+        epochId: 'e-left', cadenceSeconds: 3600, backlogCap: 10, maxWakes: 5, startedAtSequence: 0,
+      }, 'agent-tool');
+      assert.ok(registry.getTuneOutState('editor', 'noisy'), 'premise: the branch the rollback made holds noisy');
+      const fw = f.framework as unknown as { releaseWithoutReaderWaits: boolean };
+      fw.releaseWithoutReaderWaits = true;
+      registry.store.getStateJson = (id: string) => {
+        if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+        return read(id);
+      };
+      try {
+        await moves(f).switchBranch(sourceBranch);
+      } finally { registry.store.getStateJson = read; }
+      assert.equal(logHere(), sourceLog, "the move's release wrote nothing into the channel log of the branch moved to");
+      assert.equal(fw.releaseWithoutReaderWaits, true, 'and the release still waits');
+
+      await moves(f).switchBranch(branchNow(f));
+      assert.equal(registry.getTuneOutState('editor', 'noisy'), null, 'the read finds no hold here');
+      assert.equal(registry.getDesiredState('editor', 'noisy'), 'open');
+      assert.equal(fw.releaseWithoutReaderWaits, false, "and the read's move ran the waiting release");
     } finally { error.mock.restore(); await f.close(); }
   });
 
