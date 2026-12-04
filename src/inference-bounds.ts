@@ -115,3 +115,110 @@ export function deadlineCut(message: string | undefined): MembraneError {
 export function isDeadlineCut(error: unknown): boolean {
   return typeof error === 'object' && error !== null && CUTS.has(error);
 }
+
+/**
+ * Returns true iff a stream event represents substantive provider progress
+ * (non-empty content/delta, content block, tool calls, retry, or terminal
+ * event). Contentless JSON ping / keepalive / empty-delta / usage-only events
+ * return `false` so they cannot reset the idle progress deadline indefinitely
+ * on the OpenAI Responses path (#980).
+ */
+export function isSubstantiveStreamEvent(event: unknown): boolean {
+  if (typeof event !== 'object' || event === null) return false;
+  const e = event as Record<string, unknown>;
+  switch (e.type) {
+    case 'tokens':
+      return typeof e.content === 'string' && e.content.length > 0;
+    case 'block': {
+      const inner = e.event as { block?: { type?: unknown; text?: unknown; thinking?: unknown } } | undefined;
+      if (!inner?.block) return false;
+      if (inner.block.type === 'text' && typeof inner.block.text === 'string') return inner.block.text.length > 0;
+      if (inner.block.type === 'thinking' && typeof inner.block.thinking === 'string') return inner.block.thinking.length > 0;
+      return true;
+    }
+    case 'tool-calls':
+    case 'retrying':
+    case 'complete':
+    case 'error':
+    case 'aborted':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Wraps an async stream of provider events with a substantive-progress idle
+ * deadline (#980). Contentless ping/keepalive/empty-delta events are still
+ * forwarded, but do NOT reset the progress deadline; if `timeoutMs` elapses
+ * while awaiting the stream without any substantive event, `onTimeout` is
+ * invoked (e.g. to cancel the underlying stream) and a terminal timeout
+ * `aborted` event is yielded.
+ */
+export async function* withSubstantiveProgressBound<T extends { type: string }>(
+  stream: AsyncIterable<T>,
+  timeoutMs: number | undefined,
+  onTimeout?: () => void,
+): AsyncGenerator<T | { type: 'aborted'; reason: 'timeout'; message: string }> {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    yield* stream;
+    return;
+  }
+
+  const iterator = stream[Symbol.asyncIterator]();
+  const TIMED_OUT = Symbol('substantive-progress-timeout');
+  let lastSubstantiveAt: number | null = null;
+
+  try {
+    while (true) {
+      const now = Date.now();
+      if (lastSubstantiveAt === null) lastSubstantiveAt = now;
+      const remaining = Math.max(0, timeoutMs - (now - lastSubstantiveAt));
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const nextPromise = iterator.next();
+      const timeoutPromise = new Promise<typeof TIMED_OUT>((resolve) => {
+        timer = setTimeout(() => resolve(TIMED_OUT), remaining);
+      });
+
+      let raced: IteratorResult<T> | typeof TIMED_OUT;
+      try {
+        raced = await Promise.race([nextPromise, timeoutPromise]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+
+      if (raced === TIMED_OUT) {
+        try {
+          onTimeout?.();
+        } catch {
+          // ignore cancel failures during timeout teardown
+        }
+        // Detach any late rejection from the abandoned iterator.next() call.
+        void nextPromise.catch(() => {});
+        yield {
+          type: 'aborted',
+          reason: 'timeout',
+          message: `No provider progress within ${timeoutMs}ms (only contentless events received)`,
+        };
+        return;
+      }
+
+      if (raced.done) return;
+
+      const event = raced.value;
+      if (isSubstantiveStreamEvent(event)) {
+        // Reset anchor on substantive progress; null forces fresh anchor after
+        // yield returns (so tool-execution time is not billed to provider idle).
+        lastSubstantiveAt = null;
+      }
+      yield event;
+    }
+  } finally {
+    try {
+      await iterator.return?.();
+    } catch {
+      // ignore iterator close errors
+    }
+  }
+}

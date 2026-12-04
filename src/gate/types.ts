@@ -362,6 +362,10 @@ export interface ReplyJudgeOptions {
    *  (the default) suits judge rules that fire minutes apart; `"1h"` costs
    *  more to write and suits ones that fire less often. */
   cacheTtl?: '5m' | '1h';
+  /** Whether to emit prompt-cache markers on judge requests. Defaults to
+   *  `true` for backward compatibility; set `false` for providers/accounts
+   *  that reject `cache_control` (#1012). */
+  promptCaching?: boolean;
 }
 
 /** One event of a batch, as the reply judge is shown it. */

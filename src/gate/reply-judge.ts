@@ -301,6 +301,7 @@ export function judgeQuestion(
 export class ReplyJudge {
   private readonly membraneFor: ReplyJudgeDeps['membraneFor'];
   private readonly cacheTtl: '5m' | '1h';
+  private readonly promptCaching: boolean;
   private readonly model: string;
   private readonly maxInputTokens: number;
   private readonly effort: 'low' | 'medium' | 'high' | 'none';
@@ -316,6 +317,7 @@ export class ReplyJudge {
   constructor(deps: ReplyJudgeDeps) {
     this.membraneFor = deps.membraneFor;
     this.cacheTtl = deps.options?.cacheTtl === '1h' ? '1h' : '5m';
+    this.promptCaching = deps.options?.promptCaching !== false;
     this.model = deps.options?.model || DEFAULT_JUDGE_MODEL;
     const max = deps.options?.maxInputTokens;
     if (max === undefined) {
@@ -430,7 +432,7 @@ export class ReplyJudge {
       ...(cacheBreakpoint ? { cacheBreakpoint: true } : {}),
     });
     // After the last closed chunk: the prefix every later request shares.
-    const messages = chunks.map((text, i) => userText(text, i === chunks.length - 1));
+    const messages = chunks.map((text, i) => userText(text, this.promptCaching && i === chunks.length - 1));
     if (open) messages.push(userText(open, false));
     messages.push(userText(about, false));
     messages.push(userText(question, false));
@@ -444,8 +446,8 @@ export class ReplyJudge {
         messages,
         config: { model: this.model, maxTokens: VERDICT_MAX_TOKENS },
         assistantParticipant: JUDGE_PARTICIPANT,
-        promptCaching: true,
-        cacheTtl: this.cacheTtl,
+        promptCaching: this.promptCaching,
+        ...(this.promptCaching ? { cacheTtl: this.cacheTtl } : {}),
         ...(this.effort !== 'none' ? { providerParams: { output_config: { effort: this.effort } } } : {}),
       },
     };
