@@ -474,13 +474,32 @@ export interface ModuleContext {
    * row. For one release it also takes the `held:` handle a release before
    * #291 answered for a write it held, and edits the row that write landed
    * as.
+   *
+   * While an operator's move (switchBranch, rollbackToMessage or
+   * suppressMessages) holds the store, an edit of a stored row waits in
+   * memory with the writes, in the order they came. The move's release
+   * applies it on the branch that the store is on then. An edit waits in
+   * the same way while the delivery agent's context manager refuses its
+   * work, and the recovery applies it. A malformed edit throws at once, and
+   * so does an edit of a row that the store doesn't hold, or of a shard.
+   * The release skips an edit of a row that the branch it lands on doesn't
+   * hold, such as a row after a rollback's target. The branch that the move
+   * left keeps that row as it was, as it does for an edit made after the
+   * move. Where the move leaves the context manager refusing its work, the
+   * release keeps the edit for the recovery instead. If the store throws
+   * for another reason at the release, a `store-held-lost` alert tells the
+   * operator.
    */
   editMessage(id: MessageId, content: ContentBlock[]): void;
 
   /**
-   * Remove a stored message, by its id. For one release it also takes the
-   * `held:` handle a release before #291 answered for a write it held, and
-   * removes the row that write landed as.
+   * Remove a stored message, by its id, with the rest of its body when it
+   * is one shard of a body. For one release it also takes the `held:`
+   * handle a release before #291 answered for a write it held, and removes
+   * the row that write landed as.
+   *
+   * A removal waits as an edit does (editMessage), and throws at once for
+   * a row that the store doesn't hold.
    */
   removeMessage(id: MessageId): void;
 
@@ -504,6 +523,11 @@ export interface ModuleContext {
    * tune-out or a suppress rule holds it from the residents. For one release
    * it also takes the `held:` handle a release before #291 answered, and
    * gives the row that write landed as.
+   *
+   * While edits and removals wait in memory (editMessage), it shows them.
+   * A removed row reads as null, and so does each row of its body. An
+   * edited row has its new content as given, also a `tool_use` input that
+   * the store would mend when it applies the edit.
    */
   getMessage(id: MessageId): ModuleMessage | null;
 
@@ -525,6 +549,11 @@ export interface ModuleContext {
    * in. A name that isn't a registered agent, or the empty name, throws,
    * naming the registered ones, so a typo is heard rather than read as an
    * empty window.
+   *
+   * While edits and removals wait in memory (editMessage), the rows show
+   * them where they would reach the store that the query reads, as
+   * getMessage does, with an edit's content as given. The count leaves out
+   * the rows that a removal takes.
    */
   queryMessages(filter: MessageQuery, opts?: { forAgent?: string }): MessageQueryResult;
 
@@ -793,8 +822,10 @@ export interface EventResponse {
 
   /**
    * Module state update. The framework calls setState() with this value
-   * after applying the response's message changes, and not when one of
-   * them threw.
+   * after it applies the response's message changes. While the store is
+   * held, it calls it after it keeps them in memory
+   * (ModuleContext.editMessage). It doesn't call it when one of the changes
+   * threw.
    */
   stateUpdate?: unknown;
 }
