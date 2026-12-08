@@ -2923,12 +2923,16 @@ export class McplServerConnection extends EventEmitter {
         // Reject all pending requests. The words hold whether the server
         // dropped or this host closed the transport to recover; how it closed
         // is the operator's, so it goes to the log, not into the messages.
+        // Log unexpected disconnects even when no request is pending (#1042)
+        // so operators can diagnose crashed stdio/socket servers.
+        const how = `${byHost ? 'closed by this host, ' : ''}` +
+          `code=${info.code ?? 'n/a'}, signal=${info.signal ?? 'n/a'}, reason=${closeReasonText(info)}`;
         if (this.pendingRequests.size > 0) {
           // Whatever the host asked for, the close's own details are kept, so
           // a drop that races a recycle loses nothing.
-          const how = `${byHost ? 'closed by this host, ' : ''}` +
-            `code=${info.code ?? 'n/a'}, signal=${info.signal ?? 'n/a'}, reason=${closeReasonText(info)}`;
           console.error(`MCPL server "${this.id}" disconnected (${how}) with ${this.unansweredRequests()}`);
+        } else if (!byHost) {
+          console.error(`MCPL server "${this.id}" disconnected unexpectedly (${how}) with no pending requests`);
         }
         for (const pending of this.pendingRequests.values()) {
           if (pending.timer) clearTimeout(pending.timer);

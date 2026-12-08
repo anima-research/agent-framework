@@ -1,0 +1,109 @@
+-- formal/event_gate_bridge.hypercubical
+-- Constructive 0-postulate formal bridge for @animalabs/agent-framework EventGate & Tune-Out:
+--   1. Proof-gated wake/activation (`event-gate-wake`):
+--      instantiating `SafeGateDS` from `neuro/reshaping-coproc.hypercubical` with
+--      observing/idle signature `GateObserveSig` (mode `false`) and active inference
+--      signature `GateAwakeSig` (mode `true`), waking the agent requires an explicit
+--      proof witness `w : W` (e.g. a Warranted rule/judge verdict), making unwarrantable
+--      wakes ill-typed (`event-gate-disagreement-blocks-wake`).
+--   2. Unconditional tune-out / off-switch safety (`event-gate-tune-out`,
+--      `tune-out-always-decouples`, `tune-out-idempotent`):
+--      from any operational mode `m : Bool` (whether observing `false` or active `true`),
+--      `sg-decouple` / `safe-off-switch` transitions unconditionally back to `false`
+--      with zero proof obligation, and repeated tune-out stays in `false`.
+--   3. Wake-then-tune-out roundtrip soundness (`wake-then-tune-out-proc`):
+--      a guarded process that wakes with a witness `w : W` and immediately yields
+--      control to tune-out returns to mode `false` cleanly.
+
+import "/Users/hyperfounderm5touch/hyperactivity/neuro/reshaping-coproc.hypercubical"
+import "/Users/hyperfounderm5touch/hyperactivity/lib/proc.hypercubical"
+
+-- Idle/tuned-out observation signature: the gate only observes/buffers events
+data GateObserveCmd
+  = gate-observe-event
+  | gate-buffer-event
+
+GateObserveSig : Sig
+GateObserveSig = (GateObserveCmd , (λ c → Unit))
+
+-- Active inference signature: streaming tokens, invoking tools, or publishing replies
+data GateAwakeCmd
+  = gate-stream-step
+  | gate-call-tool
+  | gate-publish-reply
+
+GateAwakeSig : Sig
+GateAwakeSig = (GateAwakeCmd , (λ c → Unit))
+
+-- EventGate dynamic signature parameterized by wake-warrant type W
+EventGateDS : Type → DynSig
+EventGateDS W = SafeGateDS GateObserveSig GateAwakeSig W
+
+-- 1. Proof-gated wake: transitioning from idle/tuned-out (false) to awake (true)
+--    requires a constructive wake warrant `w : W`.
+event-gate-wake : {κ : Clock} {W A : Type}
+                → (w : W)
+                → ▸ κ (RProc κ (EventGateDS W) A true)
+                → RProc κ (EventGateDS W) A false
+event-gate-wake {κ} {W} {A} w nextp =
+  safe-activate {κ} {GateObserveSig} {GateAwakeSig} {W} {A} w nextp
+
+-- 2. Disagreement blocks wake: if two compatible interpretations of the event
+--    history disagree on whether to wake (`Disagreement`), no `Warranted` wake
+--    witness can be constructed.
+event-gate-disagreement-blocks-wake : (M O I R : Type 0)
+  → (obs : M → O) → (y : O) → (run : M → I → R) → (target : R) → (u : I)
+  → Disagreement M O I R obs y run u
+  → Neg (Warranted M O I R obs y run target u)
+event-gate-disagreement-blocks-wake M O I R obs y run target u d =
+  disagreement-blocks-activation M O I R obs y run target u d
+
+-- 3. Unconditional tune-out / off-switch: from ANY mode `m : Bool`, tuning out
+--    requires NO proof obligation and returns the gate to mode `false`.
+event-gate-tune-out : {κ : Clock} {W A : Type} → (m : Bool)
+                    → ▸ κ (RProc κ (EventGateDS W) A false)
+                    → RProc κ (EventGateDS W) A m
+event-gate-tune-out {κ} {W} {A} m nextp =
+  safe-off-switch {κ} {GateObserveSig} {GateAwakeSig} {W} {A} m nextp
+
+-- 4. Mode-transition safety: `sg-decouple` unconditionally lands in `false`
+--    regardless of whether the agent was idle (`false`) or awake (`true`).
+tune-out-always-decouples : (W : Type) → (m : Bool) → (r : Unit) →
+  sg-next GateObserveSig GateAwakeSig W m sg-decouple r ≡ false
+tune-out-always-decouples W true r = refl
+tune-out-always-decouples W false r = refl
+
+-- 5. Mode preservation during ordinary commands: neither observing nor active
+--    tool/stream commands can escalate mode without an explicit `sg-activate w`.
+act-preserves-mode : (W : Type) → (m : Bool) →
+  (c : Cmd (if m then GateAwakeSig else GateObserveSig)) →
+  (r : Resp (if m then GateAwakeSig else GateObserveSig) c) →
+  sg-next GateObserveSig GateAwakeSig W m (sg-act c) r ≡ m
+act-preserves-mode W true c r = refl
+act-preserves-mode W false c r = refl
+
+-- 6. Tune-out idempotence: applying tune-out again after tune-out stays in `false`.
+tune-out-idempotent : (W : Type) → (m : Bool) → (r1 r2 : Unit) →
+  sg-next GateObserveSig GateAwakeSig W
+    (sg-next GateObserveSig GateAwakeSig W m sg-decouple r1)
+    sg-decouple r2
+  ≡ false
+tune-out-idempotent W true r1 r2 = refl
+tune-out-idempotent W false r1 r2 = refl
+
+-- 7. Witnessed activation transitions from `false` to `true`, and an immediate
+--    tune-out transitions deterministically back to `false`.
+wake-then-tune-out-returns-idle : (W : Type) → (w : W) → (r1 r2 : Unit) →
+  sg-next GateObserveSig GateAwakeSig W
+    (sg-next GateObserveSig GateAwakeSig W false (sg-activate w) r1)
+    sg-decouple r2
+  ≡ false
+wake-then-tune-out-returns-idle W w r1 r2 = refl
+
+-- 8. Composed guarded process: wake under witness `w : W`, then tune out back
+--    to idle mode and finish with `rret`.
+wake-then-tune-out-proc : {κ : Clock} {W A : Type} → (w : W) → (a : A) →
+  RProc κ (EventGateDS W) A false
+wake-then-tune-out-proc {κ} {W} {A} w a =
+  event-gate-wake {κ} {W} {A} w
+    (next (event-gate-tune-out {κ} {W} {A} true (next (rret false a))))

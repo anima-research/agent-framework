@@ -14,7 +14,15 @@ import { JsStore } from '@animalabs/chronicle';
 import type { Membrane, ContentBlock, NormalizedRequest, NormalizedResponse, YieldingStream, DetailedUsage, ToolParameter, ToolResult as MembraneToolResult, ToolResultContentBlock, StreamEvent } from '@animalabs/membrane';
 import { MembraneError } from '@animalabs/membrane';
 import { classifyFailure, retryDecision, MEMBRANE_RETRY_SETTINGS, type RetryClass, type RetrySettings } from '@animalabs/membrane/retry';
-import { deadlineCut, isDeadlineExpiry, resolveInferenceBounds, wholeCallMs, type InferenceBounds } from './inference-bounds.js';
+import {
+  deadlineCut,
+  isDeadlineExpiry,
+  resolveInferenceBounds,
+  streamBounds,
+  wholeCallMs,
+  withSubstantiveProgressBound,
+  type InferenceBounds,
+} from './inference-bounds.js';
 import { boundFailureText, compileRefusalType, failureWords, FAILURE_TEXT_MAX_CHARS, houseReason, isMembraneError, PROVIDER_ERROR_CODE_MAX_CHARS } from './failure-text.js';
 import { ContextManager, PassthroughStrategy, WindowedPassthroughStrategy, stripUnpairedToolBlocks, continuesBody, MalformedContentError, malformedContentPlaces, CompressionWithdrawn } from '@animalabs/context-manager';
 // Not named imports from context-manager: 0.24.0 has neither, and a named
@@ -3419,7 +3427,11 @@ const PROVIDER_WAIT_ALERT_MS = 60 * 60_000;
  * terminal event. `for await` doesn't close an iterator whose `next()`
  * rejected.
  */
-async function* turnStreamEvents(stream: YieldingStream, agentName: string): AsyncGenerator<StreamEvent> {
+async function* turnStreamEvents(
+  stream: YieldingStream,
+  agentName: string,
+  substantiveTimeoutMs?: number,
+): AsyncGenerator<StreamEvent> {
   const cancelThrown = (): void => {
     try {
       stream.cancel();
@@ -3428,8 +3440,11 @@ async function* turnStreamEvents(stream: YieldingStream, agentName: string): Asy
     }
   };
   let decidedBy: StreamEvent['type'] | undefined;
+  const source = substantiveTimeoutMs !== undefined
+    ? withSubstantiveProgressBound(stream, substantiveTimeoutMs, cancelThrown)
+    : stream;
   try {
-    for await (const event of stream) {
+    for await (const event of source) {
       if (decidedBy !== undefined) {
         console.error(`[stream] ${agentName}: the stream sent an event (${event.type}) after its ${decidedBy} event, which decided its turn; it and the rest of the stream decide nothing`);
         return;
@@ -30415,8 +30430,9 @@ export class AgentFramework {
     // The stream's `complete` is pending from here: every exit reaches the
     // finally, which sends it, and a stop() can send it sooner.
     this.pendingOutgoingCompletes.add(completeOutgoing);
+    const substantiveTimeoutMs = streamBounds(this.inferenceBounds, compiledRequest?.config.maxTokens).progressTimeoutMs;
     try {
-      for await (const event of turnStreamEvents(stream, agent.name)) {
+      for await (const event of turnStreamEvents(stream, agent.name, substantiveTimeoutMs)) {
         // Ignore every late event from an Agent generation that no longer owns
         // this name (ephemeral watchdog/disposal, conversation replacement).
         if (this.agents.get(agent.name) !== agent || agent.streamId !== myStreamId) {
