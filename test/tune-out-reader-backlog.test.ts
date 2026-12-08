@@ -44,7 +44,10 @@ const meta = (author: string, where: Where = {}) => ({
   serverId: where.serverId ?? SERVER,
 });
 
-function world(opts: { subconscious?: boolean } = {}) {
+function world(opts: { subconscious?: boolean; branches?: boolean; forks?: boolean } = {}) {
+  let branch = 'main';
+  let subconscious = opts.subconscious === true;
+  const origins = new Map<string, { parent: string; branchPoint: number }>();
   const stored: StoredMessage[] = [];
   /** The held messages a surgery's hold keeps in memory, not stored yet (getSurgeryHeldMessages). */
   const kept: Array<Pick<StoredMessage, 'participant' | 'content' | 'metadata'>> = [];
@@ -63,6 +66,10 @@ function world(opts: { subconscious?: boolean } = {}) {
     quotedShown: (ref: { channelId: string }) => JSON.stringify(ref.channelId),
     listChannelsRaw: () => [NOISY, OTHER, 'disc:guild:work'].map((id) => ({ serverId: SERVER, descriptor: { id } })),
     getTuneOutState: (serverId: string, channelId: string) => active.get(`${serverId}\0${channelId}`) ?? null,
+    tuneOutsOnRecord: () => [...active].map(([key, { params }]) => {
+      const at = key.indexOf('\0');
+      return { serverId: key.slice(0, at), channelId: key.slice(at + 1), params, source: 'agent-tool' };
+    }),
     cancelTuneOut: (serverId: string, channelId: string) => {
       const key = `${serverId}\0${channelId}`;
       const ended = active.get(key) ?? null;
@@ -81,8 +88,8 @@ function world(opts: { subconscious?: boolean } = {}) {
       if (agent === 'Subconscious') looks.push({ text: textOf(content), kind: metadata?.kind });
     },
     requestInference: () => {},
-    subconsciousName: () => (opts.subconscious ? 'Subconscious' : null),
-    invokeReader: (invocation: ReaderInvocation) => { invocations.push(invocation); },
+    subconsciousName: () => (subconscious ? 'Subconscious' : null),
+    ...(opts.forks === false ? {} : { invokeReader: (invocation: ReaderInvocation) => { invocations.push(invocation); } }),
     deliverFromReader: () => {},
     primaryName: () => 'scout',
     getStoredMessages: () => stored,
@@ -94,10 +101,13 @@ function world(opts: { subconscious?: boolean } = {}) {
     isPrivilegedAuthor: () => false,
     allowChannelSpeech: () => false,
     emitTrace: () => {},
+    ...(opts.branches ? { currentBranch: () => branch, branchOrigin: (name: string) => origins.get(name) } : {}),
   } as unknown as TuneOutFrameworkHooks;
   type Internals = {
     invokeSubconscious(serverId: string, channelId: string, trigger: 'cadence' | 'wake', count: number): void;
     startCadence(serverId: string, channelId: string, cadenceSeconds: number): void;
+    divertedSinceInvocation: Map<string, number>;
+    cadenceTimers: Map<string, unknown>;
   };
   let coordinator = new TuneOutCoordinator(registry, servers, hooks);
   let internals = coordinator as unknown as Internals;
@@ -141,6 +151,11 @@ function world(opts: { subconscious?: boolean } = {}) {
     keep(author: string, body: string, where: Where = {}): void {
       kept.push({ participant: 'user', content: [text(body)], metadata: meta(author, where) } as Pick<StoredMessage, 'participant' | 'content' | 'metadata'>);
     },
+    dropStored(): void { stored.splice(0); },
+    /** Rows a move back to their branch shows again, at their own sequences. */
+    putBack(...rows: StoredMessage[]): void { stored.push(...rows); },
+    /** The next stored row's sequence, as a branch's own sequences go on from its branch point. */
+    sequenceFrom(next: number): void { nextSeq = next; },
     /** The hold's release: what it kept is stored, in arrival order. */
     releaseHold(): void {
       for (const write of kept.splice(0)) {
@@ -148,13 +163,328 @@ function world(opts: { subconscious?: boolean } = {}) {
       }
     },
     wake: (serverId = SERVER, channelId = NOISY) => internals.invokeSubconscious(serverId, channelId, 'wake', 1),
+    moveTo(name: string, origin?: { parent: string; branchPoint: number }, unread = false, holdsThere?: () => void): void {
+      const before = coordinator.heldEpochs();
+      branch = name;
+      if (origin) origins.set(name, origin);
+      holdsThere?.();
+      coordinator.branchMoved(false, unread ? undefined : before, unread);
+    },
+    /** The persistent subconscious ends, as the framework's end of its agent does it. */
+    endReader(): void {
+      subconscious = false;
+      coordinator.stopReader();
+      coordinator.releaseAll('reader-ended', 'its reader ended', { retry: true });
+    },
+    endHolds(): void { active.clear(); },
+    followed: () => coordinator.branchFollowed(),
     startCadence: (seconds: number) => internals.startCadence(SERVER, NOISY, seconds),
   };
 }
 
 const bodies = (invocation: ReaderInvocation) => invocation.backlog.map((m) => textOf(m.content));
+const UNREAD_CHECK = "No tune-out holds now: this host couldn't read its channel decisions after a branch move, so none holds until it reads them again.";
+const UNREAD_CANCEL = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
+const UNREAD = "Nothing was tuned out: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 
 describe('reader forks and the messages a tune-out holds', () => {
+  it("after a branch move, a reader fork is handed only what no fork was handed there: a branch made past the hand-off keeps it, and one with no such origin is handed it all again (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    w.store('ann', 'S-1');
+    w.store('bo', 'S-2');
+    w.wake();
+    assert.deepEqual(bodies(w.invocations[0]!), ['S-1', 'S-2'], 'premise: both handed');
+    w.moveTo('fork', { parent: 'main', branchPoint: 2 });
+    w.followed();
+    w.store('cy', 'S-3');
+    w.wake();
+    assert.deepEqual(bodies(w.invocations[1]!), ['S-3'], 'S-1 and S-2 are not handed again on a branch made past them');
+    w.moveTo('elsewhere');
+    w.followed();
+    w.wake();
+    assert.deepEqual(bodies(w.invocations[2]!), ['S-1', 'S-2', 'S-3'], 'on a branch not made from that one, all are handed again');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("after a move to a branch made before a hold's held rows, its count is made again from the rows there, none (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.store('ann', 'S-1');
+    w.store('bo', 'S-2');
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    const count = () => w.internals.divertedSinceInvocation.get(JSON.stringify([SERVER, NOISY]));
+    assert.equal(count(), 2, 'premise: both counted at the start');
+    w.moveTo('early', { parent: 'main', branchPoint: 0 });
+    w.dropStored();
+    w.followed();
+    assert.equal(count(), 0);
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("after a move whose channel decisions couldn't be read, nothing holds and no hold's timer runs, until a switch reads them and the branch's holds come back (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.store('ann', 'S-1');
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    const cadence = () => w.internals.cadenceTimers.has(JSON.stringify([SERVER, NOISY]));
+    const count = () => w.internals.divertedSinceInvocation.get(JSON.stringify([SERVER, NOISY]));
+    assert.ok(cadence(), 'premise: the hold has its cadence');
+    assert.equal(count(), 1, 'premise: and its count');
+    w.moveTo('clean', undefined, true);
+    assert.equal(w.coordinator.holdFor(SERVER, NOISY), null, 'nothing holds');
+    assert.equal(cadence(), false, "the branch left's hold's timer stops");
+    assert.equal(count(), undefined, 'and its count goes');
+    w.coordinator.branchMoved(true, w.coordinator.heldEpochs());
+    w.followed();
+    assert.equal(w.coordinator.holdFor(SERVER, NOISY)?.epochId, EPOCH, "the branch's hold comes back");
+    assert.ok(cadence(), 'with its timer');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("while the channel decisions are unread after a move, a tune-out of a channel or of all but one is refused, since nothing would hold it (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.coordinator.resumeActiveEpochs();
+    w.moveTo('clean', undefined, true);
+    errors.mock.resetCalls();
+    assert.deepEqual(w.coordinator.enter(SERVER, OTHER, { cadenceSeconds: 3600 }, 'agent-tool'), { ok: false, error: UNREAD });
+    assert.deepEqual(w.coordinator.enterAllExcept({ serverId: SERVER, channelId: OTHER }, { durationSeconds: 3600 }, 'agent-tool'), { ok: false, error: UNREAD });
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("while the channel decisions are unread after a move, no tune-out acts: a cancel of a channel or of all but one is refused, speech has no focus, and the check says nothing holds, until the next read brings them back (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    assert.ok(w.coordinator.enterAllExcept({ serverId: SERVER, channelId: 'disc:guild:work' }, { durationSeconds: 600 }, 'agent-tool').ok, 'premise: the hold');
+    assert.equal(w.coordinator.focusChannel()?.channelId, 'disc:guild:work', 'premise: its focus');
+    w.moveTo('clean', undefined, true);
+    errors.mock.resetCalls();
+    assert.deepEqual(w.coordinator.cancel(SERVER, NOISY, 'agent-tool', 'agent request'), { ok: false, error: UNREAD_CANCEL });
+    assert.deepEqual(w.coordinator.cancelAllExcept('agent-tool', 'agent request'), { ok: false, error: UNREAD_CANCEL });
+    assert.equal(w.coordinator.focusChannel(), null, 'no focus');
+    assert.deepEqual(w.coordinator.check(), { allExcept: null, channels: [], unread: UNREAD_CHECK }, 'and the check says that nothing holds, and why');
+    w.coordinator.branchMoved(true, w.coordinator.heldEpochs());
+    w.followed();
+    assert.equal(w.coordinator.focusChannel()?.channelId, 'disc:guild:work', 'the focus comes back with the read');
+    assert.deepEqual(w.coordinator.check().channels.map((c) => c.channelId), [NOISY], 'and the check lists the hold again');
+    assert.equal(w.coordinator.holdFor(SERVER, NOISY)?.epochId, EPOCH, 'and so does the hold');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("after the persistent reader ends, a move to a branch that holds a channel releases that hold, as the reader's end released the others (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ subconscious: true, branches: true, forks: false });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    w.endReader();
+    errors.mock.resetCalls();
+    assert.equal(w.coordinator.holdFor(SERVER, NOISY), null, "premise: the reader's end released the hold");
+    w.moveTo('other', undefined, false, () => w.tuneOut(200, { epochId: 'epoch-B' }));
+    w.followed();
+    assert.equal(w.coordinator.holdFor(SERVER, NOISY), null, 'the branch moved to holds nothing');
+    assert.deepEqual([w.internals.cadenceTimers.size], [0], 'and no timer is armed');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("while the channel decisions are unread after a move, the subconscious's window waits on no tune-out and fixes no start (AF #619 R2-1)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ subconscious: true, branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    const coordinator = w.coordinator as unknown as { activeEpochIds(): string[]; subconsciousWindowFixed(epochIds: readonly string[], ordinal: number, inForce?: boolean): boolean };
+    assert.deepEqual(coordinator.activeEpochIds(), [EPOCH], 'premise: the tune-out is active');
+    w.moveTo('clean', undefined, true);
+    errors.mock.resetCalls();
+    assert.deepEqual(coordinator.activeEpochIds(), [], 'no tune-out is active for the window');
+    assert.equal(coordinator.subconsciousWindowFixed([EPOCH], 3), false, 'a start is not fixed: the anchor tries again after a read');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("a reader that ends while the channel decisions are unread releases nothing and arms no retry, and the next read releases the holds of the branch moved to (AF #619 R2-3)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ subconscious: true, branches: true, forks: false });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    w.moveTo('other', undefined, true);
+    errors.mock.resetCalls();
+    w.endReader();
+    const lines = errors.mock.calls.map((c) => String(c.arguments[0]));
+    assert.equal(lines.length, 1, `one line: ${JSON.stringify(lines)}`);
+    assert.match(lines[0]!, /the next read releases them/);
+    assert.equal((w.coordinator as unknown as { releaseRetry: unknown }).releaseRetry, null, 'no retry is armed');
+    errors.mock.resetCalls();
+    w.moveTo('elsewhere', undefined, false, () => w.tuneOut(200, { epochId: 'epoch-B' }));
+    w.followed();
+    assert.equal(w.coordinator.holdFor(SERVER, NOISY), null, 'the read released the hold of the branch moved to');
+    assert.deepEqual([w.internals.cadenceTimers.size], [0], 'and no timer is armed');
+    w.coordinator.stop();
+  });
+
+  it("a move from a branch to itself, as a failed rollback's return to its source, keeps what reader forks were handed (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    w.store('ann', 'S-1');
+    w.store('bo', 'S-2');
+    w.wake();
+    assert.deepEqual(bodies(w.invocations[0]!), ['S-1', 'S-2'], 'premise: both handed');
+    w.moveTo('main');
+    w.followed();
+    w.store('cy', 'S-3');
+    w.wake();
+    assert.deepEqual(bodies(w.invocations[1]!), ['S-3'], 'S-1 and S-2 are not handed again');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("at a branch move, the count of a hold that the branch moved to doesn't hold goes at once, before the agents follow, since the all-except hold's cadence reads every count (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.store('ann', 'S-1');
+    w.store('bo', 'S-2');
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    const count = () => w.internals.divertedSinceInvocation.get(JSON.stringify([SERVER, NOISY]));
+    assert.equal(count(), 2, 'premise: both counted at the start');
+    w.moveTo('elsewhere', undefined, false, () => w.endHolds());
+    assert.equal(count(), undefined);
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("a move back to the branch whose holds stayed in memory through a move that couldn't read the channel decisions hands a reader fork that branch's rows, whatever a fork was handed meanwhile (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    const first = w.store('ann', 'S-1');
+    w.moveTo('other', { parent: 'main', branchPoint: 0 }, true);
+    w.dropStored();
+    w.store('bo', 'O-1');
+    w.store('cy', 'O-2');
+    w.wake();
+    assert.equal(w.invocations.length, 0, 'premise: nothing holds on the other branch, so nothing is handed there');
+    w.moveTo('main');
+    w.dropStored();
+    w.putBack(first);
+    w.followed();
+    w.wake();
+    assert.deepEqual(bodies(w.invocations[0]!), ['S-1'], "main's row is handed");
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("after a move whose channel decisions couldn't be read, a later move to a branch made from the holds' branch past its hand-offs hands that branch's rows, whatever a fork was handed meanwhile (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    const rows = [w.store('ann', 'S-1'), w.store('bo', 'S-2'), w.store('cy', 'S-3')];
+    w.moveTo('other', { parent: 'main', branchPoint: 0 }, true);
+    w.dropStored();
+    w.sequenceFrom(1);
+    w.store('di', 'O-1');
+    w.store('ed', 'O-2');
+    w.wake();
+    assert.equal(w.invocations.length, 0, 'premise: nothing holds on the other branch, so nothing is handed there');
+    w.moveTo('child', { parent: 'main', branchPoint: 3 });
+    w.dropStored();
+    w.putBack(...rows);
+    w.followed();
+    w.wake();
+    assert.deepEqual(bodies(w.invocations[0]!), ['S-1', 'S-2', 'S-3'], "main's rows, which no fork was handed, are handed");
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("after a branch move, a hold whose held messages there are all kept in memory is counted from them, though none is stored and no count carried over (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    const count = () => w.internals.divertedSinceInvocation.get(JSON.stringify([SERVER, NOISY]));
+    w.moveTo('elsewhere', undefined, false, () => { w.endHolds(); w.tuneOut(200, { epochId: 'e-noisy-0002' }); });
+    assert.equal(count(), undefined, "premise: the branch left's count went with its hold");
+    w.keep('ann', 'K-1', { epochId: 'e-noisy-0002' });
+    w.followed();
+    assert.equal(count(), 1);
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("a hold whose record can't be read at a branch move is told, with what the move drops for it (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.coordinator.resumeActiveEpochs();
+    assert.ok(w.coordinator.enterAllExcept({ serverId: SERVER, channelId: 'disc:guild:work' }, { durationSeconds: 600 }, 'agent-tool').ok, 'premise: the hold');
+    errors.mock.resetCalls();
+    w.moveTo('elsewhere', undefined, false, () => w.unreadable.add('all-except'));
+    const said = errors.mock.calls.map((c) => String(c.arguments[0]));
+    assert.ok(said.some((s) => s.includes("whether the all-except hold still holds couldn't be read at the branch move")), 'told');
+    w.unreadable.delete('all-except');
+    w.coordinator.stop();
+  });
+
+  it("after a branch move, a hold on a channel no server has registered is counted from its held rows, as at a start (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    const gone = { channelId: 'disc:guild:gone' };
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    w.store('ann', 'G-1', gone);
+    w.store('bo', 'G-2', gone);
+    const count = () => w.internals.divertedSinceInvocation.get(JSON.stringify([SERVER, gone.channelId]));
+    w.moveTo('elsewhere');
+    w.tuneOut(200, gone);
+    assert.equal(count(), undefined, 'premise: nothing counted for it yet');
+    w.followed();
+    assert.equal(count(), 2, 'counted from its held rows');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
+  it("after a branch move, a hold's count of what its reader hasn't been handed stands until the agents follow, then is made again from its held rows and those a surgery's hold keeps in memory (AF #619)", (t) => {
+    const errors = t.mock.method(console, 'error', () => {});
+    const w = world({ branches: true });
+    w.tuneOut();
+    w.store('ann', 'S-1');
+    w.store('bo', 'S-2');
+    w.coordinator.resumeActiveEpochs();
+    errors.mock.resetCalls();
+    const count = () => w.internals.divertedSinceInvocation.get(JSON.stringify([SERVER, NOISY]));
+    assert.equal(count(), 2, 'premise: both counted at the start');
+    w.moveTo('fork', { parent: 'main', branchPoint: 2 });
+    assert.equal(count(), 2, 'a cadence period meanwhile still sees them');
+    w.keep('cy', 'K-1 arrived during the move');
+    w.followed();
+    assert.equal(count(), 3, 'the two held rows, and the one kept in memory');
+    assert.deepEqual(errors.mock.calls.map((c) => String(c.arguments[0])), [], 'nothing went wrong on the way');
+    w.coordinator.stop();
+  });
+
   it("a wake while the resident's turn runs hands the reader what was held, stored as it arrived, the one that woke it included", () => {
     const w = world();
     w.tuneOut();

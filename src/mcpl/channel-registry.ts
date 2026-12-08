@@ -161,6 +161,24 @@ export type SelectedForOpening = 'unrecorded' | 'server-bootstrap' | 'subscripti
 
 const CHANNEL_LIFECYCLE_LOG_ID = 'mcpl/channel-lifecycle';
 
+interface DesiredStateEntry {
+  state: DesiredChannelState;
+  source: string;
+  /** Present iff state === 'tuned-out'. */
+  tuneOut?: TuneOutParams;
+  /** Durable wake count for the active tune-out epoch (replayed from
+   *  'tune-out-wake' lifecycle records; see recordTuneOutWake). */
+  wakeCount?: number;
+}
+
+interface LabelHistoryMaps {
+  labelHistory: Map<string, string>;
+  allLabelsSeen: Map<string, Set<string>>;
+  dmRecipientIds: Map<string, string>;
+  dmRecipientNames: Map<string, string>;
+  dmClassified: Map<string, true>;
+}
+
 /** The sources of a decision the agent itself made: channel_open and
  *  channel_close, and channel_decline. */
 const AGENT_DECISION_SOURCES: ReadonlySet<string> = new Set(['agent-tool', 'invitation-declined']);
@@ -204,6 +222,8 @@ function substitutedChannel(
 const CHANNEL_LABEL_HISTORY_LOG_ID = 'mcpl/channel-label-history';
 
 export type DesiredChannelState = 'open' | 'closed' | 'tuned-out';
+
+export const CHANNEL_DECISIONS_UNREAD = "Nothing changed: this host couldn't read its channel decisions after a branch move, so no tune-out holds until it reads them again.";
 
 /**
  * Parameters of an active tune-out (issue #77), carried on the
@@ -1396,15 +1416,8 @@ export class ChannelRegistry {
   /** Chronicle-projected desired lifecycle state, keyed by server + channel.
    *  Provenance is kept so reconcile can tell a pure default (nobody ever
    *  decided) from a real decision (agent-tool, invitation-declined, …). */
-  private desiredStates = new Map<string, {
-    state: DesiredChannelState;
-    source: string;
-    /** Present iff state === 'tuned-out'. */
-    tuneOut?: TuneOutParams;
-    /** Durable wake count for the active tune-out epoch (replayed from
-     *  'tune-out-wake' lifecycle records; see recordTuneOutWake). */
-    wakeCount?: number;
-  }>();
+  private desiredStates = new Map<string, DesiredStateEntry>();
+  private decisionsUnread = false;
 
   /** One-time migration inputs from the retired recipe auto-open policy. */
   private legacyPolicies = new Map<string, 'auto' | 'manual' | string[]>();
@@ -1753,6 +1766,105 @@ export class ChannelRegistry {
     this.store = options?.store;
     this.initializeLifecycleStore();
     this.initializeLabelHistoryStore();
+  }
+
+  /**
+   * The store moved to another branch (the framework's followBranchMove, for
+   * any move but one to the branch it was on, unless the move before
+   * couldn't read these logs). The desired lifecycle states
+   * and the label history are read again from the destination, as a start on
+   * that branch reads them. Both logs are read before either replaces what
+   * memory holds, so a read that throws leaves memory as it was, and the
+   * error goes to the caller. Then each registered channel gets what a
+   * registration on the destination would give it: its label sightings, and
+   * the legacy policy's migration where the destination hasn't had it. A
+   * push's placeholder gets only its label sighting, where it has a real
+   * label. For a server whose lifecycle this host directs, each channel also
+   * gets its first decision, unless that server's migration failed, as at
+   * registration. The agent is told of a channel that the policy opened, as at
+   * registration. Where a channel's transport isn't confirmed as that
+   * decision has it, an open or a close is sent, without waiting for the
+   * server. A failure there is traced as a registration's is
+   * (`mcpl:channel-reconcile-failed`), and the other channels go on.
+   */
+  branchMoved(): void {
+    let lifecycle;
+    let labels;
+    try {
+      lifecycle = this.readLifecycleLog();
+      labels = this.readLabelHistoryLog();
+    } catch (err) {
+      this.decisionsUnread = true;
+      throw err;
+    }
+    this.decisionsUnread = false;
+    if (!lifecycle || !labels) return;
+    this.desiredStates = lifecycle.desiredStates;
+    this.migratedLegacyPolicies = lifecycle.migratedLegacyPolicies;
+    this.labelHistory = labels.labelHistory;
+    this.allLabelsSeen = labels.allLabelsSeen;
+    this.dmRecipientIds = labels.dmRecipientIds;
+    this.dmRecipientNames = labels.dmRecipientNames;
+    this.dmClassified = labels.dmClassified;
+    const byServer = new Map<string, ChannelEntry[]>();
+    for (const entry of this.channels.values()) {
+      if (this.untargetedPushEntries.has(entry)) {
+        if (entry.descriptor.label !== entry.descriptor.id) {
+          try {
+            this.appendLabelSighting(entry.descriptor.id, entry.descriptor.label, extractDmMeta(entry.descriptor.metadata));
+          } catch (err) {
+            this.reconcileFailed(entry.serverId, entry.descriptor.id, err);
+          }
+        }
+        continue;
+      }
+      const entries = byServer.get(entry.serverId);
+      if (entries) entries.push(entry);
+      else byServer.set(entry.serverId, [entry]);
+    }
+    for (const [serverId, entries] of byServer) {
+      for (const entry of entries) {
+        try {
+          this.appendLabelSighting(entry.descriptor.id, entry.descriptor.label, extractDmMeta(entry.descriptor.metadata));
+        } catch (err) {
+          this.reconcileFailed(serverId, entry.descriptor.id, err);
+        }
+      }
+      try {
+        this.migrateLegacyPolicy(serverId, entries.map((entry) => entry.descriptor));
+      } catch (err) {
+        console.error(`[mcpl] the "${serverId}" server's legacy recipe policy couldn't be migrated on the branch moved to, so the channels it didn't reach get no decision on this move, and none of its channels is opened or closed at the server, as at a registration whose migration fails; a later move or a start migrates it:`, err);
+        continue;
+      }
+      if (!this.directsLifecycle(serverId)) continue;
+      const policyOpened: Array<{ channelId: string; label?: string }> = [];
+      const toApply: ChannelEntry[] = [];
+      for (const entry of entries) {
+        const channelId = entry.descriptor.id;
+        try {
+          if (this.ensureInitialDesiredState(serverId, entry.descriptor)) policyOpened.push({ channelId, label: entry.descriptor.label });
+          toApply.push(entry);
+        } catch (err) {
+          this.reconcileFailed(serverId, channelId, err);
+        }
+      }
+      if (policyOpened.length > 0) {
+        try {
+          this.onChannelAutoOpened?.({ serverId, source: 'subscription-policy', channels: policyOpened });
+        } catch (err) {
+          console.error('onChannelAutoOpened (policy) failed:', err);
+        }
+      }
+      for (const entry of toApply) {
+        const channelId = entry.descriptor.id;
+        const desired = this.getDesiredState(serverId, channelId);
+        if (desired === undefined) continue;
+        const wantOpen = desired === 'open' || desired === 'tuned-out';
+        const settled = !this.channelLifecycleTails.has(this.lifecycleKey(serverId, channelId));
+        if (settled && wantOpen === entry.open && !this.failedCloseTargets.has(entry) && !this.unconfirmedChannelTargets.has(entry)) continue;
+        void this.applyDesiredChannelState(serverId, channelId).catch((err: unknown) => this.reconcileFailed(serverId, channelId, err));
+      }
+    }
   }
 
   /**
@@ -2837,12 +2949,21 @@ export class ChannelRegistry {
   }
 
   private initializeLifecycleStore(): void {
-    if (!this.store) return;
+    const read = this.readLifecycleLog();
+    if (!read) return;
+    this.desiredStates = read.desiredStates;
+    this.migratedLegacyPolicies = read.migratedLegacyPolicies;
+  }
+
+  private readLifecycleLog(): { desiredStates: Map<string, DesiredStateEntry>; migratedLegacyPolicies: Set<string> } | null {
+    if (!this.store) return null;
 
     ensureStateRegistered(this.store, { id: CHANNEL_LIFECYCLE_LOG_ID, strategy: 'append_log' });
 
+    const desiredStates = new Map<string, DesiredStateEntry>();
+    const migratedLegacyPolicies = new Set<string>();
     const raw = this.store.getStateJson(CHANNEL_LIFECYCLE_LOG_ID);
-    if (!Array.isArray(raw)) return;
+    if (!Array.isArray(raw)) return { desiredStates, migratedLegacyPolicies };
 
     for (const item of raw) {
       if (!item || typeof item !== 'object') continue;
@@ -2850,7 +2971,7 @@ export class ChannelRegistry {
       if (typeof event.serverId !== 'string') continue;
       const decision = desiredStateRecord(item);
       if (decision) {
-        this.desiredStates.set(
+        desiredStates.set(
           this.lifecycleKey(decision.serverId, decision.channelId),
           { state: decision.state, source: decision.source, tuneOut: decision.tuneOut, wakeCount: 0 },
         );
@@ -2863,14 +2984,15 @@ export class ChannelRegistry {
         // epoch that recorded them is still the active desired state
         // (last-record-wins semantics, same as desired-state itself).
         const key = this.lifecycleKey(event.serverId, event.channelId);
-        const current = this.desiredStates.get(key);
+        const current = desiredStates.get(key);
         if (current?.state === 'tuned-out' && current.tuneOut?.epochId === event.epochId) {
           current.wakeCount = event.wakeCount;
         }
       } else if (event.kind === 'legacy-policy-migrated') {
-        this.migratedLegacyPolicies.add(event.serverId);
+        migratedLegacyPolicies.add(event.serverId);
       }
     }
+    return { desiredStates, migratedLegacyPolicies };
   }
 
   /**
@@ -2900,34 +3022,48 @@ export class ChannelRegistry {
    * map entry for its channelId naturally keeps only the latest sighting.
    */
   private initializeLabelHistoryStore(): void {
-    if (!this.store) return;
+    const read = this.readLabelHistoryLog();
+    if (!read) return;
+    this.labelHistory = read.labelHistory;
+    this.allLabelsSeen = read.allLabelsSeen;
+    this.dmRecipientIds = read.dmRecipientIds;
+    this.dmRecipientNames = read.dmRecipientNames;
+    this.dmClassified = read.dmClassified;
+  }
+
+  private readLabelHistoryLog(): LabelHistoryMaps | null {
+    if (!this.store) return null;
 
     ensureStateRegistered(this.store, { id: CHANNEL_LABEL_HISTORY_LOG_ID, strategy: 'append_log' });
 
+    const maps: LabelHistoryMaps = {
+      labelHistory: new Map(), allLabelsSeen: new Map(), dmRecipientIds: new Map(), dmRecipientNames: new Map(), dmClassified: new Map(),
+    };
     const raw = this.store.getStateJson(CHANNEL_LABEL_HISTORY_LOG_ID);
-    if (!Array.isArray(raw)) return;
+    if (!Array.isArray(raw)) return maps;
 
     for (const item of raw) {
       if (!item || typeof item !== 'object') continue;
       const event = item as Partial<ChannelLabelSightingEvent>;
       if (typeof event.channelId !== 'string' || typeof event.label !== 'string' || !event.label) continue;
-      this.labelHistory.set(event.channelId, event.label);
-      let seen = this.allLabelsSeen.get(event.channelId);
+      maps.labelHistory.set(event.channelId, event.label);
+      let seen = maps.allLabelsSeen.get(event.channelId);
       if (!seen) {
         seen = new Set();
-        this.allLabelsSeen.set(event.channelId, seen);
+        maps.allLabelsSeen.set(event.channelId, seen);
       }
       seen.add(event.label);
       if (typeof event.recipientId === 'string' && event.recipientId) {
-        this.dmRecipientIds.set(event.channelId, event.recipientId);
+        maps.dmRecipientIds.set(event.channelId, event.recipientId);
       }
       if (typeof event.recipientName === 'string' && event.recipientName) {
-        this.dmRecipientNames.set(event.channelId, event.recipientName);
+        maps.dmRecipientNames.set(event.channelId, event.recipientName);
       }
       if (event.isDm === true) {
-        this.dmClassified.set(event.channelId, true);
+        maps.dmClassified.set(event.channelId, true);
       }
     }
+    return maps;
   }
 
   /**
@@ -3652,7 +3788,7 @@ export class ChannelRegistry {
    * discovered later use their server bootstrap preference, otherwise closed.
    */
   private migrateLegacyPolicy(serverId: string, channels: ChannelDescriptor[]): void {
-    if (this.migratedLegacyPolicies.has(serverId)) return;
+    if (this.decisionsUnread || this.migratedLegacyPolicies.has(serverId)) return;
 
     const policy = this.legacyPolicies.get(serverId) ?? 'manual';
     const allowList = Array.isArray(policy) ? new Set(policy) : undefined;
@@ -3698,6 +3834,7 @@ export class ChannelRegistry {
    * existing non-default source and never re-fire).
    */
   private ensureInitialDesiredState(serverId: string, channel: ChannelDescriptor): boolean {
+    if (this.decisionsUnread) return false;
     const byPolicy = this.policyWantsOpen(serverId, channel);
     const wantsOpen = channel.initiallyOpen === true || byPolicy;
     const existing = this.desiredStates.get(this.lifecycleKey(serverId, channel.id));
@@ -3784,6 +3921,7 @@ export class ChannelRegistry {
         if (!server || !CapabilityGrant.of(server).has('channels.lifecycle')) throw this.lifecycleRefusal(serverId);
         const descriptor = entry.descriptor;
         const desired = this.getDesiredState(serverId, channelId);
+        if (desired === undefined && this.decisionsUnread) return { open: entry.open };
         const open = desired === 'open' || desired === 'tuned-out';
         // Per-RPC timeouts do not bound a stream of promptly successful but
         // continually superseded receipts. Bound this whole operation, then
@@ -4073,21 +4211,25 @@ export class ChannelRegistry {
       try {
         await this.applyDesiredChannelState(serverId, channel.id);
       } catch (err) {
-        // Removal while queued is cancellation, not a failed subscription.
-        // Exhausted convergence and a substituted answer already emitted
-        // their own diagnostics.
-        if (!this.channels.has(destinationKey({ serverId, channelId: channel.id })) ||
-            (err instanceof ChannelLifecycleError &&
-              (err.kind === 'cancelled' || err.kind === 'converge' || err.kind === 'substituted'))) return;
-        this.emitTraceFn({
-          type: 'mcpl:channel-reconcile-failed',
-          serverId,
-          channelId: channel.id,
-          desired: this.getDesiredState(serverId, channel.id),
-          error: (err as Error).message,
-        });
+        this.reconcileFailed(serverId, channel.id, err);
       }
     }));
+  }
+
+  private reconcileFailed(serverId: string, channelId: string, err: unknown): void {
+    // Removal while queued is cancellation, not a failed subscription.
+    // Exhausted convergence and a substituted answer already emitted
+    // their own diagnostics.
+    if (!this.channels.has(destinationKey({ serverId, channelId })) ||
+        (err instanceof ChannelLifecycleError &&
+          (err.kind === 'cancelled' || err.kind === 'converge' || err.kind === 'substituted'))) return;
+    this.emitTraceFn({
+      type: 'mcpl:channel-reconcile-failed',
+      serverId,
+      channelId,
+      desired: this.getDesiredState(serverId, channelId),
+      error: (err as Error).message,
+    });
   }
 
   // ==========================================================================
@@ -4218,6 +4360,14 @@ export class ChannelRegistry {
    * never reach the agent.
    */
   private tunedOutRefusal(tool: string, entry: ChannelEntry): ToolResult {
+    if (this.decisionsUnread) {
+      return {
+        success: false,
+        isError: true,
+        error: CHANNEL_DECISIONS_UNREAD,
+        data: { refusal: 'decisions-unread', channelId: entry.descriptor.id, serverId: entry.serverId },
+      };
+    }
     return {
       success: false,
       isError: true,
@@ -4459,7 +4609,7 @@ export class ChannelRegistry {
         label: entry.descriptor.label,
         direction: entry.descriptor.direction,
         open: entry.open,
-        desired: this.getDesiredState(entry.serverId, entry.descriptor.id) ?? 'unknown',
+        desired: this.decisionsUnread ? 'unknown' : this.getDesiredState(entry.serverId, entry.descriptor.id) ?? 'unknown',
         serverId: entry.serverId,
       });
     }
@@ -4508,6 +4658,7 @@ export class ChannelRegistry {
     source: 'agent-tool' | 'opened-by-reply' | 'opened-by-delivery',
     history?: ChannelHistoryRequest,
   ): Promise<{ result: ChannelsOpenResult; opened: boolean }> {
+    if (this.decisionsUnread) throw new Error(CHANNEL_DECISIONS_UNREAD);
     const transportOnly = source !== 'agent-tool';
     const key = this.lifecycleKey(entry.serverId, entry.descriptor.id);
     if (transportOnly) {
@@ -4554,7 +4705,7 @@ export class ChannelRegistry {
           { cause: err },
         );
       }
-      if (wrote) {
+      if (wrote && !this.decisionsUnread) {
         try {
           this.setDesiredState(entry.serverId, entry.descriptor.id, replaced.state, replaced.source);
         } catch (putBackErr) {
@@ -5068,12 +5219,14 @@ export class ChannelRegistry {
    *  (MODULE_CLOSE_SOURCE), which stands against the agent's own speech
    *  whatever the channel's transport is; or its server is up and this host
    *  doesn't direct its lifecycle (lifecycleWithheld), so nothing opens
-   *  there. A wait or an open that failed gives way to such a registration,
+   *  there; or this host couldn't read its channel decisions after a
+   *  branch move (decisionsUnread), so no open may be decided for the
+   *  words. A wait or an open that failed gives way to such a registration,
    *  as when the agent closed the channel while the words waited, since
    *  there's nothing for the words to wait for (refusalGivesWay). */
   private speechLeavesAsItStands(entry: ChannelEntry | undefined): entry is ChannelEntry {
     if (!entry) return false;
-    return this.closeDecided(refOf(entry)) || this.lifecycleWithheld(entry.serverId);
+    return this.decisionsUnread || this.closeDecided(refOf(entry)) || this.lifecycleWithheld(entry.serverId);
   }
 
   /** Whether words a wait or an open refused go into the channel after all:
@@ -5277,7 +5430,7 @@ export class ChannelRegistry {
     // open would silently discard the epoch (and its pending backlog dump).
     // Cancelling is the tune-out coordinator's flow, reached via its own
     // tool — refuse with the pointer rather than eat the state.
-    if (this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
+    if (this.decisionsUnread || this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
       return this.tunedOutRefusal('channel_open', entry);
     }
 
@@ -5392,6 +5545,10 @@ export class ChannelRegistry {
       closeSource = input.source;
     }
 
+    if (this.decisionsUnread) {
+      const refusal = this.tunedOutRefusal('channel_close', entry);
+      return isModuleOrigin ? { ...refusal, isError: false } : refusal;
+    }
     const alreadyDesiredClosed = this.getDesiredState(entry.serverId, input.channelId) === 'closed';
     if (!entry.open && alreadyDesiredClosed && !this.hasPendingLifecycle(entry) &&
         !this.unconfirmedChannelTargets.has(entry)) {
@@ -5664,7 +5821,7 @@ export class ChannelRegistry {
     // and a decline recorded over it would end it without its cancel, so the
     // backlog it diverted would never reach the agent. Its cancel is what ends
     // it, as channel_open's refusal of a tuned-out channel says.
-    if (this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
+    if (this.decisionsUnread || this.getDesiredState(entry.serverId, input.channelId) === 'tuned-out') {
       return this.tunedOutRefusal('channel_decline', entry);
     }
     // Refused only for a channel open at the transport. One decided open
