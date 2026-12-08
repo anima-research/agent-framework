@@ -284,6 +284,20 @@ export interface PersistentReaderConfig extends SubconsciousConfigBase {
    * the provider's.
    */
   foreignRounds?: 'transcript' | 'raw';
+  /**
+   * Rows the host keeps out of the reader's window, past the framework's own
+   * view (subconsciousViewFilter): a row is compiled only where this returns
+   * true. It's set as the reader's strategy's own `viewFilter`
+   * (context-manager's ContextStrategy.viewFilter, which the manager ANDs
+   * with its own filter in every read of the strategy's view), so it's the
+   * same seam a host's strategies for its residents take: a host that keeps
+   * some rows out of its residents' conversation (rows it shows in a block of
+   * their own, an agent's dreams say) keeps them out of the reader's too.
+   * It doesn't change what the reader's arrivals and wakes read: a row it
+   * leaves out still arrives. A context-manager that predates a strategy's
+   * own viewFilter ignores it.
+   */
+  viewFilter?: (message: import('@animalabs/context-manager').StoredMessage) => boolean;
 }
 
 export interface ForkReaderConfig extends SubconsciousConfigBase {

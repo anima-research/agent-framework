@@ -4666,6 +4666,28 @@ const JUDGE_PARAMETER: ToolParameter = {
   required: ['debounceMs'],
 };
 
+/**
+ * Whether a manager's strategy's own view (ContextStrategy.viewFilter in
+ * context-manager) keeps a row with this metadata: true
+ * when its strategy has none. Asked with the metadata alone, as the views
+ * agentSees records are (a host's filter on its residents' dreams reads
+ * `metadata.kind`); one that throws on that keeps the row.
+ */
+function strategyKeeps(contextManager: ContextManager, metadata: unknown): boolean {
+  let filter: unknown;
+  try {
+    filter = (contextManager as { getStrategy?: () => { viewFilter?: unknown } | undefined }).getStrategy?.()?.viewFilter;
+  } catch {
+    return true;
+  }
+  if (typeof filter !== 'function') return true;
+  try {
+    return (filter as (message: StoredMessage) => boolean)({ metadata } as StoredMessage) !== false;
+  } catch {
+    return true;
+  }
+}
+
 /** Whether a server's configuration resolves to the MCPL (legacy) family,
  *  the one that can negotiate RFC-014 tool hints. A configuration that names
  *  no usable transport is refused elsewhere; here it has no hints. */
@@ -19676,6 +19698,9 @@ export class AgentFramework {
       // Mirror the principal's per-message truncation ceiling so both see
       // oversized tool results / attachments under the same policy.
       maxMessageTokens: primaryConfig.strategy?.maxMessageTokens,
+      // The host's own filter, as its residents' strategies take one
+      // (PersistentReaderConfig.viewFilter).
+      ...(cfg.viewFilter ? { viewFilter: cfg.viewFilter } : {}),
     });
     const strategy = options.strategy as WindowedPassthroughStrategy;
     const contextManager = await ContextManager.open({
@@ -26799,9 +26824,22 @@ export class AgentFramework {
     return { newestRowAt, lastClockAt: undefined };
   }
 
+  /**
+   * Whether `agent` sees a row with this metadata (#853: one rule
+   * everywhere): not a reasoning-loss row, kept by the view its manager was
+   * opened with (storeSees), and kept by its strategy's own view
+   * (context-manager's ContextStrategy.viewFilter, such
+   * as a host's filter keeping an agent's dreams out of its conversation),
+   * which its compiles AND in. The strategy's is read live, from the
+   * strategy the manager holds now, and asked with the metadata alone, as
+   * the recorded views are; one that throws on that is taken as keeping
+   * the row.
+   */
   private agentSees(agent: Agent, metadata: unknown): boolean {
-    const sees = this.storeSees.get(agent.getContextManager());
-    return !isReasoningLoss(metadata) && (!sees || sees(metadata));
+    const cm = agent.getContextManager();
+    const sees = this.storeSees.get(cm);
+    if (isReasoningLoss(metadata) || (sees && !sees(metadata))) return false;
+    return strategyKeeps(cm, metadata);
   }
 
   /**
@@ -36906,7 +36944,9 @@ export class AgentFramework {
    *  what arrived (an observed co-resident's round among it), and what
    *  arrives from here waits for the next request. A window still in legacy
    *  mode (its write-down failed) is the slot's record, read from its newest
-   *  row, through the agent's view (agentSees). */
+   *  row, through the agent's view (agentSees). Either way a row the
+   *  strategy's own view leaves out (strategyKeeps: a host's dreams) isn't
+   *  the request's, so it isn't the newest. */
   private batchIsNewest(agent: Agent, rows: readonly string[]): boolean {
     const cm = agent.getContextManager();
     const presented = cm.windowMode() === 'presented';
@@ -36914,7 +36954,7 @@ export class AgentFramework {
       ? cm.getPresentedMessages().slice(-AgentFramework.NEWEST_SCAN_ROWS).reverse()
       : cm.queryMessages({ limit: AgentFramework.NEWEST_SCAN_ROWS, reverse: true }).messages;
     const newest = tail.find((m) => (m.metadata as { kind?: unknown } | undefined)?.kind !== CLOCK_ROW_KIND
-      && !storedInjectionMarkOf(m.metadata) && (presented || this.agentSees(agent, m.metadata))
+      && !storedInjectionMarkOf(m.metadata) && (presented ? strategyKeeps(cm, m.metadata) : this.agentSees(agent, m.metadata))
       && !(isGateLine(m) && rows.includes(m.id)));
     return newest !== undefined && rows.includes(newest.id);
   }
@@ -36923,7 +36963,12 @@ export class AgentFramework {
    *  for a window still in legacy mode, stored and seen by the agent's view. */
   private windowHolds(agent: Agent, id: string): boolean {
     const cm = agent.getContextManager();
-    if (cm.windowMode() === 'presented') return cm.windowStatusOf(id as MessageId) === 'in';
+    if (cm.windowMode() === 'presented') {
+      if (cm.windowStatusOf(id as MessageId) !== 'in') return false;
+      // A row the strategy's own view leaves out (strategyKeeps) is in the
+      // window and not in the request.
+      return strategyKeeps(cm, cm.getMessage(id as MessageId)?.metadata);
+    }
     const row = cm.getMessage(id as MessageId);
     return row != null && this.agentSees(agent, row.metadata);
   }

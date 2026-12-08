@@ -12,7 +12,8 @@
  * primary's name, `name` and `reAnchorFraction` the host's
  * `subconscious.name` and `subconscious.reAnchorFraction`, and
  * `maxMessageTokens` the primary's `strategy.maxMessageTokens`, which the
- * framework mirrors.
+ * framework mirrors, and `viewFilter` the host's `subconscious.viewFilter`,
+ * if it set one.
  *
  * - A resident reads the residents' shared slot (no `isolate`), its context
  *   state under `agents/<name>`. Its view leaves out what a tune-out holds
@@ -91,16 +92,22 @@ export function subconsciousContextOptions(options: {
   name?: string;
   reAnchorFraction?: number;
   maxMessageTokens?: number;
+  /** The host's own filter, PersistentReaderConfig.viewFilter: the strategy's own viewFilter. */
+  viewFilter?: (message: StoredMessage) => boolean;
 }): ContextManagerOpenOptions {
   const name = persistentReaderName(options);
+  const strategy = new WindowedPassthroughStrategy({
+    reAnchorFraction: options.reAnchorFraction,
+    maxMessageTokens: options.maxMessageTokens,
+  });
+  // The strategy's own filter (context-manager ANDs it with the manager's
+  // below), so the host's rule reads where its residents' strategies read it.
+  if (options.viewFilter) (strategy as { viewFilter?: (message: StoredMessage) => boolean }).viewFilter = options.viewFilter;
   return {
     namespace: `subconscious/${options.serves}`,
     isolate: true,
     auxiliaryMessageViews: [{}],
     viewFilter: subconsciousViewFilter(name),
-    strategy: new WindowedPassthroughStrategy({
-      reAnchorFraction: options.reAnchorFraction,
-      maxMessageTokens: options.maxMessageTokens,
-    }),
+    strategy,
   };
 }

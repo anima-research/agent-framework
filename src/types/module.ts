@@ -25,6 +25,13 @@ export interface MessageQuery {
    *  field (such as 'external.channelId'), its value compared by strict
    *  equality */
   metadata?: Record<string, unknown>;
+  /** At most this many rows, after `reverse` (passed to context-manager's
+   *  query, which took it already). With `reverse`, the
+   *  newest `limit` rows, so a module reading the record's tail marks only
+   *  those (asModuleRow), not every row. */
+  limit?: number;
+  /** Newest first. Default false (store order). */
+  reverse?: boolean;
 }
 
 /**
