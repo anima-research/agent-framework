@@ -255,15 +255,15 @@ describe('Module.onToolBatchComplete', () => {
     tools.onTool = () => {
       framework.pushEvent({ type: 'tool-result', callId: 'stray', agentName: 'assistant', moduleName: 'robot', result: { success: true } } as unknown as ProcessEvent);
     };
+    const dropped: string[] = [];
+    framework.onTrace((e) => { if (e.type === 'tool:result_dropped') dropped.push(e.callId); });
     try {
       trigger(framework);
-      // The stray result throws where it's provided, as on main; the round
-      // then goes on with its own result.
-      await assert.rejects(() => framework.runUntilIdle(), /Unknown tool call: stray/);
       await framework.runUntilIdle();
     } finally {
       console.error = originalError;
     }
+    assert.deepEqual(dropped, ['stray'], 'the stray result is dropped by name');
     assert.equal(tools.hookCalls.length, 1, 'only the round\'s own last result runs the hook');
     assert.equal(membrane.lastStream!.receivedToolResults.length, 1);
     await framework.stop();
