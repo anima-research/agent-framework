@@ -208,6 +208,9 @@ function decodeEscape(escape: string): string | null | undefined {
 
 /** The connection a call's input streams to: the tool's own server. */
 export interface ToolInputTarget {
+  /** Counts the connection's transport sessions: a reconnect starts
+   *  another, which has seen nothing of a stream begun on the one before. */
+  readonly transportEpoch: number;
   sendToolInputChunk(params: ToolInputChunkParams): void;
   sendToolInputAbort(params: ToolInputAbortParams): void;
 }
@@ -224,6 +227,8 @@ interface OpenStream {
   scope: string;
   /** null: this call's input doesn't stream. */
   route: ToolInputRoute | null;
+  /** The target's transport session the stream began on. */
+  epoch: number;
   text: ArgumentTextStream | null;
   sent: number;
   /** The chunk that completes the argument has gone. */
@@ -240,8 +245,10 @@ export class ToolInputStreams {
 
   /**
    * @param resolve where a tool's input may stream for this agent, by the
-   *   name the model calls it by; null when it doesn't stream. Asked once per
-   *   call, at its first fragment.
+   *   name the model calls it by; null when it doesn't stream. Asked at
+   *   each fragment of a call: what let a stream begin (the agent's
+   *   permission, the server's grant, its session) can be withdrawn while
+   *   the call is still being written.
    */
   constructor(private readonly resolve: (agentName: string, toolName: string) => ToolInputRoute | null) {}
 
@@ -256,8 +263,18 @@ export class ToolInputStreams {
     let stream = this.open.get(key);
     if (!stream) {
       const route = allowed ? this.resolve(agentName, toolName) : null;
-      stream = { scope, route, text: route ? new ArgumentTextStream(route.argument) : null, sent: 0, complete: false };
+      stream = { scope, route, epoch: route?.target.transportEpoch ?? 0, text: route ? new ArgumentTextStream(route.argument) : null, sent: 0, complete: false };
       this.open.set(key, stream);
+    } else if (stream.route) {
+      const was = stream.route;
+      const now = this.resolve(agentName, toolName);
+      if (!now || now.target !== was.target || now.argument !== was.argument || !this.sameSession(stream)) {
+        // Withdrawn while the call was being written: nothing more goes
+        // out, the session that got the chunks is told, and the call, if it
+        // is still sent, is an ordinary one.
+        this.end(callId, stream);
+        stream.route = null;
+      }
     }
     if (!stream.route || !stream.text || stream.complete) return;
     const delta = stream.text.feed(fragment);
@@ -268,7 +285,7 @@ export class ToolInputStreams {
     if (!delta && !last) return;
     if (last) stream.complete = true;
     const first = stream.sent === 0;
-    stream.route.target.sendToolInputChunk({
+    const chunk: ToolInputChunkParams = {
       toolCallId: callId,
       name: stream.route.name,
       index: stream.sent++,
@@ -276,7 +293,26 @@ export class ToolInputStreams {
       delta,
       ...(last ? { last: true } : {}),
       ...(first ? { arguments: { ...stream.text.before } } : {}),
-    });
+    };
+    // Best-effort, as every notification to a server is: a write that fails
+    // never disturbs the turn.
+    try {
+      stream.route.target.sendToolInputChunk(chunk);
+    } catch { /* the connection is going; its close ends the stream there */ }
+  }
+
+  /** The connection is still in the transport session the stream began on. */
+  private sameSession(stream: OpenStream): boolean {
+    return stream.route !== null && stream.route.target.transportEpoch === stream.epoch;
+  }
+
+  /** Tell the session that got a stream's chunks that no call is coming.
+   *  One a reconnect replaced never saw the stream, and is told nothing. */
+  private end(callId: string, stream: OpenStream): void {
+    if (!stream.route || stream.sent === 0 || !this.sameSession(stream)) return;
+    try {
+      stream.route.target.sendToolInputAbort({ toolCallId: callId, name: stream.route.name });
+    } catch { /* as above */ }
   }
 
   /**
@@ -288,7 +324,7 @@ export class ToolInputStreams {
     const key = keyOf(agentName, callId);
     const stream = this.open.get(key);
     if (!stream?.route || stream.sent === 0) return false;
-    if (stream.route.target !== target) return false;
+    if (stream.route.target !== target || !this.sameSession(stream)) return false;
     this.open.delete(key);
     return true;
   }
@@ -299,7 +335,7 @@ export class ToolInputStreams {
     const stream = this.open.get(key);
     if (!stream) return;
     this.open.delete(key);
-    if (stream.route && stream.sent > 0) stream.route.target.sendToolInputAbort({ toolCallId: callId, name: stream.route.name });
+    this.end(callId, stream);
   }
 
   /** Every call of this agent's inference still being written: none of them is coming. */

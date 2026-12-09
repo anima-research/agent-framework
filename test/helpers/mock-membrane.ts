@@ -65,7 +65,12 @@ export class MockYieldingStream implements YieldingStream {
    *   membrane does: true on its native path, the default here, and false on
    *   its XML prefill path; 'undeclared' leaves the field out.
    */
-  constructor(private responses: NormalizedResponse[], private supportsInjectedMessages: boolean | 'undeclared' = true) {
+  constructor(
+    private responses: NormalizedResponse[],
+    private supportsInjectedMessages: boolean | 'undeclared' = true,
+    /** Whether the stream was asked for argument fragments (emitToolInputDeltas). */
+    private emitToolInput = false,
+  ) {
     this.processResponse(0);
   }
 
@@ -94,18 +99,31 @@ export class MockYieldingStream implements YieldingStream {
     }
 
     // A response may carry the argument fragments of calls the model wrote
-    // (`toolInput`, a test-only field), as membrane's emitToolInputDeltas
-    // sends them before the round's tool-calls or complete event.
-    const toolInput = (response as { toolInput?: Array<{ id: string; name: string; fragments: string[] }> }).toolInput;
-    for (const call of toolInput ?? []) {
-      for (const fragment of call.fragments) {
-        this.events.push({
-          type: 'tokens',
-          content: fragment,
-          meta: { type: 'tool_call', visible: false, blockIndex: 1, toolCallPart: 'input', toolId: call.id, toolName: call.name },
-        } as StreamEvent);
+    // (`toolInput`, a test-only field), which a stream asked for them
+    // (emitToolInputDeltas) sends before the round's tool-calls or complete
+    // event, as membrane does. `toolInputRefused` is the fragments of an
+    // attempt at this response that was refused and retried: they come
+    // first, then the `retrying` event, whether or not fragments were asked
+    // for.
+    type Written = Array<{ id: string; name: string; fragments: string[] }>;
+    const fragments = (calls: Written | undefined): void => {
+      if (!this.emitToolInput) return;
+      for (const call of calls ?? []) {
+        for (const fragment of call.fragments) {
+          this.events.push({
+            type: 'tokens',
+            content: fragment,
+            meta: { type: 'tool_call', visible: false, blockIndex: 1, toolCallPart: 'input', toolId: call.id, toolName: call.name },
+          } as StreamEvent);
+        }
       }
+    };
+    const refused = (response as { toolInputRefused?: Written }).toolInputRefused;
+    if (refused) {
+      fragments(refused);
+      this.events.push({ type: 'retrying', attempt: 1, maxAttempts: 1, reason: 'refusal' } as StreamEvent);
     }
+    fragments((response as { toolInput?: Written }).toolInput);
 
     if (response.usage) {
       // A response may carry the round report its usage event closes
@@ -197,8 +215,8 @@ export class MockYieldingStream implements YieldingStream {
  * stream whose teardown stop() has to wait for.
  */
 export class HeldStream extends MockYieldingStream {
-  constructor(private readonly released: Promise<void>, responses: NormalizedResponse[], supportsInjectedMessages: boolean | 'undeclared' = true) {
-    super(responses, supportsInjectedMessages);
+  constructor(private readonly released: Promise<void>, responses: NormalizedResponse[], supportsInjectedMessages: boolean | 'undeclared' = true, emitToolInput = false) {
+    super(responses, supportsInjectedMessages, emitToolInput);
   }
 
   override async *[Symbol.asyncIterator](): AsyncGenerator<StreamEvent> {
@@ -233,11 +251,12 @@ export class MockMembrane {
     return this.complete(request);
   }
 
-  streamYielding(request: NormalizedRequest, _options?: unknown): YieldingStream {
+  streamYielding(request: NormalizedRequest, options?: unknown): YieldingStream {
     this.calls.push(request);
     const remaining = this.responses.slice(this.responseIndex);
     this.responseIndex = this.responses.length;
-    const stream = new MockYieldingStream(remaining, this.supportsInjectedMessages);
+    const emitToolInput = (options as { emitToolInputDeltas?: boolean } | undefined)?.emitToolInputDeltas === true;
+    const stream = new MockYieldingStream(remaining, this.supportsInjectedMessages, emitToolInput);
     this.lastStream = stream;
     return stream;
   }

@@ -56,6 +56,31 @@ describe('ArgumentTextStream', () => {
     });
   }
 
+  test('uneven fragmentation: 2,000 seeded random cuts of each argument set give the same text', () => {
+    // mulberry32: the same cuts every run.
+    let seed = 0x9e3779b9;
+    const random = (): number => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    for (const { args, before } of cases) {
+      const json = JSON.stringify(args);
+      for (let run = 0; run < 2000; run++) {
+        const stream = new ArgumentTextStream('text');
+        let out = '';
+        for (let at = 0; at < json.length;) {
+          const size = 1 + Math.floor(random() * 9);
+          out += stream.feed(json.slice(at, at + size));
+          at += size;
+        }
+        assert.equal(out, args.text, json);
+        assert.deepEqual(stream.before, before, json);
+      }
+    }
+  });
+
   test('escaped characters come out the same as the parsed value, fully escaped', () => {
     const text = 'Ünïcödé 😀 "q" \\ \n';
     const escaped = `{"text":"${Array.from({ length: text.length }, (_, i) => `\\u${text.charCodeAt(i).toString(16).padStart(4, '0')}`).join('')}"}`;
@@ -118,11 +143,16 @@ describe('parseStreamInput', () => {
 
 function target() {
   const sent: Array<{ chunk: ToolInputChunkParams } | { abort: ToolInputAbortParams }> = [];
-  return {
+  const self = {
     sent,
-    sendToolInputChunk: (chunk: ToolInputChunkParams) => { sent.push({ chunk }); },
-    sendToolInputAbort: (abort: ToolInputAbortParams) => { sent.push({ abort }); },
+    /** Bumped by a test to stand for a reconnect. */
+    transportEpoch: 0,
+    /** Set by a test to make every write throw. */
+    broken: false,
+    sendToolInputChunk: (chunk: ToolInputChunkParams) => { if (self.broken) throw new Error('write failed'); sent.push({ chunk }); },
+    sendToolInputAbort: (abort: ToolInputAbortParams) => { if (self.broken) throw new Error('write failed'); sent.push({ abort }); },
   };
+  return self;
 }
 
 describe('ToolInputStreams', () => {
@@ -138,7 +168,7 @@ describe('ToolInputStreams', () => {
       asked.push(`${agentName}:${toolName}`);
       return routes[toolName] ?? null;
     });
-    return { streams, body, other, asked };
+    return { streams, body, other, asked, routes };
   }
 
   test('chunks carry the call id, the tool, a running index, and on the first the arguments so far', () => {
@@ -151,7 +181,60 @@ describe('ToolInputStreams', () => {
       { chunk: { toolCallId: 'toolu_1', name: 'say', index: 0, argument: 'text', delta: 'Hello ', arguments: { voice: 'Ava' } } },
       { chunk: { toolCallId: 'toolu_1', name: 'say', index: 1, argument: 'text', delta: 'there.', last: true } },
     ]);
-    assert.deepEqual(asked, ['alpha:body--say'], 'the route is asked once per call');
+    assert.deepEqual(asked, ['alpha:body--say', 'alpha:body--say', 'alpha:body--say'], 'the route is asked again at each fragment');
+  });
+
+  test('a route withdrawn while the call is written ends the stream there: one abort, no more chunks, an ordinary call', () => {
+    const { streams, body, routes } = harness();
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', '{"text": "Hello ');
+    routes['body--say'] = null; // the grant, or the agent's permission, is gone
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', 'there. More');
+    routes['body--say'] = { target: body, name: 'say', argument: 'text' }; // and back: the stream stays ended
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', ' text."}');
+    assert.deepEqual(body.sent, [
+      { chunk: { toolCallId: 'toolu_1', name: 'say', index: 0, argument: 'text', delta: 'Hello ', arguments: {} } },
+      { abort: { toolCallId: 'toolu_1', name: 'say' } },
+    ]);
+    assert.equal(streams.claim('alpha', 'toolu_1', body), false, 'the call carries no stream id');
+    streams.abort('alpha', 'toolu_1');
+    assert.equal(body.sent.length, 2, 'aborted once');
+  });
+
+  test('a stream routed to another connection mid-call is aborted where it began and not continued', () => {
+    const { streams, body, other, routes } = harness();
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', '{"text": "Hello ');
+    routes['body--say'] = { target: other, name: 'say', argument: 'text' };
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', 'there."}');
+    assert.deepEqual(body.sent.at(-1), { abort: { toolCallId: 'toolu_1', name: 'say' } });
+    assert.deepEqual(other.sent, [], 'a connection is never sent the middle of a stream');
+  });
+
+  test('after a reconnect the new session is sent nothing of a stream it never saw', () => {
+    const { streams, body } = harness();
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', '{"text": "Hello ');
+    body.transportEpoch++;
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', 'there."}');
+    assert.equal(streams.claim('alpha', 'toolu_1', body), false);
+    streams.abort('alpha', 'toolu_1');
+    assert.equal(body.sent.length, 1, 'neither a chunk nor an abort after the first session');
+
+    streams.fragment('alpha', 'inf1', 'toolu_2', 'body--say', '{"text": "Whole."}');
+    body.transportEpoch++;
+    assert.equal(streams.claim('alpha', 'toolu_2', body), false, 'a call after a reconnect is an ordinary one');
+    streams.abortAll('alpha', 'inf1');
+    assert.equal(body.sent.length, 2);
+  });
+
+  test('a write that throws disturbs nothing: not the fragment, not the abort, not the other streams', () => {
+    const { streams, body, other, routes } = harness();
+    routes['other--say'] = { target: other, name: 'say', argument: 'text' };
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', '{"text": "One');
+    streams.fragment('alpha', 'inf1', 'toolu_2', 'other--say', '{"text": "Two');
+    body.broken = true;
+    assert.doesNotThrow(() => streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', ' more'));
+    assert.doesNotThrow(() => streams.abortAll('alpha', 'inf1'));
+    assert.deepEqual(other.sent.at(-1), { abort: { toolCallId: 'toolu_2', name: 'say' } }, "the other stream's abort still goes");
+    assert.doesNotThrow(() => streams.abort('alpha', 'toolu_1'));
   });
 
   test('the chunk that completes the argument says so, even when only its closing quote was left', () => {

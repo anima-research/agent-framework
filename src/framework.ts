@@ -35052,11 +35052,13 @@ export class AgentFramework {
   }
 
   /**
-   * RFC-017: where the input of a call the model has begun writing may
-   * stream, by the name the model calls the tool by. Null unless the tool's
-   * server declared an argument for it under a `toolInput.streaming` grant,
-   * and nothing dispatch checks by name alone would refuse the call: nothing
-   * of a call the host won't run goes to its server early.
+   * RFC-017: where the input of a call the model is writing may stream, by
+   * the name the model calls the tool by. Null unless the tool's server
+   * declared an argument for it under a `toolInput.streaming` grant, and
+   * nothing dispatch checks by name alone would refuse the call (the
+   * agent's permission, the server's tool policy, a dynamic tool called
+   * directly): nothing of a call the host won't run goes to its server
+   * early. Asked at each fragment, so a withdrawal ends the stream.
    */
   private toolInputRoute(agentName: string, toolName: string): ToolInputRoute | null {
     const argument = this.mcplToolStreamInputs?.get(toolName);
@@ -35068,6 +35070,7 @@ export class AgentFramework {
     if (!server || !CapabilityGrant.of(server).has(TOOL_INPUT_STREAMING)) return null;
     const name = toolName.slice(prefix.length + 2);
     if (!isToolAllowed(name, this.mcplServerConfigs.get(serverId))) return null;
+    if (this.toolsetHub?.get(serverId)?.dynamicCallRefusal(name, toolName)) return null;
     return { target: server, name, argument };
   }
 
