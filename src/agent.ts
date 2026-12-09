@@ -2570,6 +2570,12 @@ export class Agent {
       emitTokens: true,
       emitBlocks: false,
       emitUsage: true,
+      // MCPL RFC-017: where a tool's server takes an argument as it streams,
+      // the framework needs the call's fragments (it sends them nowhere
+      // else). Off otherwise, so every other turn's events are as they were.
+      // Read structurally: a membrane before `eagerInputStreaming` has no
+      // such field, and one before 0.10.0 ignores the option.
+      ...(request.tools?.some((tool) => (tool as { eagerInputStreaming?: boolean }).eagerInputStreaming) ? { emitToolInputDeltas: true } : {}),
       // A caller that retries itself (the framework's turns: errorPolicy,
       // provider holds, stated waits, each attempt a fresh compile a stop can
       // cancel) has membrane send a failed round once and hand the error up:

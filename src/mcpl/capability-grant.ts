@@ -51,6 +51,9 @@ const VOCABULARY: CapNode = {
   // RFC-007: metadata observation and argument observation are separate
   // leaves, separately granted (observation never bundles content).
   toolLifecycle: { observe: null, inputs: null },
+  // RFC-017: a tool's own server takes one argument of its calls as the
+  // model writes it.
+  toolInput: { streaming: null },
   contextHooks: {
     beforeInference: {
       observe: null,

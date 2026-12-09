@@ -93,6 +93,20 @@ export class MockYieldingStream implements YieldingStream {
       } as StreamEvent);
     }
 
+    // A response may carry the argument fragments of calls the model wrote
+    // (`toolInput`, a test-only field), as membrane's emitToolInputDeltas
+    // sends them before the round's tool-calls or complete event.
+    const toolInput = (response as { toolInput?: Array<{ id: string; name: string; fragments: string[] }> }).toolInput;
+    for (const call of toolInput ?? []) {
+      for (const fragment of call.fragments) {
+        this.events.push({
+          type: 'tokens',
+          content: fragment,
+          meta: { type: 'tool_call', visible: false, blockIndex: 1, toolCallPart: 'input', toolId: call.id, toolName: call.name },
+        } as StreamEvent);
+      }
+    }
+
     if (response.usage) {
       // A response may carry the round report its usage event closes
       // (`round`, a test-only field), as membrane 0.6.0's yielding streams
