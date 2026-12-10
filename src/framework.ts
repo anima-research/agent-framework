@@ -7506,7 +7506,7 @@ export class AgentFramework {
       this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'heartbeat', result: this.refusedResult(agentName, call.id, refusal) });
       return;
     }
-    this.emitTrace({ type: 'tool:started', module: 'heartbeat', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'heartbeat', tool: call.name, callId: call.id, input: call.input });
     const result = this.runHeartbeatTool(call);
     this.traceToolOutcome('heartbeat', call.name, call.id, result, 0);
     this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'heartbeat', result });
@@ -33574,6 +33574,7 @@ export class AgentFramework {
   private dispatchCodeExecutionToolCall(agentName: string, call: ToolCall): void {
     this.emitTrace({
       type: 'tool:started',
+      agentName,
       module: 'code_execution',
       tool: call.name,
       callId: call.id,
@@ -35557,7 +35558,7 @@ export class AgentFramework {
       // publish executor, so the result arrives asynchronously.
       case 'drafts': {
         const startedAt = Date.now();
-        this.emitTrace({ type: 'tool:started', module: 'framework', tool: 'drafts', callId: enrichedCall.id, input: enrichedCall.input });
+        this.emitTrace({ type: 'tool:started', agentName, module: 'framework', tool: 'drafts', callId: enrichedCall.id, input: enrichedCall.input });
         void this.draftsToolResult(agentName, enrichedCall.input, this.callingTurnOf(agentName, enrichedCall), enrichedCall.id)
           .then((result) => {
             this.emitTrace({ type: 'tool:completed', module: 'framework', tool: 'drafts', callId: enrichedCall.id, durationMs: Date.now() - startedAt });
@@ -35626,6 +35627,7 @@ export class AgentFramework {
     const { call, agentName, moduleName } = event;
     this.emitTrace({
       type: 'tool:started',
+      agentName,
       module: moduleName,
       tool: call.name,
       callId: call.id,
@@ -41981,7 +41983,7 @@ export class AgentFramework {
       return;
     }
 
-    this.emitTrace({ type: 'tool:started', module: `mcpl:${serverId}`, tool: toolName, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: `mcpl:${serverId}`, tool: toolName, callId: call.id, input: call.input });
     const startTime = Date.now();
     const args = (call.input && typeof call.input === 'object') ? call.input as Record<string, unknown> : {};
     // The turn that sends: a send's engaged channel is recorded on it, even
@@ -42807,7 +42809,7 @@ export class AgentFramework {
       }
     }
 
-    this.emitTrace({ type: 'tool:started', module: 'channels', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'channels', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     // The turn that called: a channel_open's result records its trigger
     // channel there, however late it arrives, and moves its locus while the
@@ -43074,7 +43076,7 @@ export class AgentFramework {
    * error and nothing is written.
    */
   private dispatchWakeRuleToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     // What wake_add_rule's input held that does nothing, checkToolInput's notes and
     // then the gate's on a rule it saved: a refusal names it too, so the call that
     // follows doesn't count on it.
@@ -43981,7 +43983,7 @@ export class AgentFramework {
       deliver(this.refusedResult(agentName, call.id, error));
       return;
     }
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const gate = this.eventGate!;
     const input = (call.input ?? {}) as { seconds?: number; announce?: boolean; message?: string };
 
@@ -44118,7 +44120,7 @@ export class AgentFramework {
   /** RFC-005 on-demand dereference: [ref id] → workspace file, via the
    *  origin-bound, ceiling-bounded, digest-verified host fetcher. */
   private dispatchFetchReferenceToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'workspace')): void {
-    this.emitTrace({ type: 'tool:started', module: 'workspace', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'workspace', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     void (async () => {
       let result: { success: boolean; data?: string; error?: string; isError?: boolean };
@@ -44152,7 +44154,7 @@ export class AgentFramework {
   }
 
   private dispatchReadImageToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'workspace')): void {
-    this.emitTrace({ type: 'tool:started', module: 'workspace', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'workspace', tool: call.name, callId: call.id, input: call.input });
     const finish = (result: ToolResult): void => {
       this.traceToolOutcome('workspace', call.name, call.id, result, 0);
       deliver(result);
@@ -44289,7 +44291,7 @@ export class AgentFramework {
    * authenticate bytes from another surface.
    */
   private dispatchSaveImageToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'workspace')): void {
-    this.emitTrace({ type: 'tool:started', module: 'workspace', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'workspace', tool: call.name, callId: call.id, input: call.input });
     const finish = (result: ToolResult): void => {
       this.traceToolOutcome('workspace', call.name, call.id, result, 0);
       deliver(result);
@@ -44761,6 +44763,7 @@ export class AgentFramework {
   private dispatchAgentSettingsToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'agent')): void {
     this.emitTrace({
       type: 'tool:started',
+      agentName,
       module: 'agent',
       tool: call.name,
       callId: call.id,
@@ -44987,7 +44990,7 @@ export class AgentFramework {
   }
 
   private dispatchEventTagsToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     let result: import('./types/events.js').ToolResult;
     try {
       result = { success: true, data: this.buildEventTagsResult() };
@@ -45002,7 +45005,7 @@ export class AgentFramework {
   }
 
   private dispatchGateToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
 
     this.eventGate!.handleToolCall()
@@ -45026,7 +45029,7 @@ export class AgentFramework {
    * listed, with what it suppressed since start (the gate's matchCount).
    */
   private dispatchSuppressionStatsToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     const finish = (result: ToolResult) => {
       this.traceToolOutcome('gate', call.name, call.id, result, Date.now() - startTime);
@@ -45091,7 +45094,7 @@ export class AgentFramework {
    * write.
    */
   private dispatchDumpSuppressedToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     const finish = (result: ToolResult) => {
       this.traceToolOutcome('gate', call.name, call.id, result, Date.now() - startTime);
