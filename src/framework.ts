@@ -42381,6 +42381,11 @@ export class AgentFramework {
     return { success: true, data: result.content, ...structured };
   }
 
+  /** A coalesced subject's materialized body, marked as the body it stands for was (FrameworkConfig.externalContent). */
+  private markMaterialized(serverId: string, content: ContentBlock[], where: string, authorId?: string, authorName?: string, tags?: string[]): ContentBlock[] {
+    return this.externalContent?.admit({ serverId, where, authorId, authorName, tags }, content, false).content ?? content;
+  }
+
   /**
    * The framework's ToolResult for an MCP tool result on the model path
    * (model dispatch, and scripts, which ride it). A standard peer, meaning an MCP-only legacy
@@ -42396,11 +42401,6 @@ export class AgentFramework {
    * an MCPL peer's blocks given RFC-005's treatment (referenceBlockForScript),
    * and what's nested in them at any depth (shownToScriptFromServer).
    */
-  /** A coalesced subject's materialized body, marked as the body it stands for was (FrameworkConfig.externalContent). */
-  private markMaterialized(serverId: string, content: ContentBlock[], where: string, authorId?: string, authorName?: string, tags?: string[]): ContentBlock[] {
-    return this.externalContent?.admit({ serverId, where, authorId, authorName, tags }, content, false).content ?? content;
-  }
-
   private async mcpToolResult(
     result: { content?: unknown; isError?: boolean; structuredContent?: unknown },
     callId: string,
@@ -42408,7 +42408,7 @@ export class AgentFramework {
     serverId: string,
     callName: string,
   ): Promise<ToolResult> {
-    if (this.externalContent) result = this.externalContent.capToolResult(serverId, callName, result);
+    if (this.externalContent) result = this.externalContent.toolResult(serverId, callName, result);
     const hasStructured = Object.prototype.hasOwnProperty.call(result, 'structuredContent');
     if (!mcplPeer) {
       // The date and call id make a saved payload's name readable; the UUID

@@ -662,6 +662,7 @@ externalContent: {
   cap: {},                                // >8,000 chars -> 3,000-char preview + file path
   flood: { exempt: (m) => m.authorId === 'lead' }, // >30 msgs or 60k chars per sender per 10 min -> held
   capToolResults: ['web'],                // these tool servers' results get the cap too
+  toolServers: ['browser', 'web'],        // these tool servers' results are marked external too
   spillDir: '/var/lib/agent/inbound',     // required with cap, flood or capToolResults
 }
 ```
@@ -682,7 +683,10 @@ The wake filter (`shouldTriggerInference`) reads the plain body; marking
 happens after it. A flood-held message is appended to
 `spillDir/held/<server>-<sender>.jsonl` and arrives as one marked line that
 doesn't wake the agent; flood counts are in memory and start over at a
-restart. This is marking, not a sandbox: it shows where outside text starts
+restart. A result of a tool on a `toolServers` server (a browser, a web
+fetch: the agent asked, a third party wrote it) is marked the same way, as
+`src="<server>:<tool>" signed="no"`, error results included; only its
+content blocks are marked, `structuredContent` passes as it is. This is marking, not a sandbox: it shows where outside text starts
 and ends, and doesn't stop a model from following what's inside.
 
 #### Tool presence and toolsets (RFC-014)
