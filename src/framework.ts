@@ -120,6 +120,7 @@ import { computeGrant, CapabilityGrant, expandAdvertisementShorthand } from './m
 import { maskNegotiatedCapabilities } from './mcpl/capability-mask.js';
 import { HookOrchestrator } from './mcpl/hook-orchestrator.js';
 import { ToolLifecycleEmitter, parseToolObserveParams, type ScriptCallOrigin } from './mcpl/tool-lifecycle.js';
+import { TOOL_CALL_ID_META_KEY, TOOL_INPUT_STREAMING, ToolInputStreams, parseStreamInput, type ToolInputRoute } from './mcpl/tool-input-stream.js';
 import { checkToolPattern, describeUnmatchedPattern, type PatternServer } from './mcpl/tool-pattern-check.js';
 import { BUILTIN_TOOL_CLASSES, normalizeClassTable, parseDeclaredClasses, resolveToolClass, type EffectiveToolClass, type ToolClass, type ToolClassSource } from './mcpl/tool-classes.js';
 import { PushHandler, type McplPushEvent } from './mcpl/push-handler.js';
@@ -5493,6 +5494,12 @@ export class AgentFramework {
   private mcplToolFeatureSets: Map<string, string> = new Map();
   /** Namespaced tool name → the server's RFC-008 `_meta["mcpl/class"]`. */
   private mcplToolClasses: Map<string, ToolClass[]> = new Map();
+  /** Namespaced tool name → the argument its server takes as it streams
+   *  (RFC-017 `_meta["mcpl/streamInput"]`), for servers granted
+   *  `toolInput.streaming`. */
+  private mcplToolStreamInputs: Map<string, string> = new Map();
+  /** Calls the model is writing whose input is streaming to their server (RFC-017). */
+  private toolInputStreams = new ToolInputStreams((agentName, toolName) => this.toolInputRoute(agentName, toolName));
   private mcplToolRefreshInFlight = false;
   private mcplToolRefreshPending = false;
   /** Maps tool prefix → serverId for dispatch routing. */
@@ -30664,6 +30671,25 @@ export class AgentFramework {
         // image) belong to the round before, and a response with nothing in
         // it moves nothing, so a channel_open just before an empty final
         // response doesn't start typing in a turn that is ending.
+        // RFC-017: a native call's arguments as the model writes them
+        // (membrane's emitToolInputDeltas). They go to the tool's server,
+        // where it asked for them, and nowhere else: they aren't the round's
+        // text, so they move no typing indicator and are never traced. A
+        // round the result guard may yet discard unseen streams nothing.
+        if (event.type === 'tokens' && event.meta.toolCallPart === 'input') {
+          if (event.meta.toolId && event.meta.toolName) {
+            this.toolInputStreams?.fragment(
+              agent.name, outgoingInferenceId, event.meta.toolId, event.meta.toolName, event.content,
+              !(agent.toolResultGuard.hasSubmittedPending || agent.toolResultGuard.recovering),
+            );
+          }
+          continue;
+        }
+        // Membrane's contract for those fragments: any of these events before
+        // a call's `tool-calls` means that call isn't coming.
+        if (event.type === 'retrying' || event.type === 'complete' || event.type === 'error' || event.type === 'aborted') {
+          this.toolInputStreams?.abortAll(agent.name, outgoingInferenceId);
+        }
         const modelContent = (event.type === 'tokens' && event.meta.type !== 'tool_result')
           || (event.type === 'block' && event.event.block.type !== 'tool_result');
         if (modelContent || event.type === 'retrying') followTurnLocus();
@@ -31186,6 +31212,10 @@ export class AgentFramework {
                   result,
                 });
                 continue;
+              } finally {
+                // RFC-017: a call whose input streamed and whose dispatch
+                // didn't send it on to that server (claim) isn't coming.
+                this.toolInputStreams?.abort(agent.name, call.id);
               }
               if (!heldIds.has(call.id)) this.toolLifecycleEmitter?.open(agent.name, call.id);
             }
@@ -32843,6 +32873,8 @@ export class AgentFramework {
       // Scoped to this stream's own inference id: a budget-restart successor
       // may already be running for the same agent.
       this.toolLifecycleEmitter?.abortOpen(agent.name, [outgoingInferenceId]);
+      // RFC-017: and a call still being written when it ends isn't coming.
+      this.toolInputStreams?.abortAll(agent.name, outgoingInferenceId);
       this.hookOrchestrator?.emitLifecycle({
         inferenceId: outgoingInferenceId,
         conversationId: agent.name,
@@ -35002,15 +35034,40 @@ export class AgentFramework {
     this.mcplServerCloses.set(serverId, (this.mcplServerCloses.get(serverId) ?? 0) + 1);
   }
 
-  /** Forget one server's RFC-008 class declarations (see the close handler). */
+  /** Forget one server's RFC-008 class declarations and RFC-017 stream-input
+   *  declarations (see the close handler). */
   private dropMcplToolClasses(serverId: string): void {
     // Tolerate partially-constructed frameworks (tests build them with
     // Object.create): nothing cached means nothing to forget.
-    if (!this.mcplToolClasses?.size) return;
     // The names the listing gives this server, as resolveMcplTool reads them.
     for (const [name, owner] of this.mcplToolServers ?? []) {
-      if (owner === serverId) this.mcplToolClasses.delete(name);
+      if (owner !== serverId) continue;
+      this.mcplToolClasses?.delete(name);
+      this.mcplToolStreamInputs?.delete(name);
     }
+  }
+
+  /**
+   * RFC-017: where the input of a call the model is writing may stream, by
+   * the name the model calls the tool by. Null unless the tool's server
+   * declared an argument for it under a `toolInput.streaming` grant, and
+   * nothing dispatch checks by name alone would refuse the call (the
+   * agent's permission, the server's tool policy, a dynamic tool called
+   * directly): nothing of a call the host won't run goes to its server
+   * early. Asked at each fragment, so a withdrawal ends the stream.
+   */
+  private toolInputRoute(agentName: string, toolName: string): ToolInputRoute | null {
+    const argument = this.mcplToolStreamInputs?.get(toolName);
+    if (argument === undefined || !this.mayCallTool(agentName, toolName)) return null;
+    const match = this.resolveMcplTool(toolName);
+    if (!match) return null;
+    const [serverId, prefix] = match;
+    const server = this.mcplServerRegistry?.getServer(serverId);
+    if (!server || !CapabilityGrant.of(server).has(TOOL_INPUT_STREAMING)) return null;
+    const name = toolName.slice(prefix.length + 2);
+    if (!isToolAllowed(name, this.mcplServerConfigs.get(serverId))) return null;
+    if (this.toolsetHub?.get(serverId)?.dynamicCallRefusal(name, toolName)) return null;
+    return { target: server, name, argument };
   }
 
   /**
@@ -38318,6 +38375,9 @@ export class AgentFramework {
       // RFC-007: tools/lifecycle (metadata, and requested argument fields
       // under their own grant) plus the tools/observe filter.
       toolLifecycle: { observe: true, inputs: true },
+      // RFC-017: a tool's declared argument goes to its server as the model
+      // writes it (native tool mode; elsewhere the call arrives whole).
+      toolInput: { streaming: true },
       // modelInfo is NOT advertised: §12.2's result requires all four of
       // {id, vendor, contextWindow, capabilities} and the host has no
       // truthful source for contextWindow/capabilities (grep: none exists).
@@ -41521,9 +41581,10 @@ export class AgentFramework {
     const tools: import('./types/index.js').ToolDefinition[] = [];
     const toolFeatureSets = new Map<string, string>();
     const toolClasses = new Map<string, ToolClass[]>();
+    const toolStreamInputs = new Map<string, string>();
     const toolServers = new Map<string, string>();
     const listedServers = new Set<string>();
-    const results: Array<{ serverId: string; connection: McplServerConnection; staged: { tools: import('./types/index.js').ToolDefinition[]; featureSets: Map<string, string>; classes: Map<string, ToolClass[]>; servers: Map<string, string> }; error?: string }> = [];
+    const results: Array<{ serverId: string; connection: McplServerConnection; staged: { tools: import('./types/index.js').ToolDefinition[]; featureSets: Map<string, string>; classes: Map<string, ToolClass[]>; streamInputs: Map<string, string>; servers: Map<string, string> }; error?: string }> = [];
     const modernTools: import('./types/index.js').ToolDefinition[] = [];
     const closesOf = (serverId: string): number => this.mcplServerCloses?.get(serverId) ?? 0;
     // Each server's close count as its listing began.
@@ -41539,6 +41600,7 @@ export class AgentFramework {
         tools: [] as import('./types/index.js').ToolDefinition[],
         featureSets: new Map<string, string>(),
         classes: new Map<string, ToolClass[]>(),
+        streamInputs: new Map<string, string>(),
         servers: new Map<string, string>(),
       });
       const staged = stage();
@@ -41580,6 +41642,11 @@ export class AgentFramework {
           // the model (the definition below is unchanged by it).
           const declaredClasses = parseDeclaredClasses(attributedTool._meta, namespacedName);
           if (declaredClasses) staged.classes.set(namespacedName, declaredClasses);
+          // RFC-017: the argument this tool's server takes as it streams,
+          // under its grant. Never shown to the model either; the provider
+          // is asked to send the tool's arguments as they are written.
+          const streamInput = CapabilityGrant.of(server).has(TOOL_INPUT_STREAMING) ? parseStreamInput(attributedTool._meta) : undefined;
+          if (streamInput !== undefined) staged.streamInputs.set(namespacedName, streamInput);
           const featureSet = typeof attributedTool.featureSet === 'string'
             ? attributedTool.featureSet
             : typeof attributedTool._meta?.featureSet === 'string'
@@ -41592,6 +41659,7 @@ export class AgentFramework {
               name: namespacedName,
               description: tool.description ?? '',
               inputSchema: schema,
+              ...(streamInput !== undefined ? { eagerInputStreaming: true } : {}),
             });
           }
           if (featureSet !== undefined) {
@@ -41717,12 +41785,15 @@ export class AgentFramework {
           if (featureSet !== undefined) toolFeatureSets.set(name, featureSet);
           const classes = this.mcplToolClasses?.get(name);
           if (classes !== undefined) toolClasses.set(name, classes);
+          const streamInput = this.mcplToolStreamInputs?.get(name);
+          if (streamInput !== undefined) toolStreamInputs.set(name, streamInput);
         }
         kept.set(serverId, names.length);
       } else if (listedServers.has(serverId)) {
         appendAll(tools, staged.tools);
         for (const [name, featureSet] of staged.featureSets) toolFeatureSets.set(name, featureSet);
         for (const [name, classes] of staged.classes) toolClasses.set(name, classes);
+        for (const [name, streamInput] of staged.streamInputs) toolStreamInputs.set(name, streamInput);
         for (const [name, owner] of staged.servers) toolServers.set(name, owner);
       }
     }
@@ -41739,6 +41810,7 @@ export class AgentFramework {
     this.mcplPublishedConnections = publishedConnections;
     this.mcplToolFeatureSets = toolFeatureSets;
     this.mcplToolClasses = toolClasses;
+    this.mcplToolStreamInputs = toolStreamInputs;
     this.mcplToolServers = toolServers;
     this.mcplListedServers = listedServers;
     const offered = new Set(this.mcplTools.map((tool) => tool.name));
@@ -42177,7 +42249,13 @@ export class AgentFramework {
       }
     }
 
-    legacy.sendToolsCall(toolName, args, stateParams, act?.instance !== undefined ? { 'mcpl/instance': act.instance } : undefined)
+    // RFC-017: a call whose input streamed to this connection says so, and
+    // is that stream's end.
+    const streamed = this.toolInputStreams?.claim(agentName, call.id, legacy) === true;
+    const callMeta = act?.instance !== undefined || streamed
+      ? { ...(act?.instance !== undefined ? { 'mcpl/instance': act.instance } : {}), ...(streamed ? { [TOOL_CALL_ID_META_KEY]: call.id } : {}) }
+      : undefined;
+    legacy.sendToolsCall(toolName, args, stateParams, callMeta)
       .then(async (result) => {
         // RFC-014 §6.2: a call reports its own consequences, so the tool
         // change its result carried is told after the server's content, to

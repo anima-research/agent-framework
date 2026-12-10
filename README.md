@@ -646,6 +646,41 @@ state's size, after a write that failed, after a branch move, at a clean
 stop, and at a start that finds changes since. Audit lines are
 `mcpl:coalescing` trace events.
 
+#### Streamed tool input (RFC-017 draft)
+
+The host advertises `toolInput.streaming`. A server that advertises it too,
+and declares `_meta["mcpl/streamInput"]: "<argument>"` on a tool, is sent
+that top-level string argument as the model writes the call, before the call
+exists: `tools/input/chunk` notifications (`toolCallId`, the server's tool
+`name`, a per-call `index`, the `argument`, its next decoded `delta`, `last`
+on the chunk that completes the argument, and on index 0 the call's other
+`arguments` that were complete before the declared one began; one written
+after it is known only at the call). Every
+stream that sent a chunk ends once. The call ends it when it follows: its
+`tools/call` carries `_meta["mcpl/toolCallId"]`, and its `arguments` are the
+authority. Otherwise `tools/input/abort` ends it: the attempt was refused and
+retried, the response ended without the call, or the host didn't run it.
+
+Chunks go out only for a tool the agent may call, on a serving connection
+whose grant has the path, and never for a dynamic tool called directly.
+That is rechecked at each fragment: when it stops holding while a call is
+being written, the stream is aborted and the call, if it is still sent, is
+an ordinary one. `disabledCapabilities: ['toolInput.streaming']` turns it
+off for a server. The tool is sent to the provider with membrane's
+`eagerInputStreaming` (Anthropic's `eager_input_streaming`), and a turn asks
+membrane for argument fragments only when it offers such a tool. Native tool
+mode with membrane's Anthropic or Bedrock adapter only: elsewhere the call
+arrives whole, as before. So it does on a membrane before 0.10.0, which
+reports no fragments. A membrane before `ToolDefinition.eagerInputStreaming`
+reports them without asking the provider for eager input, so an argument
+arrives in one chunk, just before the call. Fragments are never traced.
+
+A round the tool result guard may still discard streams nothing. With the
+guard on for an agent (`toolResultGuard`), that is every round that follows
+a tool result: the results stay pending until the next round is accepted.
+So only a call in the first round of a turn streams there, and a later one
+arrives whole.
+
 #### Tool presence and toolsets (RFC-014)
 
 Every MCPL server is offered `experimental.mcpl.toolHints` unless its
