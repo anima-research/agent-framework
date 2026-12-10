@@ -12,6 +12,130 @@ Releases up to and including 0.7.3 predate this file; for their contents see
 
 ## Unreleased
 
+## 0.37.0 — 2026-12-10
+
+### Added
+
+- **Hosts:** Set `AgentConfig.floatingCacheMarker: true` to ask membrane to
+  float a cache marker onto later native tool rounds (on kv-unified requests,
+  membrane 0.10.0 or newer), or `false` to turn membrane's float off. Left out,
+  requests are unchanged.
+
+- An agent is now told when its reply judge keeps failing. The gate counts failures in a row in two ways. It counts them for each rule name, and a verdict for that rule sets that count to 0. It also keeps one count for the whole gate, which a verdict for any rule sets to 0. At a failed batch, when the rule's own count is 3 or more, the gate writes a `[Gate]` notice that names the rule. When only the gate's count is 3 or more, the notice names each rule of the gate's run of failures. Each notice gives the newest failure in the words that `gate_status` gives. It says what the batches do now: under `onError: "wake"` they are delivered with no judgement, and under `"skip"` they don't wake the agent. The row's kind is `gate-judge-failing`, and it carries `policyName`, the rule whose batch failed. Under `"wake"`, the gate writes the notice first, and then the batch wakes the agent. No notice wakes anybody.
+- The notice goes to the agents that the failing batch's row is stored for, as the gate finds them when the verdict comes. The gate asks the host which agents a write with that audience reaches (`readersOf` in the gate's options). A failed batch can reach nobody, because each of its events is held or names no recipient when the verdict comes. Such a batch writes no notice, and the next failure that reaches an agent writes it. A host that gives the gate no `readersOf` has each notice go to the agents that the batch names, or to every agent.
+- Each agent has one notice open at a time. While an agent's notice is open, another rule's failures write no notice for that agent. `gate_status` shows those failures. During one run of failures, the gate doesn't write a notice again, even where compression has folded it since.
+- At the judge's next verdict, a second notice, of kind `gate-judge-answers`, says that the judge answers again. It carries `policyName`, the rule whose verdict ended the notice. A rule's notice ends at that rule's verdict, and the gate's notice at any rule's verdict. The second notice goes to the agents that were told. A rule's notice ends with no second notice when the rule is removed or its behavior changes, and the gate's notice does so when each rule it names is. The rule's failures then leave the gate's count too.
+- A judgement counts only if, when it settles, a rule of its name has the judge that made it. So a call that was out when its rule changed or was removed counts for nothing, unless a rule of that name with the same judge is in force when it settles. A batch that is judged later with the old judge counts for nothing too.
+- A failing notice that can't be written is logged, and a later failure that reaches the agent tries again. If the gate can't write an "answers again" notice, it tries again at the judge's next verdict. The notices are kept in memory, so a host that starts anew can tell them again.
+- `wake_add_rule`'s description of `judge` says that the host tells the agent one time when the judge keeps failing.
+
+- Add the experimental `getMainRefusalBridge()` host hook for final main
+  refusals. Taking ownership disables the framework's built-in refusal reactions.
+
+### Changed
+
+- A reply judge's failures in a row are also counted for each rule name, and a verdict for another rule doesn't reset that count. When a rule's behavior changes, its count starts again from 0. While the gate's count is 3 or more, `gate_status` has one note, which names the rules of that run. A rule name with 3 or more failures of its own has a note of its own where the run's note doesn't name it. Before, the gate kept one count for all its rules. So a rule whose judge failed each time got no note while another rule's judge answered in between.
+- Where a reply judge is wired, `wake_add_rule`'s description of `judge` changes. So the tool definitions in an agent's requests change. A summariser's requests that declare the agent's tools change too. Where prompt caching is on, the cached prefixes of those requests are written again once, at the first request after the update.
+
+### Fixed
+
+- **A connected MCPL server that goes while no request is pending is no longer lost silently (#1042).** When its transport closes without this host asking, as when a stdio child crashes or is killed or a connection drops, stderr now gets one line at that moment: `MCPL server "ID" disconnected (code=…, signal=…, reason=…) with no request pending;` followed by `this host is reconnecting to it` or `this host won't reconnect to it, and the server is removed`. A close with requests pending logs its line as before, and a close this host asks for with nothing pending writes nothing.
+
+- A throw in the dispatch of a model's tool call no longer fails the turn (#259). The call gets a failed result instead: `NAME failed in the host: MESSAGE; it may have taken effect`. A handler can answer the call and then throw. The model then gets the handler's answer. The other calls of the response run, and the turn goes on. The throw now shows as a `tool:failed` trace with module `framework`, and not as `inference:failed` and `inference:exhausted`. So a monitor that counts only failed inferences no longer sees it, and the throw no longer adds to a streak of failed turns. A tool-lifecycle observer with access to the call gets `started` and then `failed`. These events are sent as best effort, as other lifecycle events are. A stderr line names the agent, the tool and the call's id.
+- The host now drops a tool result whose call id is not pending (#259). A warning names the agent and the call, and a `tool:result_dropped` trace is emitted. Before, `provideToolResult` threw "Unknown tool call" for it. The event loop logged that throw as "Error in event loop", and `runUntilIdle()` rejected with the turn still waiting. A handler that answers and then throws can cause such a result. A late result from an earlier round can cause one too.
+- `sleep` now refuses a sleep whose end is too late for a JavaScript date (#259). It keeps a margin of one day. The refused call changes nothing, and a sleep already in force stays. Before this fix, an end past the date range set the gate, and then the call threw. On the model's path, the turn then failed.
+
+- A branch move is `rollbackToMessage`, `switchBranch`, or a suppression's
+  fork. After a branch move, the host now reads each channel's lifecycle
+  decision from the new branch (#619). The host also reads each tune-out
+  from the new branch, as after a restart. Before, the host kept the old
+  branch's state until a restart. So after a rollback to before a tune-out,
+  that channel's messages were still held.
+  - After the move, each tune-out of the new branch runs with its timers, as
+    after a restart. It ends at once if its end time passed. A tune-out of
+    one channel also ends if its wake budget is spent. When the all-except
+    hold's budget is spent, the hold stays and its reader pauses, as after a
+    restart. The same tune-out on both branches keeps its running timers and
+    any pending wake.
+    On a host with no reader, the move releases the new branch's tune-outs,
+    as a restart does.
+  - Each registered channel gets its label and its default decision from the
+    new branch, as at registration. The legacy recipe policy's migration
+    runs on the new branch too. If the subscription policy opens a channel,
+    the agent gets a notice, as at registration.
+  - Some servers let the host open and close their channels. For such a
+    server, the host asks it to open or close each channel that doesn't
+    match the new branch. The move doesn't wait for the answer.
+  - A message can arrive while the move is under way, and a tune-out can
+    hold it. If the new branch also has a tune-out on that channel, the message
+    stays held. Otherwise the message now reaches the resident, but it
+    doesn't wake them.
+  - A move can fail to read the channel logs. The host then raises an ops
+    alert, `channel-logs-unread`, and the channels keep their decisions.
+    After such a failure, no tune-out holds a message until the logs are
+    read. Until then, `tune_out` and `cancel_tuneout` refuse. On every
+    channel, `channel_open`, `channel_close` and `channel_decline` refuse
+    too, and each one says why. A send or a reply into a closed channel
+    doesn't open it, but the words still go out. So the resident gets each
+    message that reaches the host, even from a channel they tuned out. But a
+    channel closed at its server stays closed until the next read. A switch
+    to the current branch reads the logs again, and so does any other move.
+    That read raises `channel-logs-unread-clear`.
+  - After a move, the subconscious now reads its standing notes from the new
+    branch.
+
+- In legacy mode, the poison-history breaker no longer sheds a row that the agent's view leaves out, or a `system_change` row, which is the host's. Such a row still goes in three cases: it is part of a stored message that the breaker sheds whole; it is in a tool result message that answers a call the failing request sent; or it is the tool call right before a tool result that the breaker sheds, which goes with that result as before. The rows that the view leaves out include a row that a tune-out holds from residents and a row that a suppress rule took. They also include another agent's stored context injection that isn't marked as a system row. Before, the breaker could remove such a row from the record after repeated inference failures, and count it as a turn set aside. The refusal rewind and a forced `/unstick` use the same shed, so they now pass over these rows in legacy mode too.
+- After a stream fails repeatedly, the poison-history breaker sheds only an exchange that the failing request sent. Before, it could remove a row that the request never sent, such as a row stored while the request was in flight. A tool result message that the request didn't send goes with a sent call only if one of its results names that call's id, and then the whole message goes. When the failing request sent nothing that the breaker may shed, it sheds nothing, and it logs that it has no eligible exchange to shed for this failure. When a request fails before its stream exists, the breaker still sheds the newest row that the agent is sent.
+
+- **A failed turn start's wait to retry no longer holds every other agent's turn and every queued event.** A turn's start can fail before its stream exists, at its compile or its stream setup, and the error policy can retry it. The policy's delay ran inside the scheduler's await. So no other agent's turn started, and no queued event was handled, until the retry had run. Now, when the scheduler begins a start that fails, its wait to retry runs beside the scheduler. When a stream's retry begins a start that fails, that wait stays inside the turn, as before. It holds no other agent. Gate deliveries that wait for every agent's turn to end, under debounce and judge rules, still wait for this one's, its wait to retry included. `runUntilIdle()` and `stop()` wait for a retry that is under way. A throw out of a retry that waits beside the scheduler now comes out at the scheduler's next pass, and not at the call that started the turn. It rejects `runUntilIdle()`, or the event loop writes it on its `Error in event loop:` line. If it comes while the framework stops, `stop()` writes it there, and after `stop()` has returned it is written at once. An agent removed during the wait gets one `inference:aborted`, with the reason "a retry waiting while the agent was replaced or removed is dropped before it sends anything", and stderr gets `[turn] NAME: the agent was removed in its wait to retry; the retry wasn't sent`. When `stop()` ends the wait, the reason is the stopping one. A compile that fails after its agent was replaced or removed reports no `inference:failed`, and the error policy isn't asked: the turn ends with one `inference:aborted` that says why. A turn that is dropped before it sends anything sends no such event if another agent has taken the name since the turn started. That agent may hold the name now, or it may have ended again.
+- **A turn whose agent ends while the turn waits to retry now ends at once, and not when the policy's delay runs out.** This covers `driveStream`'s wait and a failed start's wait. A delay can have no end, and the removed agent's turn then lasted until `stop()`. Now `stopAgent`, an ephemeral run's end and a fork's disposal wake the wait. The turn sends its one `inference:aborted` and its stderr line then, and a failed start's turn gives back its provider admission. A start that waited behind an auxiliary call starts nothing if its agent was replaced or removed during that wait, and gives back its admission.
+
+- Under `same_round_think_text_policy: private`, text an agent writes beside `think()` is now withheld on the fallback prose path too (XML tool mode, or a membrane without `roundContent`), as it already was in native rounds. That path routed the whole turn's prose at the end and never read the policy, so the reasoning the policy promises to keep private reached the channel. A round cut off at the output limit counts too, and so does one whose watched script (its code names a routing tool) hadn't returned when the turn ended, since it may have called `think`. Such a round, one that called `think` or whose script hadn't returned, asks for no `[speech-not-posted]` notice when its stream then fails or restarts, on a framework with no channels as on one with them, so the agent isn't asked to send those words again; when another round of the turn left its words unposted, the notice for those rounds says the words beside `think` stay private and to leave them out. In XML tool mode a round cut off before its last call's name is read whole is kept back where that name could still be `think` (`<invoke name="thi`, a name read whole before its tag closed, or a head cut inside its self-closing `/>`), or where no call was named and the cut came between tags: the policy errs only toward keeping words private. So does a round cut inside the opener's own name (`<f` to `<function_calls`, or the `antml:` form from `<a`) once an earlier round of the turn came on membrane's XML path, which declares it can't carry injected messages: a restart's or retry's first response included. A partial name that can't be `think`'s routes as before, and so does a stream's first response cut before its opener is whole: membrane reads a cut as inside a tool block only from the whole opener, and before any round of the turn nothing says it is on the XML path. Where the policy keeps a cut round's words back only because the cut left its next call undecided, not because the round called `think`, and the words would otherwise have been posted or held as drafts (locus, hybrid, locked or explicit routing, with channels, no refused call in the round but a `skip_reply` under `same_round_skip_reply_text_policy: ask`, which would have held them as drafts, in hybrid no `>>>skip_reply` keeping the turn private, and in explicit words other than a `>>skip_reply`'s), the cut's notice, or a line after its refused results, tells the agent those words weren't posted and that nothing keeps them to send later, so it can send what should go out again if the call wasn't `think` (under explicit routing, with its `>>` destination). Under explicit routing, words that are only `{{unsent}}` aren't the agent's own (there it stands for a bounced draft) and ask for no such line; elsewhere it would be posted as written, so it counts as words. The round is found by its place, as a refused `skip_reply`'s is, so a silencing send's hold on the turn's prose leaves it out: it isn't drafted. Nor is it under `same_round_skip_reply_text_policy: ask`, whether the turn ends on its own or a `skip_reply` ends it: the words beside a private `think` are never offered back as drafts to resend. Within one stream, the delivery receipt counts it as the native path does (a context-budget restart doesn't carry the count yet, as in #1004): outside explicit routing, as kept private where a send or `skip_reply` has silenced the turn by the end of its round, and otherwise not at all; under `proseRouting: disabled`, as kept in the transcript; and under explicit routing there is no such receipt. A turn a tool ends counts them only where a `skip_reply` ends it under `same_round_skip_reply_text_policy: ask`; otherwise (another policy, `sleep`, or any other turn-ending tool) its fallback receipt counts none of the turn's prose, as on `main` (#1004's family). A round kept back because its watched script hadn't returned counts as suppressed, whatever the routing, as the native path's hold counts it. A native stream whose first response is cut off before any round reached the host has no round content yet, so it takes this path too: where the turn was already silenced (a send carried across a context-budget restart, say), its receipt now counts the cut round's words as kept private, where it counted none. The policy's texts (the `think` tool's description and `agent_settings`'s schema) are unchanged and still say "native", which now says less than the fallback path does, so no agent's tool definitions or prompt cache change (#296).
+
+- Main-turn refusal alerts omit the category in their structured data when
+  the provider supplied none. Refusal statistics and reactions still use the
+  existing fallback.
+
+- **Modules:** during a store surgery (`switchBranch`, `rollbackToMessage`,
+  `suppressMessages`), a module's edits and removals now wait in memory with
+  its writes, in the order they came, and the release applies them on the
+  branch that the move lands on. Before, they changed the branch that the
+  move was leaving. So a rollback lost them, and a removal of the
+  rollback's target made the rollback fail. At the release, a change is
+  skipped if the branch that the move lands on doesn't hold its row, as for
+  a row after a rollback's target. The branch that the move left keeps that
+  row as it was. Before, such a change reached that branch if it came
+  before the move switched branches. Where the move leaves the
+  delivery agent's context manager refusing its work, the release keeps the
+  change for the agent's recovery instead. A module's edits and removals
+  also wait while that context manager refuses its work, as its writes
+  already did, and the agent's recovery applies them. Until then, the
+  module's `getMessage` and `queryMessages` show the changes that wait, and
+  its `findMessageByExternalId` keeps a removed row's entry. A malformed
+  edit, an edit of a shard, and a change of a row that the store doesn't
+  hold still throw at once. Two kinds of change no longer throw at the
+  module during a hold. One is an edit that the store refuses at the
+  release, such as one that would split a tool pair. The other is a change
+  of a row that an earlier change in the same hold removed, such as a
+  second removal of one row. The release logs each, and where the store
+  threw, a `store-held-lost` alert tells the operator.
+
+- The semantic index can now tag a message without channel metadata when
+  all text retained by the index's character limit comes from sends to one
+  known destination. Recognized Zulip stream sends use `zulip:<to>` as
+  written; explicit single-user Zulip DMs and publishes with a Zulip-shaped
+  channel ID are also recognized. Items that include ordinary text or
+  private prose, or have distinct or unresolved send destinations, remain
+  untagged. The tag describes the requested destination, not delivery.
+  Semantic search rechecks the current channel tag when returning message
+  hits. There is no automatic backfill: ordinary sync only walks forward
+  from the message watermark minus the configured overlap (10 minutes by
+  default), apart from queued edits or removals. To reindex older history
+  on the active branch, configure a fresh semantic index namespace and let
+  sync catch up from the beginning.
+
+- Fail uncancelled streams that end without a terminal event, preserve the failure reason for operator traces and, when the turn got partway, the next turn's failure note, release streaming state, and allow the next nudge to start an inference. (#907) This applies when the stream iterator closes; a contentless stream kept open by JSON ping events remains outside this fix (#980).
+
 ## 0.36.0 — 2026-11-28
 
 ### Breaking
