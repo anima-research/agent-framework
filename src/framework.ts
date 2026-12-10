@@ -20618,6 +20618,11 @@ export class AgentFramework {
             // The stream goes on, so the turn hasn't ended: nothing of the
             // end below runs.
           } else if (shouldEndTurn) {
+            // A skip_reply that ended the turn answers every row the turn
+            // had read (Agent.noteDeclined).
+            if (currentState.toolResults.some((tc) => bareToolName(tc.name) === 'skip_reply' && tc.result.endTurn)) {
+              agent.noteDeclined(agent.getAnsweredWatermark());
+            }
             // endTurn: what this boundary stored stays; the stream is
             // cancelled (above), and the agent resets to idle.
             agent.reset();
@@ -36742,13 +36747,14 @@ export class AgentFramework {
    *  covers it, read in the agent's context (covers), and, for a wake that
    *  carries a channel and wasn't marked ambient (`to`, that channel on the
    *  wake's server), the agent has since published there having read the
-   *  row (Agent.publishedAfterReading): hearing a message isn't answering
+   *  row (Agent.publishedAfterReading), or ended a turn by skip_reply having
+   *  read it (Agent.declinedAfterReading): hearing a message isn't answering
    *  it, and the wake's turn is the agent's chance to answer there. A mark
    *  that can't say (none, or one a branch switch or an undo left on another
    *  branch) says no. */
   private answeredCovers(agent: Agent, cm: ContextManager, row: MarkedRow, to: PublishDestination | undefined): boolean {
     if (covers(agent.getAnsweredWatermark(), cm, row) !== 'covered') return false;
-    return to === undefined || agent.publishedAfterReading(destinationKey(to), row, cm);
+    return to === undefined || agent.publishedAfterReading(destinationKey(to), row, cm) || agent.declinedAfterReading(row, cm);
   }
 
   /**
