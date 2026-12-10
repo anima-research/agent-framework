@@ -58,8 +58,14 @@ export interface ExternalContentConfig {
   cap?: { maxChars?: number; previewChars?: number };
   /** Per-sender flood hold (defaults: 30 messages or 60,000 chars per 10 minutes). Off unless set. */
   flood?: { windowMs?: number; maxMessages?: number; maxChars?: number; exempt?: (message: ExternalMessage) => boolean };
-  /** Results of tools on these server ids get the size cap too (the agent asked for them, so no marking or flood). */
+  /** Results of tools on these server ids get the size cap too (the agent asked for them, so no flood hold). */
   capToolResults?: string[];
+  /**
+   * Results of tools on these server ids (a browser, a web fetch) are marked external too, as
+   * `src="server:tool" signed="no"`, error results included: the agent asked for them, but a third party
+   * wrote what they bring back. Only the result's content blocks are marked; `structuredContent` passes as it is.
+   */
+  toolServers?: string[];
   /** Directory for full texts and held messages. Required with `cap` or `flood`. */
   spillDir?: string;
 }
@@ -78,7 +84,8 @@ const textChars = (blocks: readonly { type?: string; text?: string }[]) => block
 export class ExternalContent {
   private readonly sources: Set<string>;
   private readonly signed: Set<string>;
-  private readonly toolServers: Set<string>;
+  private readonly capTools: Set<string>;
+  private readonly markTools: Set<string>;
   private readonly hostLine?: RegExp;
   private readonly cap?: { maxChars: number; previewChars: number };
   private readonly flood?: { windowMs: number; maxMessages: number; maxChars: number };
@@ -92,7 +99,8 @@ export class ExternalContent {
     }
     this.sources = new Set(config.sources);
     this.signed = new Set(config.signed ?? []);
-    this.toolServers = new Set(config.capToolResults ?? []);
+    this.capTools = new Set(config.capToolResults ?? []);
+    this.markTools = new Set(config.toolServers ?? []);
     if (config.hostLinePattern) this.hostLine = new RegExp(`^(\\s*)(?=${config.hostLinePattern.source})`, 'gim');
     if (config.cap) this.cap = { maxChars: config.cap.maxChars ?? 8000, previewChars: config.cap.previewChars ?? 3000 };
     if (config.flood) {
@@ -133,10 +141,15 @@ export class ExternalContent {
     return { content: this.wrap(src, from, message.serverId, capped), held: false };
   }
 
-  /** A tool result from a `capToolResults` server, its text capped; anything else as it came. */
-  capToolResult<T extends { content?: unknown; isError?: boolean }>(serverId: string, callName: string, result: T): T {
-    if (!this.toolServers.has(serverId) || result.isError || !Array.isArray(result.content)) return result;
-    const content = this.capBlocks(result.content as { type?: string; text?: string }[], `${serverId}-${callName}`);
+  /**
+   * A tool result: from a `capToolResults` server its text capped (an error result isn't), from a
+   * `toolServers` server marked external; anything else as it came.
+   */
+  toolResult<T extends { content?: unknown; isError?: boolean }>(serverId: string, callName: string, result: T): T {
+    if (!Array.isArray(result.content)) return result;
+    let content = result.content as ContentBlock[];
+    if (this.capTools.has(serverId) && !result.isError) content = this.capBlocks(content, `${serverId}-${callName}`);
+    if (this.markTools.has(serverId)) content = this.wrap(`${serverId}:${callName}`, undefined, serverId, content);
     return content === result.content ? result : { ...result, content };
   }
 
