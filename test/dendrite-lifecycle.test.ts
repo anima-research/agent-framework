@@ -255,6 +255,29 @@ describe('Dendrite lifecycle', () => {
     assert.equal(framework.getAgent('worker-1'), null);
   });
 
+  it('a task deadline is a duration: a wall clock stepped back after the start neither stretches it nor ends it early', async () => {
+    const framework = await boot();
+    framework.start();
+    const worker = await startBlocked(
+      framework,
+      'worker-1',
+      'g1',
+      { ...workerSpec('worker-1'), lifetime: { kind: 'task', deadlineMs: 300 } },
+    );
+    // A first NTP sync steps the clock back an hour. The deadline is counted on the timers, so the
+    // job still ends at about 300 ms; on the wall clock it would be re-armed for the hour.
+    const realNow = Date.now;
+    Date.now = () => realNow() - 3_600_000;
+    try {
+      const settled = await Promise.race([
+        worker.settled.then(() => 'ended' as const),
+        new Promise<'still running'>((resolve) => setTimeout(() => resolve('still running'), 3_000)),
+      ]);
+      assert.equal(settled, 'ended', 'the deadline fired on the timers, not on the stepped clock');
+    } finally { Date.now = realNow; }
+    assert.equal(framework.getAgentRecord('worker-1')?.ended?.reason, 'deadline');
+  });
+
   it('a task deadline past the longest timer waits it out rather than ending the job at once', async () => {
     const framework = await boot();
     framework.start();
