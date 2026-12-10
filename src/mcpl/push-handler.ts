@@ -9,6 +9,7 @@
 
 import type { ContentBlock } from '@animalabs/membrane';
 import { convertBlocks } from './convert-block.js';
+import type { ExternalContent } from '../external-content.js';
 
 import type {
   PushEventParams,
@@ -133,6 +134,8 @@ export class PushHandler {
      *  or acknowledged: return its source envelope, frozen now
      *  (mcpl/inbound-source.ts). Coalesced work is stamped by its own path. */
     private readonly acceptInbound?: (event: McplPushEvent) => InboundSource | undefined,
+    /** Marks, caps and flood-holds external bodies (FrameworkConfig.externalContent). */
+    private readonly externalContent?: ExternalContent,
   ) {
     this.featureSetManager = featureSetManager;
     this.pushEventFn = pushEventFn;
@@ -251,18 +254,25 @@ export class PushHandler {
     // 5. Generate inferenceId
     const inferenceId = `${serverId}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
+    // Marked as external (and capped, or held in a flood) after the wake
+    // filter read it plain; a held push doesn't wake the agent.
+    // The author as the origin reports it: flat `authorId`/`authorName`, or an `author` object.
+    const o = params.origin ?? {}, author = (o.author ?? {}) as { name?: unknown; id?: unknown };
+    const str = (v: unknown) => (typeof v === 'string' || typeof v === 'number') && v !== '' ? String(v) : undefined;
+    const admitted = this.externalContent?.admit({ serverId, where: String(o.channelName ?? o.channelId ?? params.featureSet),
+      authorId: str(o.authorId) ?? str(author.id), authorName: str(o.authorName) ?? str(author.name), tags: params.tags }, content);
     // 6. Push event to queue
     const pushEvent: McplPushEvent = {
       type: 'mcpl:push-event',
       serverId,
       featureSet: params.featureSet,
       eventId: params.eventId,
-      content,
+      content: admitted?.content ?? content,
       origin: params.origin,
       tags: params.tags,
       timestamp: params.timestamp,
       inferenceId,
-      triggerInference,
+      triggerInference: triggerInference && !admitted?.held,
       acceptedAt: Date.now(),
     };
     if (coalesced) {

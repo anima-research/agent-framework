@@ -7,6 +7,7 @@ import type { McplServerConfig, InferenceRoutingPolicy } from '../mcpl/types.js'
 import type { ConversationRouterConfig } from '../mcpl/conversation-router.js';
 import type { GateOptions } from '../gate/types.js';
 import type { InferenceBoundsOptions } from '../inference-bounds.js';
+import type { ExternalContentConfig } from '../external-content.js';
 
 // Re-export trace types
 export type { TraceEvent, TraceEventListener } from './trace.js';
@@ -209,6 +210,12 @@ export interface FrameworkConfig {
    * (AgentConfig.proseRouting 'locked'): its turns speak at its lock,
    * whatever arrives.
    */
+  /**
+   * Mark inbound traffic from the named MCPL servers as outside content, with
+   * optional size cap and per-sender flood hold (external-content.ts). Off
+   * when absent: inbound bodies reach the agent as the server sent them.
+   */
+  externalContent?: ExternalContentConfig;
   speech?: {
     locus?: 'delivery' | 'latest-inbound';
   };

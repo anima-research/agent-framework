@@ -16,6 +16,7 @@
 import { NOTICE_TAG } from '../notice-tags.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import { convertBlocks } from './convert-block.js';
+import type { ExternalContent } from '../external-content.js';
 import { cutToFit, markedText, markNoticeOpenings, nameToTypeBack, quotedValue, showsAsItself, suppliedValue } from '../supplied-text.js';
 import type { JsStore } from '@animalabs/chronicle';
 import { isDeepStrictEqual } from 'node:util';
@@ -1050,6 +1051,8 @@ interface ChannelRegistryOptions {
    * decision, so a held message never forms a gate batch (issue #232 gap 3).
    */
   shouldTriggerInference?: (content: string, metadata: Record<string, unknown>) => boolean;
+  /** Marks, caps and flood-holds external bodies (FrameworkConfig.externalContent). */
+  externalContent?: ExternalContent;
   /**
    * Whether the most recent delivered inbound message is a fallback speech
    * locus for turns that have none of their own (`speech.locus:
@@ -1304,6 +1307,7 @@ export class ChannelRegistry {
     op?: 'start' | 'stop',
   ) => void;
   private shouldTriggerInference?: (content: string, metadata: Record<string, unknown>) => boolean;
+  private externalContent?: ExternalContent;
   private readonly latestInboundLocus: boolean;
   private onToolClose?: ToolCloseHook;
   private focusChannelResolver?: () => ChannelRef | null;
@@ -1750,6 +1754,7 @@ export class ChannelRegistry {
     this.emitTraceFn = emitTraceFn;
     this.sendTypingFn = options?.sendTypingFn;
     this.shouldTriggerInference = options?.shouldTriggerInference;
+    this.externalContent = options?.externalContent;
     this.latestInboundLocus = options?.latestInboundLocus === true;
     this.onToolClose = options?.onToolClose;
     this.focusChannelResolver = options?.focusChannelResolver;
@@ -2274,6 +2279,10 @@ export class ChannelRegistry {
         );
       }
 
+      // Marked as external (and capped, or held in a flood) after the wake
+      // filter read it plain; a held message doesn't wake the agent.
+      const admitted = this.externalContent?.admit({ serverId, where: String(message.metadata?.channelName ?? message.channelId),
+        authorId: message.author?.id !== undefined ? String(message.author.id) : undefined, authorName: message.author?.name, tags: message.tags }, convertedContent);
       // Build the incoming event
       const event: McplChannelIncomingEvent = {
         type: 'mcpl:channel-incoming',
@@ -2282,11 +2291,11 @@ export class ChannelRegistry {
         messageId: message.messageId,
         threadId: message.threadId,
         author: message.author,
-        content: convertedContent,
+        content: admitted?.content ?? convertedContent,
         timestamp: message.timestamp,
         metadata: message.metadata,
         ...(message.tags ? { tags: message.tags } : {}),
-        triggerInference,
+        triggerInference: triggerInference && !admitted?.held,
         acceptedAt: Date.now(),
       };
 
