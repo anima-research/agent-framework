@@ -14,7 +14,9 @@
  * (`^0.6.0 || ^0.7.0 || ^0.8.0`): 0.27.0's stops at 0.6 and 0.28.0's at 0.7,
  * so beside a host's chronicle 0.8 npm nests an older chronicle under either.
  * So each caret range of its union starts at 0.29.0 or later, and the range
- * admits 0.29.0 itself, the release the changelog names.
+ * admits 0.29.0 itself, the release the changelog names, and 0.30.0, which
+ * declares the same membrane and chronicle ranges, so a host on
+ * context-manager 0.30 shares its copy.
  * chronicle's range takes only a release with the identity-stamped batched
  * append context-manager writes a window with: the published 0.5.0 (Dendrite's
  * branch views) has none of the batched calls, so the presentation release is
@@ -144,6 +146,7 @@ describe("agent-framework's dependency ranges (#291's release set)", () => {
     assert.equal(admits(range, '0.27.0'), false, `${range} admits context-manager 0.27.0, whose chronicle range stops at 0.6`);
     assert.equal(admits(range, '0.28.0'), false, `${range} admits context-manager 0.28.0, whose chronicle range stops at 0.7`);
     startsAt(range, '0.29.0', 'context-manager');
+    assert.equal(admits(range, '0.30.0'), true, `${range} admits context-manager 0.30.0`);
     const proto = ContextManager.prototype as unknown as Record<string, unknown>;
     for (const method of ['windowStatusOf', 'presentRows', 'retractRows', 'getPresentedMessages', 'noteThinkingDropped']) {
       assert.equal(typeof proto[method], 'function', `the context-manager this suite runs on has ${method}`);
