@@ -394,6 +394,8 @@ export type TraceEvent =
   // Tool lifecycle
   | (TraceEventBase & {
       type: 'tool:started';
+      /** The agent whose call this is: for a code_execution script's inner call, the agent that ran the script. */
+      agentName: string;
       module: string;
       tool: string;
       callId: string;

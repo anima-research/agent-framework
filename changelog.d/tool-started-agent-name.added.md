@@ -1,0 +1,1 @@
+- The `tool:started` trace event names the agent whose call it is (`agentName`), at every emit site. For a code_execution script's inner call, which carries only a `pytc-` id and the module, that is the agent that ran the script, so a record built from traces can attribute the call. Record-only: nothing else changes, and the event is still emitted before the tool runs.
