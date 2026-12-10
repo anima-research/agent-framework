@@ -42583,7 +42583,8 @@ export class AgentFramework {
   private remarkKeptWrites(): void {
     const coordinator = this.tuneOutCoordinator;
     if (!coordinator) return;
-    const marked = [...this.surgeryHeldWrites, ...[...this.heldForRecovery.values()].flat()].filter((write) => {
+    const marked = [...this.surgeryHeldWrites, ...[...this.heldForRecovery.values()].flat()].filter((write): write is SurgeryHeldWrite => {
+      if ('mutation' in write) return false;
       const metadata = write.metadata as { tuneOut?: unknown; serverId?: unknown; channelId?: unknown } | undefined;
       return !!metadata?.tuneOut && typeof metadata.serverId === 'string' && typeof metadata.channelId === 'string';
     });
