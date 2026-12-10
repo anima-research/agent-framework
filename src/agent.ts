@@ -1471,6 +1471,28 @@ export class Agent {
   }
 
   /**
+   * The newest consumed watermark the agent had read when a turn of its
+   * ended by skip_reply: its deliberate choice to answer nothing it had
+   * read, wherever it came from. A wake for a row it covers has been
+   * answered as a publish would answer it, and starts no turn.
+   */
+  private declinedThrough: ReadMark | null = null;
+
+  /** A turn ended by skip_reply, having read through `readThrough`. A later
+   *  mark on the same branch replaces an earlier one, as notePublished's. */
+  noteDeclined(readThrough: ReadMark | null): void {
+    if (!readThrough) return;
+    if (this.declinedThrough && markAtOrAfter(this.declinedThrough, readThrough) === true) return;
+    this.declinedThrough = readThrough;
+  }
+
+  /** Whether a turn the agent ended by skip_reply had read `row`, as `cm`
+   *  says. A mark that can't say (one on another branch) says no. */
+  declinedAfterReading(row: MarkedRow, cm: MarkCm): boolean {
+    return !!this.declinedThrough && covers(this.declinedThrough, cm, row) === 'covered';
+  }
+
+  /**
    * Every read mark this agent holds: its consumed, shown and answered
    * watermarks and the mark noted for each destination it published into,
    * each mark once (two of them are often the one mark). A redo on the
@@ -1479,7 +1501,7 @@ export class Agent {
    */
   heldReadMarks(): ReadMark[] {
     const held = new Set<ReadMark>();
-    for (const mark of [this.consumedWatermark, this.shownWatermark, this.answeredWatermark, ...this.publishedThrough.values()]) {
+    for (const mark of [this.consumedWatermark, this.shownWatermark, this.answeredWatermark, this.declinedThrough, ...this.publishedThrough.values()]) {
       if (mark) held.add(mark);
     }
     return [...held];
@@ -1502,6 +1524,7 @@ export class Agent {
     }
     this.shownWatermark = swap(this.shownWatermark);
     this.answeredWatermark = swap(this.answeredWatermark);
+    this.declinedThrough = swap(this.declinedThrough);
     for (const [destination, mark] of this.publishedThrough) {
       const next = replacements.get(mark);
       if (next) this.publishedThrough.set(destination, next);
