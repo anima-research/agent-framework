@@ -642,6 +642,19 @@ export function setStdioLineBoundForTests(maxChars: number | undefined): void {
 /** Timeout for the WebSocket to reach OPEN before we give up (ms). */
 const WS_OPEN_TIMEOUT_MS = 15_000;
 
+/** An open WebSocket pings its server this often (ms), and ends the socket
+ *  once it has heard nothing from it, no pong and no frame, for the dead
+ *  time: a link that died without a close frame otherwise looks open until
+ *  the OS gives up on it, and what is sent into it meanwhile is lost. */
+let wsPingMs = 15_000;
+let wsDeadMs = 45_000;
+
+/** @internal */
+export function setWebSocketKeepaliveForTests(times: { pingMs: number; deadMs: number } | undefined): void {
+  wsPingMs = times?.pingMs ?? 15_000;
+  wsDeadMs = times?.deadMs ?? 45_000;
+}
+
 /** `work`, or `signal`'s reason once it aborts, whichever comes first. The
  *  listener comes off the signal when `work` settles, so a long-lived signal,
  *  such as a reconnect loop's, doesn't gather one per dial. */
@@ -674,7 +687,26 @@ export class WebSocketTransport extends McplTransport {
     // The client's text can quote the url as dialed (Bun's does): reported
     // masked, as a new error with no cause (clientErrorText).
     this.ws.on('error', (err: Error) => this.reportError(new Error(clientErrorText(err, config, dialed))));
+
+    let heard = Date.now();
+    const alive = (): void => { heard = Date.now(); };
+    this.ws.on('pong', alive);
+    this.ws.on('message', alive);
+    const keepalive = setInterval(() => {
+      if (this.closed) { clearInterval(keepalive); return; }
+      const silent = Date.now() - heard;
+      if (silent > wsDeadMs) {
+        clearInterval(keepalive);
+        this.markClosed({ code: 1006, reason: `no answer to keepalive pings for ${Math.round(silent / 1000)} s` });
+        this.ws.terminate();
+        return;
+      }
+      if (this.ws.readyState === WebSocket.OPEN) this.ws.ping();
+    }, wsPingMs);
+    keepalive.unref();
+
     this.ws.on('close', (code: number, reason: Buffer) => {
+      clearInterval(keepalive);
       const text = reason?.toString('utf8');
       this.markClosed(text ? { code, reason: text, reasonFromPeer: true } : { code, reason: 'websocket closed' });
     });
