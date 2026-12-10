@@ -1078,9 +1078,8 @@ function carryQuietSince(r: InferenceRequest, since: number): void {
 
 /**
  * Splits an idle agent's queued requests into the ones that start its turn
- * now and the ones that wait (FrameworkConfig.messageQuietPeriod). A message
- * wake is a channel message's or a server event's (other than the
- * heartbeat's) that neither continues nor retries the agent's turn. Each
+ * now and the ones that wait (FrameworkConfig.messageQuietPeriod). Which
+ * requests are message wakes is isMessageWake's to say. Each
  * burst (quietBurstKey) is ready `quietMs` after its newest wake or
  * `maxWaitMs` after its oldest (quietSince), whichever is first.
  *
