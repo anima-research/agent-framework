@@ -1145,6 +1145,7 @@ import {
   type DiscordAwarenessSettlement,
 } from './recovery/discord-awareness-outbox.js';
 import { anchorBefore, resultsOfAnchoredCalls } from './recovery/offline-branch.js';
+import { ExternalContent } from './external-content.js';
 import {
   OperatorActionError,
   OperatorLog,
@@ -5091,6 +5092,8 @@ export class AgentFramework {
   private tuneOutAnnounce = true;
   /** `speech.locus`: where prose goes when nothing names a destination (see FrameworkConfig). */
   private speechLocus: 'delivery' | 'latest-inbound' = 'delivery';
+  /** FrameworkConfig.externalContent, built once at create. */
+  private externalContent?: ExternalContent;
   /** `subconscious.reader: 'forks'`: the reader is a succession of forks (Dendrite). */
   private readerForks = false;
   private readerForkCounter = 0;
@@ -5970,6 +5973,7 @@ export class AgentFramework {
     framework.beforeDerive = config.dendrite?.beforeDerive;
     framework.derivationNoticeHook = config.dendrite?.derivationNotice;
     framework.speechLocus = config.speech?.locus ?? 'delivery';
+    if (config.externalContent) framework.externalContent = new ExternalContent(config.externalContent);
     framework.tuneOutOffered = !!config.subconscious?.enabled;
     framework.tuneOutAnnounce = config.tuneOut?.announce !== false;
 
@@ -22904,7 +22908,8 @@ export class AgentFramework {
         ...((identity.messageId ?? str(origin.messageId)) ? {} : { eventIdAsMessageId: true as const }),
         threadId: identity.threadId ?? str(origin.threadId),
         author: identity.author ?? { id: str(origin.authorId) ?? '', name: str(origin.authorName) ?? str(origin.authorId) ?? 'Someone' },
-        content: materialized ? convertBlocks(materialized, 'attachment on push event', occ.serverId) : push.content,
+        content: materialized ? this.markMaterialized(occ.serverId, convertBlocks(materialized, 'attachment on push event', occ.serverId), occ.scope.id,
+          str(origin.authorId), str(origin.authorName), push.tags) : push.content,
         timestamp: occ.timestamp,
         metadata: origin,
         tags: push.tags,
@@ -22928,7 +22933,8 @@ export class AgentFramework {
       ...occ.event.event,
       eventId: occ.eventId,
       timestamp: occ.timestamp,
-      ...(materialized ? { content: convertBlocks(materialized, 'attachment on push event', occ.serverId) } : {}),
+      ...(materialized ? { content: this.markMaterialized(occ.serverId, convertBlocks(materialized, 'attachment on push event', occ.serverId),
+        occ.event.event.featureSet, undefined, undefined, occ.event.event.tags) } : {}),
       coalescingSubject,
       // §5.2: the materialized occurrence is consumed by the request being
       // assembled; the wake that started it is not repeated.
@@ -38065,6 +38071,7 @@ export class AgentFramework {
         this.noteInboundAccepted(source);
         return source;
       },
+      this.externalContent,
     );
 
     // Server-initiated inference router (Step 6)
@@ -38104,6 +38111,7 @@ export class AgentFramework {
           }
         },
         shouldTriggerInference: triggerFilter,
+        externalContent: this.externalContent,
         latestInboundLocus: this.speechLocus === 'latest-inbound',
         // A tool close of the channel an all-except hold excepts ends that
         // hold through the cancel flow, since there is nothing left to speak
@@ -42373,6 +42381,11 @@ export class AgentFramework {
     return { success: true, data: result.content, ...structured };
   }
 
+  /** A coalesced subject's materialized body, marked as the body it stands for was (FrameworkConfig.externalContent). */
+  private markMaterialized(serverId: string, content: ContentBlock[], where: string, authorId?: string, authorName?: string, tags?: string[]): ContentBlock[] {
+    return this.externalContent?.admit({ serverId, where, authorId, authorName, tags }, content, false).content ?? content;
+  }
+
   /**
    * The framework's ToolResult for an MCP tool result on the model path
    * (model dispatch, and scripts, which ride it). A standard peer, meaning an MCP-only legacy
@@ -42395,6 +42408,7 @@ export class AgentFramework {
     serverId: string,
     callName: string,
   ): Promise<ToolResult> {
+    if (this.externalContent) result = this.externalContent.toolResult(serverId, callName, result);
     const hasStructured = Object.prototype.hasOwnProperty.call(result, 'structuredContent');
     if (!mcplPeer) {
       // The date and call id make a saved payload's name readable; the UUID

@@ -646,6 +646,49 @@ state's size, after a write that failed, after a branch move, at a clean
 stop, and at a start that finds changes since. Audit lines are
 `mcpl:coalescing` trace events.
 
+#### External content marking
+
+`FrameworkConfig.externalContent` marks inbound traffic from the MCPL servers
+a host names as outside content, so the model can tell text a third party
+wrote from its host's and operator's own lines. Off when absent.
+
+```ts
+externalContent: {
+  sources: ['discord', 'mail'],           // server ids whose messages/pushes are external
+  labels: { discord: 'chat' },            // name shown in src= (default: the id)
+  signed: ['mail'],                       // servers that verify the author themselves
+  hostLinePattern: /\[host\b|operator:/, // body lines that open like this get a leading \
+  exempt: (m) => m.tags?.includes('operator') ?? false, // passes untouched
+  cap: {},                                // >8,000 chars -> 3,000-char preview + file path
+  flood: { exempt: (m) => m.authorId === 'lead' }, // >30 msgs or 60k chars per sender per 10 min -> held
+  capToolResults: ['web'],                // these tool servers' results get the cap too
+  toolServers: ['browser', 'web'],        // these tool servers' results are marked external too
+  spillDir: '/var/lib/agent/inbound',     // required with cap, flood or capToolResults
+}
+```
+
+Each body from a source (channel message, push, or a server's render of a
+coalesced subject) is stored as:
+
+```
+<<external src="chat:#general" from="name(id)" signed="no" n="7f3a9c1e">>
+...body...
+<</external n="7f3a9c1e">>
+```
+
+The nonce is fresh per message; the attributes come from the host's own facts
+(server id, channel, the author the server reported), quoted so they can't
+break the line. Inside the body `<<external` / `<</external` lose their `<<`.
+The wake filter (`shouldTriggerInference`) reads the plain body; marking
+happens after it. A flood-held message is appended to
+`spillDir/held/<server>-<sender>.jsonl` and arrives as one marked line that
+doesn't wake the agent; flood counts are in memory and start over at a
+restart. A result of a tool on a `toolServers` server (a browser, a web
+fetch: the agent asked, a third party wrote it) is marked the same way, as
+`src="<server>:<tool>" signed="no"`, error results included; only its
+content blocks are marked, `structuredContent` passes as it is. This is marking, not a sandbox: it shows where outside text starts
+and ends, and doesn't stop a model from following what's inside.
+
 #### Tool presence and toolsets (RFC-014)
 
 Every MCPL server is offered `experimental.mcpl.toolHints` unless its
