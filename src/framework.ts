@@ -33767,6 +33767,7 @@ export class AgentFramework {
           r = await ce.scripts.run(agentName, fields.code, yieldMs, {
             ...(origin ? { origin } : {}), watch,
             startReadThrough: this.agents.get(agentName)?.getConsumedWatermark() ?? null,
+            runCallId: call.id,
           });
           break;
         case 'wait':
@@ -34363,7 +34364,7 @@ export class AgentFramework {
     const result = await this.dispatchScriptToolCall(
       agentName, toolName, input as Record<string, unknown>,
       context.origin as ScriptCallOrigin | undefined, context.watch?.turnId,
-      { turnId: context.startTurnId, readThrough: context.startReadThrough ?? null }, route,
+      { turnId: context.startTurnId, readThrough: context.startReadThrough ?? null }, route, context.script,
     );
     if (sent && roundCalls) {
       const reach = this.sendReachOf(result);
@@ -34606,6 +34607,7 @@ export class AgentFramework {
     turnId?: number,
     start: { turnId?: number; readThrough: ReadMark | null } = { readThrough: null },
     route: { toServer: boolean } = { toServer: false },
+    script?: { id: string; runCallId?: string },
   ): Promise<ToolResult> {
     return new Promise<ToolResult>((resolve) => {
       const callId = `pytc-${randomUUID()}`;
@@ -34641,7 +34643,7 @@ export class AgentFramework {
         route,
       });
 
-      const call = { id: callId, name: toolName, input: args };
+      const call = { id: callId, name: toolName, input: args, ...(script ? { script } : {}) };
       if (origin) this.toolLifecycleEmitter?.registerScriptCall(agentName, origin, call);
       // The dispatch reads the call's own channels, and what a publish it
       // makes is credited with, as it goes (callingTurnOf,
