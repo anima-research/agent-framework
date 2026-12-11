@@ -1,0 +1,1 @@
+- A tool call made by a code_execution script now names the script on `ToolCall.script`: its `id`, and `runCallId`, the id of the code_execution call that started it. A host can then tell which of an agent's running scripts made a call (for example, to record each call against the right cause). Calls made any other way carry no `script`.
