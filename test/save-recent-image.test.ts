@@ -1826,6 +1826,33 @@ describe('save_recent_image provenance (issue #104)', () => {
     }
   });
 
+  it('the sibling barrier is a duration: a wall clock stepped forward while a save waits is not two minutes of silence', async () => {
+    const h = await startTurn({ prefix: 'sri-barrier-clock-', responses: [done] });
+    const pending = new Map<string, { id: string; name: string }>([
+      ['call_save', { id: 'call_save', name: 'save_recent_image' }],
+      ['call_snap', { id: 'call_snap', name: 'snap' }],
+    ]);
+    const agent = { state: { status: 'waiting_for_tools', pending } };
+    const realNow = Date.now;
+    try {
+      const waiting = (h.framework as unknown as { awaitSiblingToolCalls(a: unknown, c: unknown): Promise<void> })
+        .awaitSiblingToolCalls(agent, { id: 'call_save', name: 'save_recent_image' });
+      let settled: 'ok' | 'threw' | undefined;
+      void waiting.then(() => { settled = 'ok'; }, () => { settled = 'threw'; });
+      // An NTP step of three minutes while the sibling runs: on the wall clock the barrier would throw at its next poll.
+      Date.now = () => realNow() + 3 * 60_000;
+      await new Promise((r) => setTimeout(r, 150));
+      assert.strictEqual(settled, undefined, 'still waiting for the sibling');
+      pending.delete('call_snap');
+      await waiting;
+      assert.strictEqual(settled, 'ok');
+    } finally {
+      Date.now = realNow;
+      await h.framework.stop();
+      rmSync(h.tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('[save, snap] — a save dispatched BEFORE its sibling snapshot still waits for it (#140 follow-up)', async () => {
     // The mirror of the test above, in the order a model is at least as
     // likely to emit. The round loop dispatches synchronously, so the save

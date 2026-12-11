@@ -18,6 +18,7 @@ import { DEFAULT_TOOL_RESULT_INLINE_MAX_CHARS } from '../src/tool-result-history
 import { TOOL_RESULT_NOTICE_ROOM } from '../src/tool-image-ledger.js';
 import { JsStore } from '@animalabs/chronicle';
 import { NOTICE_TAG } from '../src/notice-tags.js';
+import { setMonotonicNowForTests } from '../src/framework.js';
 
 /**
  * A stream message's channel as the test records it. Each delivery hands its
@@ -2898,12 +2899,12 @@ test('#277: writeBinary for a branch writes there, and is refused once the works
 
 test('#281: a write still under way at the deadline is named as unfinished, and nothing waits on it longer', async (t) => {
   const h = await workspaceHarness([[calls('one', 'two'), refused()], [answer()]]);
-  // The batch's deadline is a Date.now() time taken when the batch is
+  // The batch's deadline is a monotonic time taken when the batch is
   // queued, and its first write starts only after the steps between, which
-  // a loaded host can stretch past a short deadline. With the clock held
+  // a loaded host can stretch past a short deadline. With that clock held
   // still, the deadline can't be spent before the write starts. The spill's
   // own timer is a real one, and fires while the stalled write is under way.
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  setMonotonicNowForTests(h.framework, () => 0);
   (h.framework as unknown as { withheldSpillDeadlineMs: number }).withheldSpillDeadlineMs = 50;
   const stalled = gate();
   let writes = 0;
@@ -3161,9 +3162,9 @@ test('#281: batches behind one stalled write cost one deadline: no write starts 
     [calls('two'), refused()], [answer()],
     [calls('three'), refused()], [answer()],
   ]);
-  // As in the test above: with the clock held still, no batch's deadline can
-  // be spent before its write starts, whatever the host's load.
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  // As in the test above: with the monotonic clock held still, no batch's
+  // deadline can be spent before its write starts, whatever the host's load.
+  setMonotonicNowForTests(h.framework, () => 0);
   (h.framework as unknown as { withheldSpillDeadlineMs: number }).withheldSpillDeadlineMs = 50;
   const framework = h.framework as unknown as {
     writeToolResultFile: (...args: unknown[]) => Promise<unknown>;
@@ -3262,11 +3263,11 @@ test('#281: writes that stalled together each hold the workspace as unanswered u
     writeToolResultFile: (label: string) => Promise<unknown>;
     spillWithheld: (label: string, text: string, branch: string) => Promise<unknown>;
   };
-  // spillWithheld reads the clock for its deadline and again before the write
-  // starts, with the write's place found between; a pause of the process
-  // there on a loaded host would spend 30 ms. With the clock held still it
-  // can't, and the spill's own timer is a real one.
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  // spillWithheld reads the monotonic clock for its deadline and again before
+  // the write starts, with the write's place found between; a pause of the
+  // process there on a loaded host would spend 30 ms. With that clock held
+  // still it can't, and the spill's own timer is a real one.
+  setMonotonicNowForTests(h.framework, () => 0);
   framework.withheldSpillDeadlineMs = 30;
   const gates = new Map<string, ReturnType<typeof gate>>([['a', gate()], ['b', gate()]]);
   const started: string[] = [];
@@ -4229,6 +4230,10 @@ test('slow successful writes share one batch deadline', async (t) => {
   const guard = h.framework.getAgent('assistant')!.toolResultGuard;
   try {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    // The batch's deadline is on the monotonic clock, which follows the ticks here.
+    let mono = 0;
+    setMonotonicNowForTests(h.framework, () => mono);
+    const tick = (ms: number) => { mono += ms; t.mock.timers.tick(ms); };
     guard.storeResults(['one', 'two', 'three'].map((id) => ({ type: 'tool_result', toolUseId: id, content: id })),
       ['one', 'two', 'three'].map((id) => ({ toolUseId: id, content: id })), [], undefined, undefined);
     guard.abandon('test');
@@ -4236,14 +4241,14 @@ test('slow successful writes share one batch deadline', async (t) => {
     void guard.whenAnnotated().then(() => { annotated = true; });
     await flushAsync();
     assert.equal(writes.length, 1);
-    t.mock.timers.tick(30);
+    tick(30);
     first.open();
     await flushAsync();
     assert.equal(writes.length, 2);
-    t.mock.timers.tick(19);
+    tick(19);
     await flushAsync();
     assert.equal(annotated, false);
-    t.mock.timers.tick(1);
+    tick(1);
     await flushAsync();
     assert.equal(annotated, true, 'the second write has only the remaining 20 ms');
     assert.equal(writes.length, 2, 'the third original stays in audit');
@@ -4268,13 +4273,16 @@ test('a withheld deadline and an unanswered skip are observable', async (t) => {
   t.mock.method(console, 'error', (...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
   try {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    let mono = 0;
+    setMonotonicNowForTests(h.framework, () => mono);
+    const tick = (ms: number) => { mono += ms; t.mock.timers.tick(ms); };
     const spilling = f.spillWithheld('stalled', 'original', h.framework.getStore().currentBranch().name);
     let settled = false;
     void spilling.then(() => { settled = true; });
-    t.mock.timers.tick(49);
+    tick(49);
     await flushAsync();
     assert.equal(settled, false);
-    t.mock.timers.tick(1);
+    tick(1);
     await flushAsync();
     assert.equal(settled, true, 'the configured 50 ms, not a multi-second ceiling');
     assert.deepEqual(await spilling, { path: 'work/tool-results/stalled.txt', unfinished: true });
@@ -4299,7 +4307,7 @@ test('an exhausted batch starts no new write without claiming a stalled workspac
   let writes = 0;
   f.writeToolResultFile = async () => { writes++; return null; };
   try {
-    assert.deepEqual(await f.spillWithheld('expired', 'original', h.framework.getStore().currentBranch().name, Date.now() - 1),
+    assert.deepEqual(await f.spillWithheld('expired', 'original', h.framework.getStore().currentBranch().name, performance.now() - 1),
       { skipped: 'batch_deadline' });
     assert.equal(writes, 0);
   } finally { await h.framework.stop(); }
@@ -4449,4 +4457,26 @@ test('a budget restart whose compile is refused for budget ends the turn and let
     console.error = quiet;
     await h.framework.stop();
   }
+});
+
+test('a batch deadline is a duration: a wall clock stepped forward inside the batch skips none of its originals as batch_deadline', async () => {
+  const h = await workspaceHarness([[calls('one', 'two'), refused()], [answer()]]);
+  (h.framework as unknown as { withheldSpillDeadlineMs: number }).withheldSpillDeadlineMs = 60_000;
+  const framework = h.framework as unknown as { writeToolResultFile: (...args: unknown[]) => Promise<unknown> };
+  const writeFile = framework.writeToolResultFile.bind(h.framework);
+  let writes = 0;
+  const realNow = Date.now;
+  framework.writeToolResultFile = async (...args) => {
+    // An NTP step of an hour while the first original is written: counted on
+    // the wall clock, the second would find the batch's deadline spent.
+    if (++writes === 1) Date.now = () => realNow() + 3_600_000;
+    return writeFile(...args);
+  };
+  try {
+    await bounded(h.run(), 'the batch');
+    const annotated = (h.framework.getStore().getStateJson(TOOL_RESULT_GUARD_AUDIT_STATE) as Array<Record<string, unknown>>)
+      .filter((record) => record.type === 'annotated') as Array<{ results: Array<Record<string, unknown>> }>;
+    assert.equal(writes, 2, 'both originals were written');
+    assert.deepEqual(annotated[0].results.map((r) => [typeof r.path === 'string', r.skipped]), [[true, undefined], [true, undefined]]);
+  } finally { Date.now = realNow; await h.framework.stop(); }
 });
