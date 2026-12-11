@@ -159,6 +159,10 @@ test('a legacy server whose child exits during startup\'s setup, with reconnect,
     id: 'exits', command: process.execPath, args: [LEGACY_FIXTURE], env: { EVENTS_PATH: events }, enabledFeatureSets: ['chat'],
     reconnect: true, reconnectIntervalMs: 600_000,
   });
+  // The setup waits for the close, which is traced to this test only once
+  // create() has returned: create() stops waiting for the connect at its
+  // startup deadline, and the failure is reported when the setup ends.
+  await waitFor('the failed connect', () => traces.some((event) => event.type === 'mcpl:server-connect-failed'));
   assert.equal(traces.find((event) => event.type === 'mcpl:server-closed')?.signal, 'SIGKILL', JSON.stringify(traces.map((event) => event.type)));
   const failed = traces.find((event) => event.type === 'mcpl:server-connect-failed');
   assert.equal(failed?.willRetry, true, JSON.stringify(traces.map((event) => event.type)));
