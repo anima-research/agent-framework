@@ -53,6 +53,8 @@ export interface ScriptCallContext {
   startTurnId?: number;
   /** What its agent had read when the run call started the script (the host's consumed watermark), given at run: what the script's words were written having read, which a later round's wait doesn't change. */
   startReadThrough?: ReadMark | null;
+  /** The script that made the call, and the code_execution call that started it (ToolCall.script). */
+  script?: { id: string; runCallId?: string };
 }
 
 export interface ScriptsHost {
@@ -120,7 +122,7 @@ interface Script {
   /** The code it runs. */
   code: string;
   run: ScriptRun;
-  context: { origin?: unknown; startReadThrough?: ReadMark | null };
+  context: { origin?: unknown; startReadThrough?: ReadMark | null; runCallId?: string };
   /** The turn its run call was made in, when one was: its agent's turns end it by that. */
   turnId: number | undefined;
   startedAt: number;
@@ -183,7 +185,7 @@ export class AgentScripts {
     agentName: string,
     code: string,
     askedMs?: number,
-    options: { origin?: unknown; watch?: ScriptWatch; startReadThrough?: ReadMark | null } = {},
+    options: { origin?: unknown; watch?: ScriptWatch; startReadThrough?: ReadMark | null; runCallId?: string } = {},
   ): Promise<ScriptReturn> {
     // Listed first, so a module whose tool list throws refuses the run with nothing taken.
     let tools: readonly PreludeTool[];
@@ -212,6 +214,7 @@ export class AgentScripts {
       context: {
         ...(options.origin === undefined ? {} : { origin: options.origin }),
         ...(options.startReadThrough === undefined ? {} : { startReadThrough: options.startReadThrough }),
+        ...(options.runCallId === undefined ? {} : { runCallId: options.runCallId }),
       },
       turnId: options.watch?.turnId,
       startedAt: Date.now(),
@@ -242,6 +245,7 @@ export class AgentScripts {
           ...(script.watch ? { watch: script.watch } : {}),
           watching: () => script.watch ?? undefined,
           ...(script.turnId !== undefined ? { startTurnId: script.turnId } : {}),
+          script: { id: script.id, ...(script.context.runCallId === undefined ? {} : { runCallId: script.context.runCallId }) },
         }),
       onWake: (payload, n) => this.wake(script, payload, n),
       onEnd: (ending) => this.ended(script, ending),
