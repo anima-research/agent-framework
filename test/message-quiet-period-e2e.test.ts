@@ -22,6 +22,7 @@ import { OneResponsePerTurnMembrane, createMockResponse } from './helpers/mock-m
 import { fixture, TS } from './helpers/coalescing-fixture.js';
 import type { FrameworkConfig } from '../src/types/framework.js';
 import { jsonLines } from './helpers/json-lines.js';
+import { markRequestForTests } from '../src/framework.js';
 
 const FIXTURE = join(import.meta.dirname, 'fixtures/wake-locus-mcpl-server.mjs');
 const ROOM = 'discord:g1:room';
@@ -337,10 +338,13 @@ describe('messageQuietPeriod and a deferred coalesced batch', () => {
   // closure, where no withdrawal reaches it, so a notice to its own subject
   // during the park queues a fresh wake for that subject. The start still
   // takes the batch it was woken for, as without the option: its turn reads
-  // it, and the fresh wake is withdrawn as the batch is taken (R5-1).
+  // it, and the fresh wake is withdrawn as the batch is taken (R5-1). A
+  // start that carries a turn retry parks as a continuation, where the
+  // withdrawal does reach its MERGED_BATCH; its own subjects are taken as it
+  // parks, so it takes the batch the same way (R9-1).
   for (const on of [true, false]) {
-    for (const mixed of [false, true]) {
-      it(`a ${mixed ? "start merging the batch's wake with another wake naming its channel" : 'batch-only start'}, parked behind an auxiliary call, takes its own batch though a notice to it lands during the park (R5-1, option ${on ? 'on' : 'off'})`, async () => {
+    for (const mixed of [false, 'ordinary', 'retry'] as const) {
+      it(`a ${mixed === false ? 'batch-only start' : `start merging the batch's wake with ${mixed === 'retry' ? 'a turn retry' : 'another wake'} naming its channel`}, parked behind an auxiliary call, takes its own batch though a notice to it lands during the park (${mixed === 'retry' ? 'R9-1' : 'R5-1'}, option ${on ? 'on' : 'off'})`, async () => {
         const f = await fixture({
           framework: { ...(on ? { messageQuietPeriod: { quietMs: 600 } } : {}), gate: { config: { policies: [], default: 'always' } } } as Partial<FrameworkConfig>,
           mcpl: {},
@@ -364,7 +368,10 @@ describe('messageQuietPeriod and a deferred coalesced batch', () => {
               await queue(...args);
               fw.queueCoalescedWakes = queue;
               const wake = x.pendingRequests.find((r) => r.coalescingSubject !== undefined)!;
-              x.pendingRequests.push({ agentName: 'agent', reason: 'self-wake', source: wake.source, channelId: wake.channelId, channelServerId: wake.channelServerId, timestamp: Date.now() });
+              const other: InferenceRequest = { agentName: 'agent', reason: 'self-wake', source: wake.source, channelId: wake.channelId, channelServerId: wake.channelServerId, timestamp: Date.now() };
+              // A turn retry makes the merged start a continuation, which parks in parkedContinuations (R9-1).
+              if (mixed === 'retry') markRequestForTests(other, 'retry');
+              x.pendingRequests.push(other);
             };
           }
           await f.send('push/event', batch('b1', 'GENQ batch question', 'general'));

@@ -5194,6 +5194,10 @@ export class AgentFramework {
    *  auxiliary call, in no queue meanwhile. A drop takes one out and gives
    *  its admission back; the park, woken, then finds it gone. */
   private parkedContinuations: Set<InferenceRequest> = new Set();
+  /** A parked continuation's own subjects, taken as it parks: a notice to one of them during the park
+   *  trims the subject's wake out of its MERGED_BATCH (cancelCoalescedWakes), and the start must still
+   *  take that batch when it resumes, as an ordinary start does from its own closure (R9-1). */
+  private parkedOwnSubjects = new WeakMap<InferenceRequest, Set<string>>();
   /** Each turn whose settle has ended it (settleAgent, endDroppedTurn), for
    *  its agent's scripts: its start's teardown can still hold the agent's
    *  token, and a turn that has ended isn't live (liveTurns). A later start
@@ -28567,7 +28571,10 @@ export class AgentFramework {
         // this resident must not block events or other residents. Admission stays
         // owned and the continuation receives it after the in-flight call settles.
         const parkedContinuation = trigger !== undefined && continuesTurn(trigger);
-        if (parkedContinuation) this.parkedContinuations.add(trigger);
+        if (parkedContinuation) {
+          this.parkedOwnSubjects.set(trigger, ownSubjects(trigger));
+          this.parkedContinuations.add(trigger);
+        }
         void this.waitForAuxiliaryIdle(agent.name).then(async () => {
           // A continuation dropped while it was parked left the set then, with
           // its admission given back.
@@ -29146,7 +29153,9 @@ export class AgentFramework {
         // A batch whose wake a message quiet period holds for a turn of its
         // own is left for that turn (quietLeaves): taken here, its
         // channel's question could only be answered in this turn's channel.
-        assembly = await this.pushCoalescer.assemble(agent.name, batchSubjects, this.quietLeaves(agent.name, ownSubjects(trigger)));
+        const own = ownSubjects(trigger);
+        for (const subject of (trigger !== undefined ? this.parkedOwnSubjects.get(trigger) : undefined) ?? []) own.add(subject);
+        assembly = await this.pushCoalescer.assemble(agent.name, batchSubjects, this.quietLeaves(agent.name, own));
       } catch (err) {
         console.error(`[coalescing] assembly for ${agent.name} failed:`, err);
       } finally {
