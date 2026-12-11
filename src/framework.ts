@@ -1100,7 +1100,7 @@ import { isEmptyChange, type Presence } from './mcpl/tool-presence.js';
 import { ToolsetsModule, resolveAct, withLookHint, type TakenChange } from './mcpl/toolsets-module.js';
 import { ModernMcpConnection } from './mcpl/modern-connection.js';
 import { armAfter } from './deadline-timer.js';
-import { MAX_TIMER_MS, WITHHELD_TEXT, asText, credentialRedactor, redactUrl, redactServerText, resolveServerBinding, serverConfigProblems, serverCredentialPatterns, serverTextRedactor, type CredentialPattern, type McpServerInfo } from './mcpl/protocol-family.js';
+import { WITHHELD_TEXT, asText, credentialRedactor, redactUrl, redactServerText, resolveServerBinding, serverConfigProblems, serverCredentialPatterns, serverTextRedactor, type CredentialPattern, type McpServerInfo } from './mcpl/protocol-family.js';
 import { MALFORMED_CONTENT_NOTICE, normalizeStandardToolResult } from './mcpl/tool-result-normalize.js';
 import { boundedForLog, describeCause, hostStoppedWhileHandling } from './mcpl/errors.js';
 import { assertServerConfigBooleans, buildWebSocketUrl, isWebSocketTransport } from './mcpl/transport.js';
@@ -3694,6 +3694,7 @@ interface TraceRegistration {
 interface EphemeralRun {
   settle: Deferred<AgentSettleResult>;
   inferenceStarted: boolean;
+  /** performance.now() at the last stream-driver activity: a duration's start, so a wall-clock step neither stalls a live run nor spares a stalled one. */
   lastActivity: number;
   toolCallsCount: number;
   /** Why the run ended, for the registry record. Unset = it failed. */
@@ -10787,8 +10788,8 @@ export class AgentFramework {
 
     // Clamp HERE, for every ingress. NaN-proof too: timeoutMs arrives via
     // Number()/blind casts, and Math.max(1_000, NaN) is NaN — which would
-    // silently collapse the drain window to zero (`Date.now() < NaN` is
-    // false). The ceiling matters because this call is awaited: an
+    // silently collapse the drain window to zero (`performance.now() - started
+    // < NaN` is false). The ceiling matters because this call is awaited: an
     // unbounded value polls the event loop for as long as it says.
     const rawTimeout = opts?.timeoutMs;
     const timeoutMs = typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
@@ -14450,7 +14451,7 @@ export class AgentFramework {
     if (inferenceStarted) {
       run.inferenceStarted = true;
     }
-    run.lastActivity = Date.now();
+    run.lastActivity = performance.now();
   }
 
   /** Record structured calls for the current logical turn. Ignore late stream
@@ -14468,7 +14469,7 @@ export class AgentFramework {
     const run = this.ephemeralRuns.get(agentName);
     if (!run) return;
     run.toolCallsCount += count;
-    run.lastActivity = Date.now();
+    run.lastActivity = performance.now();
   }
 
   /**
@@ -14565,7 +14566,7 @@ export class AgentFramework {
     }
     const run = this.ephemeralRuns.get(agentName);
     if (!run) return;
-    run.lastActivity = Date.now();
+    run.lastActivity = performance.now();
     if (outcome.stopReason === 'exhausted') {
       // The caller may log or relay the message, which can echo the whole request.
       const message = boundFailureText(outcome.error ?? 'Unknown error');
@@ -14682,7 +14683,7 @@ export class AgentFramework {
     const run: EphemeralRun = {
       settle: this.createDeferred<AgentSettleResult>(),
       inferenceStarted: false,
-      lastActivity: Date.now(),
+      lastActivity: performance.now(),
       toolCallsCount: 0,
     };
     this.ephemeralRuns.set(agent.name, run);
@@ -14737,7 +14738,7 @@ export class AgentFramework {
     const completionIdleTimeout = new Promise<never>((_, reject) => {
       completionWatchdog = setInterval(() => {
         if (!run.inferenceStarted) return;
-        const idle = Date.now() - run.lastActivity;
+        const idle = performance.now() - run.lastActivity;
         if (idle > COMPLETION_IDLE_TIMEOUT_MS) {
           // During a stop() the run ends as a stop, not as a stall.
           stalled = !this.providerAdmissionClosed;
