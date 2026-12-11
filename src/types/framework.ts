@@ -445,6 +445,16 @@ export interface FrameworkConfig {
   mcplServers?: McplServerConfig[];
 
   /**
+   * How long create() waits for the startup MCPL connects and their first
+   * tools/list, in milliseconds (default 10000). The servers connect, and
+   * are listed, concurrently; one still connecting or listing at the
+   * deadline goes on in the background and is opened and listed when it
+   * settles, so a server that hangs never holds up the host's start.
+   * `Infinity` waits for every server, as before.
+   */
+  mcplStartupWaitMs?: number;
+
+  /**
    * Client-side programmatic tool calling (`code_execution` tool). Omitted or
    * `enabled: false` → tool absent, and no script's process is ever started. At runtime,
    * untyped configs may also use `null` or `false` to omit this setting.
