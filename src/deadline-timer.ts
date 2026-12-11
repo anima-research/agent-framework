@@ -36,7 +36,8 @@ export function armAt(deadlineMs: number, hold: Hold, fire: () => void): void {
 export function armAfter(delayMs: number, hold: Hold, fire: () => void): void {
   let left = delayMs;
   const arm = (): void => {
-    const step = Math.min(left, MAX_TIMER_MS);
+    // A delay of zero or less fires at once, as a 0 ms step: Node 23 and later warn about a negative one.
+    const step = Math.min(Math.max(0, left), MAX_TIMER_MS);
     left -= step;
     hold(setTimeout(left > 0 ? arm : fire, step));
   };

@@ -1099,7 +1099,8 @@ import { HostPresentation, BUILTIN_TOOLSET, type HostActTarget } from './host-pr
 import { isEmptyChange, type Presence } from './mcpl/tool-presence.js';
 import { ToolsetsModule, resolveAct, withLookHint, type TakenChange } from './mcpl/toolsets-module.js';
 import { ModernMcpConnection } from './mcpl/modern-connection.js';
-import { MAX_TIMER_MS, WITHHELD_TEXT, asText, credentialRedactor, redactUrl, redactServerText, resolveServerBinding, serverConfigProblems, serverCredentialPatterns, serverTextRedactor, type CredentialPattern, type McpServerInfo } from './mcpl/protocol-family.js';
+import { armAfter } from './deadline-timer.js';
+import { WITHHELD_TEXT, asText, credentialRedactor, redactUrl, redactServerText, resolveServerBinding, serverConfigProblems, serverCredentialPatterns, serverTextRedactor, type CredentialPattern, type McpServerInfo } from './mcpl/protocol-family.js';
 import { MALFORMED_CONTENT_NOTICE, normalizeStandardToolResult } from './mcpl/tool-result-normalize.js';
 import { boundedForLog, describeCause, hostStoppedWhileHandling } from './mcpl/errors.js';
 import { assertServerConfigBooleans, buildWebSocketUrl, isWebSocketTransport } from './mcpl/transport.js';
@@ -3693,6 +3694,7 @@ interface TraceRegistration {
 interface EphemeralRun {
   settle: Deferred<AgentSettleResult>;
   inferenceStarted: boolean;
+  /** performance.now() at the last stream-driver activity: a duration's start, so a wall-clock step neither stalls a live run nor spares a stalled one. */
   lastActivity: number;
   toolCallsCount: number;
   /** Why the run ended, for the registry record. Unset = it failed. */
@@ -10786,8 +10788,8 @@ export class AgentFramework {
 
     // Clamp HERE, for every ingress. NaN-proof too: timeoutMs arrives via
     // Number()/blind casts, and Math.max(1_000, NaN) is NaN — which would
-    // silently collapse the drain window to zero (`Date.now() < NaN` is
-    // false). The ceiling matters because this call is awaited: an
+    // silently collapse the drain window to zero (`performance.now() - started
+    // < NaN` is false). The ceiling matters because this call is awaited: an
     // unbounded value polls the event loop for as long as it says.
     const rawTimeout = opts?.timeoutMs;
     const timeoutMs = typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
@@ -10796,7 +10798,8 @@ export class AgentFramework {
           Math.min(AgentFramework.QUIESCE_TIMEOUT_MAX_MS, Math.floor(rawTimeout)),
         )
       : AgentFramework.QUIESCE_TIMEOUT_DEFAULT_MS;
-    const deadline = Date.now() + timeoutMs;
+    // A duration, counted on the monotonic clock: a wall-clock step moves it neither way.
+    const started = performance.now();
     // Drain = no turn token AND no wake parked on provider admission (the
     // latter becomes a turn the moment its auxiliary settles unless the
     // continuation's quiesce recheck requeues it — wait for that to happen).
@@ -10804,7 +10807,7 @@ export class AgentFramework {
       this.quiesced &&
       !this.queue?.isClosed &&
       (this.turnHolders().size > 0 || this.parkedAdmissionCount() > 0) &&
-      Date.now() < deadline
+      performance.now() - started < timeoutMs
     ) {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
@@ -10925,8 +10928,9 @@ export class AgentFramework {
     // Bounded grace for cancelled streams. Stop cancels streams too; a turn
     // with no stream settles on its own. Report the abandon that already ran,
     // even if stop cuts its grace short.
-    const grace = Date.now() + (testAbandonGraces.get(this) ?? ABANDON_GRACE_MS);
-    while (this.quiesced && !this.queue?.isClosed && this.activeTurnTokens.size > 0 && Date.now() < grace) {
+    const graceMs = testAbandonGraces.get(this) ?? ABANDON_GRACE_MS;
+    const graceFrom = performance.now();
+    while (this.quiesced && !this.queue?.isClosed && this.activeTurnTokens.size > 0 && performance.now() - graceFrom < graceMs) {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     // Only turns still alive after the grace are worth reporting. A turn the
@@ -14447,7 +14451,7 @@ export class AgentFramework {
     if (inferenceStarted) {
       run.inferenceStarted = true;
     }
-    run.lastActivity = Date.now();
+    run.lastActivity = performance.now();
   }
 
   /** Record structured calls for the current logical turn. Ignore late stream
@@ -14465,7 +14469,7 @@ export class AgentFramework {
     const run = this.ephemeralRuns.get(agentName);
     if (!run) return;
     run.toolCallsCount += count;
-    run.lastActivity = Date.now();
+    run.lastActivity = performance.now();
   }
 
   /**
@@ -14562,7 +14566,7 @@ export class AgentFramework {
     }
     const run = this.ephemeralRuns.get(agentName);
     if (!run) return;
-    run.lastActivity = Date.now();
+    run.lastActivity = performance.now();
     if (outcome.stopReason === 'exhausted') {
       // The caller may log or relay the message, which can echo the whole request.
       const message = boundFailureText(outcome.error ?? 'Unknown error');
@@ -14679,7 +14683,7 @@ export class AgentFramework {
     const run: EphemeralRun = {
       settle: this.createDeferred<AgentSettleResult>(),
       inferenceStarted: false,
-      lastActivity: Date.now(),
+      lastActivity: performance.now(),
       toolCallsCount: 0,
     };
     this.ephemeralRuns.set(agent.name, run);
@@ -14699,23 +14703,17 @@ export class AgentFramework {
     let completionWatchdog: ReturnType<typeof setInterval> | null = null;
     let deadlineWatchdog: ReturnType<typeof setTimeout> | null = null;
 
-    // A task lifetime's wall-clock deadline: the identity must end, however
-    // lively its stream is.
-    // A timer holds at most MAX_TIMER_MS, so a longer deadline waits in
-    // steps, each re-armed until the deadline is due.
+    // A task lifetime's deadline: the identity must end, however lively its
+    // stream is. It is a duration from the start, so it is counted on the
+    // timers (armAfter), in steps no longer than one holds: a wall clock
+    // stepped back doesn't stretch it, nor one stepped forward cut it short.
     const deadline = new Promise<never>((_, reject) => {
       if (lifetime.kind !== 'task' || lifetime.deadlineMs === undefined) return;
       const deadlineMs = lifetime.deadlineMs;
-      const dueAt = Date.now() + deadlineMs;
-      const arm = (): void => {
-        deadlineWatchdog = setTimeout(() => {
-          if (Date.now() < dueAt) return arm();
-          run.endReason = 'deadline';
-          reject(new AgentStoppedError(agent.name, 'deadline', undefined, `${deadlineMs}ms elapsed`));
-        }, Math.max(0, Math.min(dueAt - Date.now(), MAX_TIMER_MS)));
-        deadlineWatchdog.unref?.();
-      };
-      arm();
+      armAfter(deadlineMs, (timer) => { deadlineWatchdog = timer; timer.unref?.(); }, () => {
+        run.endReason = 'deadline';
+        reject(new AgentStoppedError(agent.name, 'deadline', undefined, `${deadlineMs}ms elapsed`));
+      });
     });
     // Whether the completion watchdog ended the run as stalled, for a
     // tool-result batch the run leaves behind (see the finally).
@@ -14740,7 +14738,7 @@ export class AgentFramework {
     const completionIdleTimeout = new Promise<never>((_, reject) => {
       completionWatchdog = setInterval(() => {
         if (!run.inferenceStarted) return;
-        const idle = Date.now() - run.lastActivity;
+        const idle = performance.now() - run.lastActivity;
         if (idle > COMPLETION_IDLE_TIMEOUT_MS) {
           // During a stop() the run ends as a stop, not as a stall.
           stalled = !this.providerAdmissionClosed;

@@ -906,6 +906,31 @@ test('timeoutMs is clamped inside quiesce() — a sub-second value still drains 
   });
 });
 
+test('the drain is a duration: a wall clock stepped forward during it does not cut it short', async () => {
+  const membrane = new GatedMembrane();
+  membrane.pushResponse(createMockResponse([{ type: 'text', text: 'late' }]));
+  await withFramework(membrane, async (framework) => {
+    framework.start();
+    framework.nudgeAgent('agent', 'operator');
+    await waitFor('turn to start', () => membrane.calls.length === 1);
+    const started = performance.now();
+    const quiescing = framework.quiesce({ timeoutMs: 1_000 });
+    // An NTP step of an hour while the drain waits. Counted on the wall clock, the window would be
+    // over at the next look and the turn reported undrained after a few hundred milliseconds.
+    const realNow = Date.now;
+    Date.now = () => realNow() + 3_600_000;
+    try {
+      const status = await quiescing;
+      assert.ok(performance.now() - started >= 900, `the drain ran its window (${Math.round(performance.now() - started)} ms)`);
+      assert.equal(status.drained, false);
+      assert.deepEqual(status.activeTurnAgents, ['agent']);
+    } finally {
+      Date.now = realNow;
+      membrane.open();
+    }
+  });
+});
+
 test('a concurrent resume() supersedes a draining quiesce: no abandon, no stale trace', async () => {
   const membrane = new HangingMembrane();
   await withFramework(membrane, async (framework) => {

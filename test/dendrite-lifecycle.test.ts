@@ -255,6 +255,59 @@ describe('Dendrite lifecycle', () => {
     assert.equal(framework.getAgent('worker-1'), null);
   });
 
+  it("a task deadline is a duration: a wall clock stepped back after the start doesn't stretch it", async () => {
+    const framework = await boot();
+    framework.start();
+    // Two seconds, so the job reaches its gate before the deadline on a loaded machine too; the
+    // step must come after the run starts, or main would compute its due time on the stepped clock.
+    const worker = await startBlocked(
+      framework,
+      'worker-1',
+      'g1',
+      { ...workerSpec('worker-1'), lifetime: { kind: 'task', deadlineMs: 2_000 } },
+    );
+    // A first NTP sync steps the clock back an hour. The deadline is counted on the timers, so the
+    // job still ends at about 2 s; on the wall clock it would be re-armed for the hour.
+    const realNow = Date.now;
+    Date.now = () => realNow() - 3_600_000;
+    try {
+      const settled = await Promise.race([
+        worker.settled.then(() => 'ended' as const),
+        new Promise<'still running'>((resolve) => setTimeout(() => resolve('still running'), 6_000)),
+      ]);
+      assert.equal(settled, 'ended', 'the deadline fired on the timers, not on the stepped clock');
+    } finally { Date.now = realNow; }
+    assert.equal(framework.getAgentRecord('worker-1')?.ended?.reason, 'deadline');
+  });
+
+  it("a task's idle bound is a duration: a wall clock stepped forward past it doesn't fail a live run as stalled", async () => {
+    const framework = await boot();
+    framework.start();
+    membrane.script('worker-2', waitCall('g2'), say('worker-2 done'));
+    const { agent, contextManager } = await framework.createEphemeralAgent(
+      { name: 'worker-2', model: 'test-model', systemPrompt: 'Do the task.', allowedTools: 'all' },
+      { ...workerSpec('worker-2'), lifetime: { kind: 'task', idleTimeoutMs: 2_000 } },
+    );
+    contextManager.addMessage('user', [{ type: 'text', text: 'Go.' }]);
+    const settled = framework.runEphemeralToCompletion(agent, contextManager, { idlePollMs: 50 }).then(
+      () => 'ended' as const,
+      () => 'ended' as const,
+    );
+    await until(() => gates.entered.has('g2'), 'worker-2 to block on g2');
+    // The clock steps forward an hour while the job is in a tool call. The idle bound is counted on the
+    // monotonic clock, so the run goes on; on the wall clock the next poll would end it as stalled.
+    const realNow = Date.now;
+    Date.now = () => realNow() + 3_600_000;
+    try {
+      const outcome = await Promise.race([
+        settled,
+        new Promise<'still running'>((resolve) => setTimeout(() => resolve('still running'), 500)),
+      ]);
+      assert.equal(outcome, 'still running', 'a stepped clock is not silence');
+    } finally { Date.now = realNow; }
+    assert.equal(framework.getAgentRecord('worker-2')?.ended, undefined);
+  });
+
   it('a task deadline past the longest timer waits it out rather than ending the job at once', async () => {
     const framework = await boot();
     framework.start();
