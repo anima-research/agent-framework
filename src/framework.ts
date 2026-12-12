@@ -5713,7 +5713,7 @@ export class AgentFramework {
       throw new Error(
         'agent-framework needs @animalabs/context-manager with ContextManager.presentRows and ContextManager.noteThinkingDropped: ' +
           "a context-manager that keeps a window index per agent and can be told which stored replies' thinking the provider dropped. " +
-          'Install @animalabs/context-manager ^0.29.0, which this package declares (0.23.x and 0.24.x have no window index, and 0.25.0 has no noteThinkingDropped)',
+          'Install @animalabs/context-manager ^0.29.0 || ^0.30.0, which this package declares (0.23.x and 0.24.x have no window index, and 0.25.0 has no noteThinkingDropped)',
       );
     }
 
@@ -31238,18 +31238,20 @@ export class AgentFramework {
             const endPublished = publishedFrom(liveProseRouting || firstRoundRead === undefined ? finalRead : firstRoundRead);
             const durationMs = Date.now() - startTime;
             let response = event.response;
-            const guardCategory = (response.raw?.response as {
-              stop_details?: { category?: string };
-            } | undefined)?.stop_details?.category ?? 'unknown';
+            // stop_details lives on the raw PROVIDER response.
+            const stopDetails = (response.raw?.response as {
+              stop_details?: { category?: string | null; explanation?: string };
+            } | undefined)?.stop_details;
+            const providerCategory = stopDetails?.category;
+            const category = providerCategory ?? 'unknown';
             // A staged batch the strategy omitted from the request cannot
             // have caused this refusal: settle it and fall through to the
             // ordinary refusal handling (rewind/reaction) below.
-            if (response.stopReason === 'refusal') agent.toolResultGuard.settleUnsubmitted(guardCategory);
+            if (response.stopReason === 'refusal') agent.toolResultGuard.settleUnsubmitted(category);
             const guardRefusal = response.stopReason === 'refusal'
               && (agent.toolResultGuard.hasSubmittedPending || agent.toolResultGuard.recovering);
             if (guardRefusal) {
               discardGuardHeld();
-              const category = guardCategory;
               const withheld = agent.toolResultGuard.withhold(category);
               // Nothing from the abandoned physical attempt is published or
               // persisted as assistant speech, including a terminal refusal
@@ -31262,7 +31264,7 @@ export class AgentFramework {
                 // for the count, the log entry and the refusal note.
                 const abandoned: DetailedUsage | undefined = response.details?.usage ?? latestUsage ?? response.usage;
                 const tokenUsage = tokenUsageOf(abandoned);
-                this.noteRefusal(agent.name, category, tokenUsage);
+                this.noteRefusal(agent.name, providerCategory, tokenUsage);
                 countUsage(abandoned);
                 logStream({
                   success: false, error: 'Tool output withheld by the guard', errorWords: 'Tool output withheld by the guard',
@@ -31778,18 +31780,12 @@ export class AgentFramework {
             // refusal category from stop_details, unless a host has taken
             // ownership through getMainRefusalBridge().
             if (response.stopReason === 'refusal') {
-              // stop_details lives on the raw PROVIDER response
-              // (response.raw is RawAccess = { request, response, headers }).
-              const stopDetails = (response.raw?.response as {
-                stop_details?: { category?: string; explanation?: string };
-              } | undefined)?.stop_details;
-              const category = stopDetails?.category ?? 'unknown';
               console.error(
                 `[inference-refusal] agent=${agent.name} category=${category}` +
                   (stopDetails?.explanation ? ` explanation=${stopDetails.explanation}` : ''),
               );
 
-              this.noteRefusal(agent.name, category, tokenUsage);
+              this.noteRefusal(agent.name, providerCategory, tokenUsage);
 
               // Rewind: excise the turn that fed the refusal, drop a
               // metadata-only marker, and retry — keeping the agent on its own
@@ -37691,9 +37687,10 @@ export class AgentFramework {
    */
   private noteRefusal(
     agentName: string,
-    category: string,
+    providerCategory: string | null | undefined,
     tokens?: { input: number; output: number },
   ): number {
+    const category = providerCategory ?? 'unknown';
     const stats = this.refusalStats.get(agentName)
       ?? { total: 0, byCategory: {}, lastAt: 0, lastCategory: '' };
     stats.total += 1;
@@ -37720,7 +37717,7 @@ export class AgentFramework {
         'refusal',
         agentName,
         `refusal streak ${streak}, category=${category}`,
-        { skipLog: true, data: { category, streak } },
+        { skipLog: true, data: providerCategory == null ? { streak } : { category: providerCategory, streak } },
       );
     }
     return streak;
@@ -42664,7 +42661,8 @@ export class AgentFramework {
   private remarkKeptWrites(): void {
     const coordinator = this.tuneOutCoordinator;
     if (!coordinator) return;
-    const marked = [...this.surgeryHeldWrites, ...[...this.heldForRecovery.values()].flat()].filter((write) => {
+    const marked = [...this.surgeryHeldWrites, ...[...this.heldForRecovery.values()].flat()].filter((write): write is SurgeryHeldWrite => {
+      if ('mutation' in write) return false;
       const metadata = write.metadata as { tuneOut?: unknown; serverId?: unknown; channelId?: unknown } | undefined;
       return !!metadata?.tuneOut && typeof metadata.serverId === 'string' && typeof metadata.channelId === 'string';
     });
