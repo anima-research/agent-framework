@@ -38,7 +38,8 @@ test('the typing cap still ends the loop: five minutes on the monotonic clock, a
     t.mock.timers.tick(8_000);
     assert.strictEqual(m.typingLoops.has('agent'), false, 'the cap ended the loop');
   } finally {
-    performance.now = realNow;
+    // The assignment above left an own property; deleting it uncovers the prototype's now again.
+    delete (performance as { now?: typeof performance.now }).now;
     m.stopTypingLoop('agent');
     t.mock.timers.reset();
   }

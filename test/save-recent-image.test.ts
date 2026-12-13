@@ -1855,7 +1855,12 @@ describe('save_recent_image provenance (issue #104)', () => {
         .awaitSiblingToolCalls(agent, { id: 'call_save', name: 'save_recent_image' });
       await new Promise((r) => setTimeout(r, 50));
       mono = 120_001;
-      await assert.rejects(expiring, /still pending after 120s/);
+      // Bounded: a barrier that never expires would otherwise hold this await, and the stop in finally, until
+      // the file's timeout.
+      let caught: unknown;
+      expiring.catch((e) => { caught = e; });
+      await until(() => caught !== undefined, 'the barrier to expire on the held clock');
+      assert.match(String(caught), /still pending after 120s/);
     } finally {
       Date.now = realNow;
       await h.framework.stop();
