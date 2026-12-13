@@ -152,3 +152,72 @@ test('watchdog does NOT kill a healthy (heartbeating) process', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** A preload the worker inherits through execArgv: it steps the worker's own
+ *  Date.now by WD_STEP_MS a moment after the worker starts, and leaves the main
+ *  thread's clock alone. What a wall-clock step between the two threads looks
+ *  like to the watchdog (#1090). */
+function workerClockStep(dir: string): string {
+  const preload = join(dir, 'worker-clock-step.cjs');
+  writeFileSync(
+    preload,
+    `
+    const { isMainThread } = require('node:worker_threads');
+    const step = Number(process.env.WD_STEP_MS);
+    if (!isMainThread) setTimeout(() => { const real = Date.now; Date.now = () => real() + step; }, 150);
+    `,
+  );
+  return preload;
+}
+
+function runWithWorkerClockStep(dir: string, stepMs: number, script: string): Promise<{ code: number | null; signal: string | null; gaveUp: boolean; elapsedMs: number }> {
+  return new Promise((resolve) => {
+    const started = performance.now();
+    const child = spawn(process.execPath, ['--require', workerClockStep(dir), script], { stdio: 'ignore', env: { ...process.env, WD_STEP_MS: String(stepMs) } });
+    let gaveUp = false;
+    const giveUp = setTimeout(() => { gaveUp = true; child.kill('SIGKILL'); }, LONGER_THAN_ANY_START_MS);
+    child.on('exit', (code, signal) => { clearTimeout(giveUp); resolve({ code, signal, gaveUp, elapsedMs: performance.now() - started }); });
+  });
+}
+
+test("a step of the worker's wall clock forward past the threshold doesn't kill a healthy process (#1090)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wd-step-fwd-'));
+  const script = join(dir, 'healthy.mjs');
+  writeFileSync(
+    script,
+    `
+    import { LivenessWatchdog } from ${JSON.stringify(WATCHDOG)};
+    new LivenessWatchdog({ enabled: true, thresholdMs: 400, heartbeatMs: 100, action: 'exit' }).start();
+    setTimeout(() => process.exit(0), ${HEALTHY_WINDOW_MS});
+    `,
+  );
+  try {
+    const { code, signal, gaveUp } = await runWithWorkerClockStep(dir, 60_000, script);
+    assert.ok(!gaveUp, `the healthy child hadn't ended by ${LONGER_THAN_ANY_START_MS} ms, so the test ended it`);
+    assert.strictEqual(signal, null, `a healthy process whose watchdog worker saw its clock jump forward a minute was signalled: ${signal}`);
+    assert.strictEqual(code, 0, `healthy process should exit cleanly; it exited ${code}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a step of the worker's wall clock back past the threshold doesn't hide a wedge (#1090)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wd-step-back-'));
+  const script = join(dir, 'wedged.mjs');
+  writeFileSync(
+    script,
+    `
+    import { LivenessWatchdog } from ${JSON.stringify(WATCHDOG)};
+    new LivenessWatchdog({ enabled: true, thresholdMs: 400, heartbeatMs: 100, action: 'exit' }).start();
+    setTimeout(() => { const end = performance.now() + ${NEVER_FIRES_IN_A_TEST_MS}; while (performance.now() < end) {} }, 300);
+    `,
+  );
+  try {
+    const { signal, gaveUp, elapsedMs } = await runWithWorkerClockStep(dir, -60_000, script);
+    assert.ok(!gaveUp, gaveUpMessage);
+    assert.strictEqual(signal, 'SIGKILL', `expected SIGKILL, got ${signal}`);
+    assert.ok(elapsedMs < 10_000, `the wedge was detected ${Math.round(elapsedMs)} ms in: a clock stepped back a minute hid it`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

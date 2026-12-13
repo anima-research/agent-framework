@@ -20,8 +20,19 @@ interface Data {
 }
 const { sab, thresholdMs, checkMs, action, reportPath } = workerData as Data;
 
-const hb = new Float64Array(sab, 0, 1);
+const beats = new Int32Array(sab, 0, 1);
 const phaseBuf = new Uint8Array(sab, 16, 48);
+// The count this thread last saw, and its own monotonic time when it changed.
+// The silence is measured here, on this thread's clock, from a count the main
+// thread bumps: no clock crosses the thread boundary. A Date.now() stamped on
+// the main thread and compared with Date.now() here read a wall-clock step
+// between the two as silence (a step forward of thresholdMs at a fresh VM's
+// first NTP sync killed a healthy process; a step back hid a wedge for that
+// long), and performance.now() can't be shared, since each thread has its own
+// timeOrigin (#1090). The main thread beats once before it starts this
+// worker, so the count is already past 0 here.
+let seen = Atomics.load(beats, 0);
+let seenAt = performance.now();
 const dec = new TextDecoder();
 
 function currentPhase(): string {
@@ -29,9 +40,13 @@ function currentPhase(): string {
 }
 
 function check(): void {
-  const last = hb[0];
-  const age = Date.now() - last;
-  if (last > 0 && age > thresholdMs) {
+  const count = Atomics.load(beats, 0);
+  if (count !== seen) {
+    seen = count;
+    seenAt = performance.now();
+  }
+  const age = performance.now() - seenAt;
+  if (seen !== 0 && age > thresholdMs) {
     const phase = currentPhase();
     const report = {
       ts: new Date().toISOString(),
