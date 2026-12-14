@@ -23,6 +23,7 @@
 //   no-server-info       server/discover gives no serverInfo (name raw-fixture, version 1 otherwise)
 //   server-info-later    the second launch gives version 2, and later launches give no serverInfo
 //   server-info-text     the name holds a line break, and the version quotes $API_TOKEN
+//   hang-tools-list      tools/list is never answered
 // Tools: op (outputSchema {value: integer}, answers with a string: invalid
 // structured content), plain (text), separators (text holding U+2028 and
 // U+2029), err (a JSON-RPC error), touch (announces
@@ -127,6 +128,7 @@ lines.on('line', (line) => {
         params: { notifications: { toolsListChanged: true }, _meta: { [SUB]: m.id } },
       });
     case 'tools/list':
+      if (flags.has('hang-tools-list')) return;
       // 2026-07-28 list results carry cache hints.
       return result(m.id, {
         ttlMs: 60000,

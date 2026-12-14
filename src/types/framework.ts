@@ -445,12 +445,18 @@ export interface FrameworkConfig {
   mcplServers?: McplServerConfig[];
 
   /**
-   * How long create() waits for the startup MCPL connects and their first
-   * tools/list, in milliseconds (default 10000). The servers connect, and
-   * are listed, concurrently; one still connecting or listing at the
-   * deadline goes on in the background and is opened and listed when it
-   * settles, so a server that hangs never holds up the host's start.
-   * `Infinity` waits for every server, as before.
+   * How long create() waits for the startup MCPL connects, in milliseconds.
+   * Unset or `Infinity` (the default): each connect, and then the first
+   * tools/list, is waited for in turn, however long they take.
+   *
+   * With a number, the connects run at once and are waited for at most this
+   * long. One still under way goes on in the background (listMcplServers
+   * says `connecting`), and is opened and listed when it settles. The first
+   * tools/list then asks every server at once and publishes what has
+   * answered by the same deadline, or 5 s after the connects if that is
+   * later, so create() can take up to about this long plus 10 s. A late
+   * answer's tools are offered when it comes. A value of 2^31 ms or more
+   * waits for every server; a negative or non-numeric one is refused.
    */
   mcplStartupWaitMs?: number;
 
