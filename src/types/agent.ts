@@ -49,15 +49,10 @@ export interface AgentConfig {
   systemPrompt: string;
 
   /**
-   * Serve this agent's own compressor its current system prompt (the
-   * prompt with its system-position injections, as the agent's requests
-   * carry it), so its summaries are written in the agent's voice. Before
-   * each request the framework replaces the context manager's prompt with
-   * it, and clears it when there is none; a preview leaves it alone. Needs a
-   * context manager with `replaceSystemPrompt` (a context-manager release
-   * after 0.30); with an older one the setting does nothing, and the agent
-   * says so once. Off
-   * by default: the compressor's requests keep their shape.
+   * Before each request, replace the context manager's system prompt with
+   * this agent's current one (injections included), so its compressor writes
+   * in the agent's voice. Needs context-manager's `replaceSystemPrompt`;
+   * without it the agent warns once and does nothing. Off by default.
    */
   compressionSystemPrompt?: boolean;
 

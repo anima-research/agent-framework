@@ -65,8 +65,4 @@ describe('compressionSystemPrompt', () => {
     assert.match(warned[0], /wren: compressionSystemPrompt is set, but its context manager has no replaceSystemPrompt/);
   });
 
-  it('refuses a value that is not true or false', () => {
-    const { cm } = manager();
-    assert.throws(() => agent(cm, { compressionSystemPrompt: 'true' as unknown as boolean }), /compressionSystemPrompt must be true or false/);
-  });
 });

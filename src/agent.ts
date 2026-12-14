@@ -520,7 +520,6 @@ export class Agent {
   /** Told when that changes (the framework records it beside the persisted budget). */
   private compiledBudgetListener?: (budget: number, fit: boolean) => boolean;
   private contextManager: ContextManager;
-  /** AgentConfig.compressionSystemPrompt (serveCompressionSystemPrompt). */
   private readonly compressionSystemPrompt: boolean;
   private compressionSystemPromptUnsupported = false;
   private membrane: Membrane;
@@ -572,8 +571,7 @@ export class Agent {
     this.contextManager = contextManager;
     this.membrane = membrane;
     this.compressionSystemPrompt = config.compressionSystemPrompt === true;
-    // Before any compression the manager runs on its own (a first
-    // activation's, or maintenance's).
+    // For compressions the manager runs before the first request.
     this.serveCompressionSystemPrompt([]);
     const hot = this.getHotContextSettings();
     this.configuredTailTokens = hot?.tailTokens;
@@ -2834,20 +2832,7 @@ export class Agent {
     this.ownRowSink?.(ids);
   }
 
-  /**
-   * Build the effective system prompt, appending any system-position
-   * injections, their blocks joined by line breaks. The system prompt is
-   * text, so a block of another type, such as an image a server or module
-   * injected there, can't go in it: a line in its place says so. The hook
-   * orchestrator tells a server's operator once per server and namespace,
-   * and the module registry tells a module's once per module and namespace.
-   */
-  /**
-   * AgentConfig.compressionSystemPrompt: the prompt the agent's requests
-   * carry with these injections, for its context manager's compression
-   * calls. Called before a compile with the injections it is given, so the
-   * compressions it runs read them, and after it with those it rendered.
-   */
+  /** Serve the context manager's compressor the prompt a request with these injections carries (AgentConfig.compressionSystemPrompt). */
   private serveCompressionSystemPrompt(systemInjections: ContentBlock[]): void {
     if (!this.compressionSystemPrompt) return;
     const cm = this.contextManager as unknown as { replaceSystemPrompt?: (text: string | undefined) => void };
@@ -2861,6 +2846,14 @@ export class Agent {
     cm.replaceSystemPrompt(this.buildSystemPrompt(systemInjections));
   }
 
+  /**
+   * Build the effective system prompt, appending any system-position
+   * injections, their blocks joined by line breaks. The system prompt is
+   * text, so a block of another type, such as an image a server or module
+   * injected there, can't go in it: a line in its place says so. The hook
+   * orchestrator tells a server's operator once per server and namespace,
+   * and the module registry tells a module's once per module and namespace.
+   */
   private buildSystemPrompt(systemInjections: ContentBlock[]): string {
     if (systemInjections.length === 0) {
       return this.systemPrompt;
