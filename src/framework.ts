@@ -36772,6 +36772,10 @@ export class AgentFramework {
    * covered, so its wake stays: its turn presents the row. Any doubt keeps
    * the wake, such as a store that can't be read.
    */
+  private rowDone(agent: Agent, readsRow: string, to: PublishDestination | undefined): boolean {
+    return this.rowDoneReason(agent, readsRow, to) !== false;
+  }
+
   private rowDoneReason(agent: Agent, readsRow: string, to: PublishDestination | undefined): RowDone {
     try {
       const cm = agent.getContextManager();
