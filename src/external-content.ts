@@ -1,40 +1,8 @@
 /**
- * External content marking (FrameworkConfig.externalContent).
- *
- * A host names the MCPL servers whose inbound traffic is outside content:
- * text a third party wrote, which the agent should read as quoted material
- * rather than as its host or operator speaking. Each such channel message or
- * push body is stored wrapped in a block with a fresh random nonce per
- * message:
- *
- *   <<external src="chat:#general" from="name(id)" signed="no" n="7f3a9c1e">>
- *   ...body...
- *   <</external n="7f3a9c1e">>
- *
- * The attributes come from host-side facts only (the server id, the channel,
- * the author the server reported), never from the body. Inside the block a
- * marker (`<<external`, `<</external`) loses its `<<`, and a line matching the
- * host's `hostLinePattern` gets a leading `\`, so a body can't close its own
- * block or open like one of the host's own lines. The author line the
- * framework writes in front of a channel message is inside the block, so it
- * is escaped too. The framework's own notice openings are already marked in
- * supplied text (supplied-text.ts).
- *
- * Marking happens where a body is stored, after admission: the wake gate,
- * the coalescer and a body's digest read the body as the server sent it.
- *
- * Optional limits ride the same door. `cap`: a body over `maxChars` arrives
- * as its first `previewChars` and the path of the full text in the agent's
- * workspace. `flood`: past `maxMessages` messages or `maxChars` characters
- * from one sender within `windowMs`, a message is kept in a workspace file
- * instead; the first of a run is stored as one short line that doesn't wake
- * the agent, the rest store nothing, and the sender's next message that gets
- * through says how many were held. A message addressed to the agent (a
- * mention, a reply, a DM) is never held. Flood counts are kept in memory: a
- * restart starts them over.
- *
- * This is marking, not a sandbox: it tells the model where outside text
- * starts and ends; it doesn't stop a model from following what's inside.
+ * External content marking (FrameworkConfig.externalContent): bodies from the
+ * host's named sources are stored in a per-message nonce block with host-side
+ * attributes, escaped so they can't close it or open like a host line.
+ * Marking, not a sandbox.
  */
 import { randomBytes, createHash } from 'node:crypto';
 import type { ContentBlock } from '@animalabs/membrane';
@@ -71,12 +39,8 @@ export interface ExternalContentConfig {
   /** Results of model-issued tool calls on these server ids get the size cap (`cap`'s, or its defaults); a script's
    *  calls don't. The framework's own `toolResultInlineMaxChars` still applies after it. */
   capToolResults?: string[];
-  /**
-   * Results of tools on these server ids (a browser, a web fetch, a chat server's history tool) are marked
-   * external too, as `src="server:tool" signed="no"`, error results included: the agent asked for them, but a
-   * third party wrote what they bring back. The result is marked as the model reads it; `structuredContent` a
-   * script receives passes as it is.
-   */
+  /** Results of tools on these server ids are marked too, as `src="server:tool" signed="no"`, errors included;
+   *  `structuredContent` a script receives passes as it is. */
   toolServers?: string[];
 }
 

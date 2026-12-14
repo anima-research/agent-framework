@@ -666,9 +666,7 @@ externalContent: {
 }
 ```
 
-Each body from a source (a channel message, a push, a server's render of a
-coalesced subject, an item of `channel_open`'s backscroll, a
-`context/beforeInference` injection) is stored as:
+Each body from a source is stored as:
 
 ```
 <<external src="chat:#general" from="name(id)" signed="no" n="7f3a9c1e">>
@@ -676,34 +674,13 @@ eve: ...body...
 <</external n="7f3a9c1e">>
 ```
 
-The nonce is fresh per message; the attributes come from the host's own facts
-(server id, channel, the author the server reported), kept to one line and
-quoted so they can't break it. Inside the block `<<external` / `<</external`
-lose their `<<`, and a line that opens like `hostLinePattern` (past any
-invisible characters) gets a leading `\`. The author line the framework writes
-in front of a channel message is inside the block. Marking happens where the
-body is stored: the wake filter, the wake gate's rules, the coalescer and the
-body's digest read it as the server sent it.
-
-`sources` doesn't mark a server's tool results: a chat server's own history
-tools (`fetch_history`, `get_channel_history`) bring back the same strangers'
-text, so list such a server in `toolServers` too. A `toolServers` result is
-marked as the model reads it, `src="<server>:<tool>" signed="no"`, error
-results included; the `structuredContent` a script receives passes as it is.
-
-A capped body's full text, and a sender's held messages, are saved under
-`<first writable workspace mount>/external/`, where the agent's workspace
-tools open them; with no such mount the preview says the rest couldn't be
-saved. `capToolResults` caps a model-issued call's result before the
-framework's own `toolResultInlineMaxChars` (default 24,000) does; a script's
-calls aren't capped by it. In a flood, the first held message of a run is
-stored as one short line that doesn't wake the agent, the rest of the run
-stores nothing, and the sender's next message that gets through says how
-many were held. Only messages let through count toward the window, so the
-hold limits a sender's rate. A message addressed to the agent (a mention, a
-reply, a DM) is never held. Flood counts are in memory and start over at a
-restart. This is marking, not a sandbox: it shows where outside text starts
-and ends, and doesn't stop a model from following what's inside.
+The nonce is fresh per message and the attributes come from host-side facts.
+Inside the block `<<external` / `<</external` lose their `<<`, and a line that
+opens like `hostLinePattern` gets a leading `\`. The wake gate, the coalescer
+and the body digest read the body as the server sent it. Capped bodies and held
+messages are saved under `<first writable workspace mount>/external/`. A message
+addressed to the agent is never held, and flood counts reset at a restart. This
+is marking, not a sandbox.
 
 #### Tool presence and toolsets (RFC-014)
 

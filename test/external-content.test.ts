@@ -1,10 +1,3 @@
-/**
- * External content marking (FrameworkConfig.externalContent,
- * src/external-content.ts): what the host's named sources bring in is stored
- * in a per-message nonce block with host-side attributes, escaped so it can't
- * close it or open like a host line; optionally capped to a preview plus a
- * workspace file, and held per sender in a flood without waking the agent.
- */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ContentBlock } from '@animalabs/membrane';

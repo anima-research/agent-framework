@@ -21284,9 +21284,7 @@ export class AgentFramework {
     // `user: <text>` with the author nowhere (Weft's rig, 2026-10-13). A
     // server that renders the name into the text itself is left as is.
     const presented = presentAuthor({ participant: 'user', content: event.content, metadata }).content;
-    // From a host-named source, stored marked as external, the author line
-    // inside the block (FrameworkConfig.externalContent). A coalesced
-    // subject is one row however many messages it folds: no flood count.
+    // The author line goes inside the block. A coalesced subject is one row, so no flood count.
     const external = this.externalContent
       ? this.externalContent.admit({
         serverId: event.serverId,
@@ -23380,8 +23378,7 @@ export class AgentFramework {
     // origin carried. (A visibly-empty push is refused at admission; the
     // silent-heartbeat marker stores nothing, so its metadata is never kept.)
     metadata.sourceBodyDigest = sourceBodyDigest(event.content);
-    // From a host-named source, stored marked as external
-    // (FrameworkConfig.externalContent); the gate reads the body as sent.
+    // The gate reads the body as sent, unmarked.
     const pushOrigin = (event.origin ?? {}) as Record<string, unknown>;
     const author = (pushOrigin.author ?? {}) as { id?: unknown; name?: unknown };
     const named = (v: unknown) => ((typeof v === 'string' || typeof v === 'number') && v !== '' ? String(v) : undefined);
@@ -42436,13 +42433,8 @@ export class AgentFramework {
   /** Pending writes of externalContent's files, by path, so a rewrite never lands before the one it replaces. */
   private readonly externalWrites = new Map<string, Promise<void>>();
 
-  /**
-   * Save a text externalContent took out of context (a capped body's full
-   * text, a sender's held messages) under `<first writable mount>/external/`,
-   * where the agent's workspace tools can open it. Returns that path at once;
-   * the write goes on in the background, and a failure is logged. Null when
-   * there is no mount to keep it in.
-   */
+  /** Save a text externalContent took out of context under `<first writable mount>/external/`; returns the path
+   *  at once (the write is in the background) or null with no mount. */
   private saveExternalText(name: string, text: string): string | null {
     const workspace = this.getWorkspaceModule();
     const mount = workspace ? this.firstWritableMountName(workspace) : null;

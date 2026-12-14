@@ -214,15 +214,7 @@ export interface FrameworkConfig {
     locus?: 'delivery' | 'latest-inbound';
   };
 
-  /**
-   * Mark what the named MCPL servers bring in as outside content: their
-   * channel messages, pushes, `channel_open` backscroll and context
-   * injections (`sources`), and the tool results of `toolServers`. Optional
-   * size cap (`cap`, `capToolResults`), with full texts saved in the agent's
-   * workspace, and a per-sender flood hold (`flood`) that never holds a
-   * message addressed to the agent (external-content.ts). Off when absent:
-   * everything reaches the agent as the server sent it.
-   */
+  /** Mark what the named MCPL servers bring in as external content (external-content.ts). Off when absent. */
   externalContent?: ExternalContentConfig;
 
   /**
