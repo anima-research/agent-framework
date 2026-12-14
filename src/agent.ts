@@ -1443,7 +1443,8 @@ export class Agent {
    * draft resend, or a send tool whose channel the framework records), on
    * the branch it was taken on. A wake that carries a channel, unless it's
    * marked ambient (InferenceRequest.ambient), keeps its turn unless the
-   * agent spoke there after reading the row the wake is for. It
+   * agent spoke there after reading the row the wake is for, or ended a turn
+   * that would have spoken there by skip_reply (declinedThrough). It
    * lives as long as this Agent: an agent made again starts it empty, and
    * such a wake then stays.
    */
@@ -1471,37 +1472,43 @@ export class Agent {
   }
 
   /**
-   * The newest consumed watermark the agent had read when a turn of its
-   * ended by skip_reply: its deliberate choice to answer nothing it had
-   * read, wherever it came from. A wake for a row it covers has been
-   * answered as a publish would answer it, and starts no turn.
+   * Per destination (by its key), the newest answered watermark of a turn
+   * that the agent ended by calling skip_reply while that destination was
+   * where the turn's speech went: its choice not to reply there to what it
+   * had read. A wake for a row in that channel that the mark covers has
+   * been answered as a publish there would answer it (publishedThrough).
+   * One in another channel keeps its wake: declining the turn's own
+   * conversation answers nothing it glimpsed elsewhere.
    */
-  private declinedThrough: ReadMark | null = null;
+  private declinedThrough = new Map<string, ReadMark>();
 
-  /** A turn ended by skip_reply, having read through `readThrough`. A later
-   *  mark on the same branch replaces an earlier one, as notePublished's. */
-  noteDeclined(readThrough: ReadMark | null): void {
+  /** A turn whose speech went to `destination` (its key) ended by
+   *  skip_reply, having read through `readThrough`. Replaced as
+   *  notePublished's marks are. */
+  noteDeclined(destination: string, readThrough: ReadMark | null): void {
     if (!readThrough) return;
-    if (this.declinedThrough && markAtOrAfter(this.declinedThrough, readThrough) === true) return;
-    this.declinedThrough = readThrough;
+    const noted = this.declinedThrough.get(destination);
+    if (noted && markAtOrAfter(noted, readThrough) === true) return;
+    this.declinedThrough.set(destination, readThrough);
   }
 
-  /** Whether a turn the agent ended by skip_reply had read `row`, as `cm`
-   *  says. A mark that can't say (one on another branch) says no. */
-  declinedAfterReading(row: MarkedRow, cm: MarkCm): boolean {
-    return !!this.declinedThrough && covers(this.declinedThrough, cm, row) === 'covered';
+  /** Whether a turn whose speech went to `destination` ended by skip_reply
+   *  having read `row`, as `cm` says. A mark that can't say says no. */
+  declinedAfterReading(destination: string, row: MarkedRow, cm: MarkCm): boolean {
+    const noted = this.declinedThrough.get(destination);
+    return !!noted && covers(noted, cm, row) === 'covered';
   }
 
   /**
    * Every read mark this agent holds: its consumed, shown and answered
-   * watermarks and the mark noted for each destination it published into,
-   * each mark once (two of them are often the one mark). A redo on the
+   * watermarks and the mark noted for each destination it published into
+   * or declined in (skip_reply), each mark once (two of them are often the one mark). A redo on the
    * window (AgentFramework.redo) reads which of them covered the rows it
    * puts back, and gives those marks again (replaceReadMarks).
    */
   heldReadMarks(): ReadMark[] {
     const held = new Set<ReadMark>();
-    for (const mark of [this.consumedWatermark, this.shownWatermark, this.answeredWatermark, this.declinedThrough, ...this.publishedThrough.values()]) {
+    for (const mark of [this.consumedWatermark, this.shownWatermark, this.answeredWatermark, ...this.publishedThrough.values(), ...this.declinedThrough.values()]) {
       if (mark) held.add(mark);
     }
     return [...held];
@@ -1524,10 +1531,11 @@ export class Agent {
     }
     this.shownWatermark = swap(this.shownWatermark);
     this.answeredWatermark = swap(this.answeredWatermark);
-    this.declinedThrough = swap(this.declinedThrough);
-    for (const [destination, mark] of this.publishedThrough) {
-      const next = replacements.get(mark);
-      if (next) this.publishedThrough.set(destination, next);
+    for (const marks of [this.publishedThrough, this.declinedThrough]) {
+      for (const [destination, mark] of marks) {
+        const next = replacements.get(mark);
+        if (next) marks.set(destination, next);
+      }
     }
   }
 

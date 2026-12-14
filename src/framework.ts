@@ -237,7 +237,7 @@ import { stampThinkingTokenEstimates } from './thinking-token-stamp.js';
 import { splitThinkingDrops, ThinkingLossIncidents, type PlacedDrop, type StreamThinkingDrops } from './thinking-drops.js';
 import { asNextRequestCarries, roundRows, type RoundRow, type SentRow } from './sent-rows.js';
 import { AgentPresentation, asCompiled, bearingOf, heldFromResidents, suppressedRow, isInjectableMidTurn, observesOwnRows, readerFacts, recordedReaderFacts, type PresentationOccasion, type ReaderFacts } from './presentation.js';
-import { coverTest, covers, readMarkThrough, type MarkedRow, type ReadMark } from './read-marks.js';
+import { coverTest, covers, coversByOrdinal, readMarkThrough, type MarkedRow, type ReadMark } from './read-marks.js';
 import { contentAsStored, nameAsStored } from './text-as-stored.js';
 import { STORED_INJECTION_KEY, STORED_INJECTION_KIND, asStoredRow, hasRenderedContent, isAnotherAgentsInjection, isOwnInjection, isStoredKind, storedInjectionMarkOf, unitHash, type StoredInjectionMark } from './stored-injections.js';
 import { appendAll } from './append-all.js';
@@ -1589,6 +1589,18 @@ const SCRIPT_VIEW_CLAIMS = new WeakMap<object, { claims: ResultClaims } | { erro
  * disturbs an open turn's. A queued delivery keeps the object of the turn
  * that queued it.
  */
+/** Why a wake's row has nothing left for the agent to do (AgentFramework.rowDone), or false. */
+type RowDone = false | 'gone' | 'read' | 'spoke' | 'declined';
+
+/** Each reason a wake was dropped, as the scheduler's line names it. */
+const ROW_DONE_SHOWN: Record<Exclude<RowDone, false> | 'withdrawn', string> = {
+  read: 'rows an answered request carried that asked for no reply',
+  spoke: 'rows an answered request carried that it spoke after in the channel a reply was owed in',
+  declined: 'rows an answered request carried in the channel of a turn it then ended with skip_reply',
+  gone: 'rows removed from the store or left on another branch',
+  withdrawn: 'writes withdrawn',
+};
+
 interface TurnRouting {
   /**
    * The turn's id, numbered when its routing is made, so every stream of the
@@ -20618,10 +20630,17 @@ export class AgentFramework {
             // The stream goes on, so the turn hasn't ended: nothing of the
             // end below runs.
           } else if (shouldEndTurn) {
-            // A skip_reply that ended the turn answers every row the turn
-            // had read (Agent.noteDeclined).
-            if (currentState.toolResults.some((tc) => bareToolName(tc.name) === 'skip_reply' && tc.result.endTurn)) {
-              agent.noteDeclined(agent.getAnsweredWatermark());
+            // A direct skip_reply call that ended the turn answers, in the
+            // channel the turn's speech went to, the rows it had read
+            // (Agent.noteDeclined). A legacy-mode mark isn't noted: one a
+            // due clock row moved to the store's head covers what the model
+            // never saw.
+            const declinedIn = this.turnRouting.get(agent.name);
+            const declinedAt = declinedIn?.locus ?? declinedIn?.triggerChannel;
+            const declinedThrough = agent.getAnsweredWatermark();
+            if (declinedAt && coversByOrdinal(declinedThrough)
+              && currentState.toolResults.some((tc) => bareToolName(tc.name) === 'skip_reply' && tc.result.endTurn)) {
+              agent.noteDeclined(destinationKey(declinedAt), declinedThrough);
             }
             // endTurn: what this boundary stored stays; the stream is
             // cancelled (above), and the agent resets to idle.
@@ -23931,16 +23950,27 @@ export class AgentFramework {
       // arrived, has nothing left to do once a request that carried that row
       // was answered and, if the wake carries a channel and isn't marked
       // ambient (for readsRows, if the row's replyTo names one), the agent
-      // has published there since, or once the row is gone from the store's
-      // current branch: it starts no turn (rowDone). A wake is marked ambient when its
+      // has published there since, or ended a turn whose speech went there
+      // with skip_reply, or once the row is gone from the store's current
+      // branch: it starts no turn (rowDone). A wake is marked ambient when its
       // message's server tagged it chat:ambient, or for a render, every
       // notice the render stands for: such a message asked nothing of the
       // agent, so reading it was all its wake was for, as for a chat:system
       // notice. One with neither tag is judged as addressed.
+      const why = new Set<Exclude<RowDone, false> | 'withdrawn'>();
+      const done = (row: string, to: PublishDestination | undefined): boolean => {
+        const reason = this.rowDoneReason(agent, row, to);
+        if (reason) why.add(reason);
+        return reason !== false;
+      };
       const read = requests.filter((r) => {
         const kept = keptWritesOf(r);
-        if (kept !== undefined) return kept.every((p) => this.withdrawnPlacements.has(p));
-        if (r.readsRows !== undefined) return r.readsRows.every(({ row, replyTo }) => this.rowDone(agent, row, replyTo));
+        if (kept !== undefined) {
+          const withdrawn = kept.every((p) => this.withdrawnPlacements.has(p));
+          if (withdrawn) why.add('withdrawn');
+          return withdrawn;
+        }
+        if (r.readsRows !== undefined) return r.readsRows.every(({ row, replyTo }) => done(row, replyTo));
         if (r.readsRow === undefined) return false;
         // A chat:system notice asks nothing either, ambient or not, and no
         // speech is routed by it, so waiting for one in its channel would
@@ -23948,13 +23978,13 @@ export class AgentFramework {
         // wake names one (a gate's routed wake, whose source is 'gate').
         const to = r.channelId === undefined || r.ambient === true || r.systemNotice === true
           ? undefined : { serverId: r.channelServerId ?? r.source, channelId: r.channelId };
-        return this.rowDone(agent, r.readsRow, to);
+        return done(r.readsRow, to);
       });
       if (read.length > 0) {
         const left = requests.filter((r) => !read.includes(r));
         requests.length = 0;
         appendAll(requests, left);
-        console.error(`[wake] ${agentName}: dropped ${read.length} wake(s) for writes an answered request carried, and that it spoke after in the channel a reply was owed in, where one was, or that were removed or withdrawn` +
+        console.error(`[wake] ${agentName}: dropped ${read.length} wake(s) for ${[...why].map((reason) => ROW_DONE_SHOWN[reason]).join('; ')}` +
           (requests.length === 0 ? '; no turn starts' : ''));
         if (requests.length === 0) {
           this.endPendingPrimary(agentName);
@@ -36739,16 +36769,21 @@ export class AgentFramework {
    * it is gone from the agent's store on its current branch
    * (removed, or left on a branch the agent has switched from, where a turn
    * now would find nothing of it), or once an answered request's consumed
-   * watermark covers it and the agent has spoken where the wake asks
-   * (answeredCovers). A row stored and not yet presented to the agent isn't
+   * watermark covers it and the agent has spoken, or declined with
+   * skip_reply, where the wake asks (answeredCovers). rowDoneReason says
+   * which rule matched. A row stored and not yet presented to the agent isn't
    * covered, so its wake stays: its turn presents the row. Any doubt keeps
    * the wake, such as a store that can't be read.
    */
   private rowDone(agent: Agent, readsRow: string, to: PublishDestination | undefined): boolean {
+    return this.rowDoneReason(agent, readsRow, to) !== false;
+  }
+
+  private rowDoneReason(agent: Agent, readsRow: string, to: PublishDestination | undefined): RowDone {
     try {
       const cm = agent.getContextManager();
       const row = cm.getMessage(readsRow as MessageId);
-      if (!row) return true;
+      if (!row) return 'gone';
       return this.answeredCovers(agent, cm, row, to);
     } catch (error) {
       console.error(`[wake] ${agent.name}: could not read whether row ${readsRow} was read, so its wake stays:`, error);
@@ -36761,14 +36796,18 @@ export class AgentFramework {
    *  covers it, read in the agent's context (covers), and, for a wake that
    *  carries a channel and wasn't marked ambient (`to`, that channel on the
    *  wake's server), the agent has since published there having read the
-   *  row (Agent.publishedAfterReading), or ended a turn by skip_reply having
-   *  read it (Agent.declinedAfterReading): hearing a message isn't answering
+   *  row (Agent.publishedAfterReading), or ended a turn whose speech went
+   *  there by skip_reply having read it (Agent.declinedAfterReading): hearing
+   *  a message isn't answering
    *  it, and the wake's turn is the agent's chance to answer there. A mark
    *  that can't say (none, or one a branch switch or an undo left on another
    *  branch) says no. */
-  private answeredCovers(agent: Agent, cm: ContextManager, row: MarkedRow, to: PublishDestination | undefined): boolean {
+  private answeredCovers(agent: Agent, cm: ContextManager, row: MarkedRow, to: PublishDestination | undefined): RowDone {
     if (covers(agent.getAnsweredWatermark(), cm, row) !== 'covered') return false;
-    return to === undefined || agent.publishedAfterReading(destinationKey(to), row, cm) || agent.declinedAfterReading(row, cm);
+    if (to === undefined) return 'read';
+    const key = destinationKey(to);
+    if (agent.publishedAfterReading(key, row, cm)) return 'spoke';
+    return agent.declinedAfterReading(key, row, cm) ? 'declined' : false;
   }
 
   /**

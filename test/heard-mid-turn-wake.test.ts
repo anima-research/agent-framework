@@ -14,9 +14,11 @@
  * wake then starts no turn of its own once nothing is left for the agent to
  * do: a request that carried the write was answered and, for a wake that
  * carries a channel, unless its message's server marked it ambient, the agent
- * has since published into that channel having read it. Hearing a message
- * isn't answering it, so such a wake whose channel the agent hasn't spoken in
- * since reading still starts its turn.
+ * has since published into that channel having read it, or ended a turn
+ * whose speech went to that channel by calling skip_reply having read it.
+ * Hearing a message isn't answering it, so such a wake whose channel the
+ * agent hasn't spoken in, or declined in, since reading still starts its
+ * turn.
  */
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
@@ -135,6 +137,7 @@ function stubChannelRegistry(
     holdSpeech?: (text: string) => Promise<void> | undefined;
     speech?: 'delivered' | 'undelivered' | 'reported-undelivered';
     speechAttempts?: string[];
+    onSkipReply?: () => void;
   } = {},
 ) {
   const posted: Array<[string, string]> = [];
@@ -160,7 +163,10 @@ function stubChannelRegistry(
       _origin: unknown,
       seen?: { outcome?: unknown },
     ) => {
-      if (name === 'skip_reply') return { success: true, data: { skipped: true }, endTurn: true };
+      if (name === 'skip_reply') {
+        opts.onSkipReply?.();
+        return { success: true, data: { skipped: true }, endTurn: true };
+      }
       if (name !== 'channel_publish') return { success: false, error: `${name} isn't stubbed`, isError: true };
       const destination = { serverId: 'chat', channelId: input.channelId };
       opts.publishes?.push([input.channelId, opts.publish ?? 'delivered']);
@@ -436,14 +442,15 @@ describe('a wake for a write heard mid-turn', () => {
     await framework.stop();
   });
 
-  // skip_reply is the agent's answer of nothing to everything it had read.
-  it('a channel message the turn heard, then a skip_reply that ends the turn, starts no turn of its own', async () => {
+  // skip_reply is the agent's answer of nothing, in the channel its turn
+  // speaks in, to what it had read there.
+  it('a message the turn heard in its own channel, then a skip_reply that ends the turn, starts no turn of its own', async () => {
     const streams = scheduleTurns(membrane, [
       heardThen(createMockResponse([call('k1', 'skip_reply', { reason: 'nothing to add' })], 'tool_use')),
       [createMockResponse([text('now, about room')])],
     ]);
     const framework = await createFramework();
-    const posted = stubChannelRegistry(framework, GENERAL);
+    const posted = stubChannelRegistry(framework, ROOM);
     module.during = () => framework.pushEvent({ ...channelMessage(ROOM, 'm-mid', 'a word in room'), tags: undefined } as unknown as ProcessEvent);
 
     framework.pushEvent(go());
@@ -452,8 +459,53 @@ describe('a wake for a write heard mid-turn', () => {
     assert.ok(heardIn(streams[0]).includes('a word in room'), 'the turn heard the message at its tool boundary');
     assert.equal(membrane.calls.length, 1, 'its wake started no turn: the agent declined it with skip_reply');
     droppedOne();
-    assert.deepEqual(posted, [['checking', GENERAL]]);
+    assert.match(drops[0]!, /in the channel of a turn it then ended with skip_reply/);
+    assert.deepEqual(posted, [['checking', ROOM]]);
     assert.equal(internals(framework).pendingRequests.length, 0);
+    await framework.stop();
+  });
+
+  // Declining the turn's own conversation answers nothing heard elsewhere (R1-1).
+  for (const [how, ending] of [
+    ['ends with skip_reply', [call('k1', 'skip_reply', {})]],
+    ['publishes elsewhere and then ends with skip_reply', [call('p1', 'channel_publish', { channelId: GENERAL, content: 'done over here' }), call('k1', 'skip_reply', {})]],
+  ] as const) {
+    it(`a channel message heard mid-turn in another channel keeps its wake when the turn ${how}`, async () => {
+      scheduleTurns(membrane, [
+        heardThen(createMockResponse([...ending], 'tool_use')),
+        [createMockResponse([text('now, about room')])],
+      ]);
+      const framework = await createFramework();
+      stubChannelRegistry(framework, GENERAL);
+      module.during = () => framework.pushEvent({ ...channelMessage(ROOM, 'm-mid', 'a word in room'), tags: undefined } as unknown as ProcessEvent);
+
+      framework.pushEvent(go());
+      await framework.runUntilIdle();
+
+      assert.equal(membrane.calls.length, 2, "room's wake started its turn");
+      assert.deepEqual(drops, []);
+      await framework.stop();
+    });
+  }
+
+  // The decline is the answered mark of the skip_reply round's request, so a
+  // message stored while that round runs, which no request carried, keeps
+  // its wake.
+  it('a channel message stored while the skip_reply round runs keeps its wake', async () => {
+    scheduleTurns(membrane, [
+      [createMockResponse([call('k1', 'skip_reply', {})], 'tool_use')],
+      [createMockResponse([text('now, about room')])],
+    ]);
+    const framework = await createFramework();
+    stubChannelRegistry(framework, ROOM, {
+      onSkipReply: () => framework.pushEvent({ ...channelMessage(ROOM, 'm-during', 'a word during'), tags: undefined } as unknown as ProcessEvent),
+    });
+
+    framework.pushEvent(go());
+    await framework.runUntilIdle();
+
+    assert.equal(membrane.calls.length, 2, 'no request the agent answered carried it');
+    assert.deepEqual(drops, []);
     await framework.stop();
   });
 
@@ -463,7 +515,7 @@ describe('a wake for a write heard mid-turn', () => {
       [createMockResponse([text('now, about room')])],
     ]);
     const framework = await createFramework();
-    stubChannelRegistry(framework, GENERAL);
+    stubChannelRegistry(framework, ROOM);
 
     framework.pushEvent(go());
     await framework.runUntilIdle();
