@@ -37163,8 +37163,8 @@ export class AgentFramework {
    *  store (the primary's, or the first agent's when none is primary), or
    *  the named agent's, which must be registered: an unknown name, or the
    *  empty one, throws, naming the registered ones, as a write's does. The
-   *  rows come in store order, each marked `held` where it isn't in that
-   *  agent's window (#291: stored and not yet presented to it, or taken out
+   *  rows come in store order (newest first with `reverse`), each marked
+   *  `held` where it isn't in that agent's window (#291: stored and not yet presented to it, or taken out
    *  of it as an undone turn's), and the count is the store's. Where the
    *  framework keeps a module's changes in memory, the rows show them, and
    *  the count leaves out the rows that a kept removal takes. */
@@ -37179,11 +37179,21 @@ export class AgentFramework {
       return { messages: [], totalCount: 0 };
     }
     const cm = agent.getContextManager();
-    const stored = cm.queryMessages(filter);
     const held = this.heldMutationsFor(agent);
-    if (!held) return { ...stored, messages: stored.messages.map((row) => asModuleRow(row, cm)) };
-    const rows = stored.messages.flatMap((row) => this.heldView(row, held) ?? []);
-    return { ...stored, messages: rows.map((row) => asModuleRow(row, cm)), totalCount: stored.totalCount - (stored.messages.length - rows.length) };
+    if (!held) {
+      const stored = cm.queryMessages(filter);
+      return { ...stored, messages: stored.messages.map((row) => asModuleRow(row, cm)) };
+    }
+    // The removals kept in memory leave the rows before `limit` cuts the
+    // page and before the count: the page is the newest (or oldest) `limit`
+    // rows that remain, not the page the store gave less the kept removals.
+    // So the store is asked for every match, in store order, and `reverse`
+    // and `limit` apply after.
+    const { limit, reverse, ...match } = filter;
+    const all = cm.queryMessages(match).messages.flatMap((row) => this.heldView(row, held) ?? []);
+    const ordered = reverse ? all.reverse() : all;
+    const page = limit === undefined ? ordered : ordered.slice(0, Math.max(0, limit));
+    return { messages: page.map((row) => asModuleRow(row, cm)), totalCount: all.length };
   }
 
   /** A module's window lookup (ModuleContext.windowStatusOf, #291): where
