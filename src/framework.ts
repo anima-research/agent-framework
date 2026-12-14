@@ -4682,7 +4682,7 @@ function strategyKeeps(contextManager: ContextManager, metadata: unknown): boole
   }
   if (typeof filter !== 'function') return true;
   try {
-    return (filter as (message: StoredMessage) => boolean)({ metadata } as StoredMessage) !== false;
+    return (filter as (message: Pick<StoredMessage, 'metadata'>) => boolean)({ metadata: metadata as StoredMessage['metadata'] }) !== false;
   } catch {
     return true;
   }

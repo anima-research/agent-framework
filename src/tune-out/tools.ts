@@ -296,8 +296,13 @@ export interface PersistentReaderConfig extends SubconsciousConfigBase {
    * It doesn't change what the reader's arrivals and wakes read: a row it
    * leaves out still arrives. A context-manager that predates a strategy's
    * own viewFilter ignores it.
+   *
+   * The framework asks it with the row's `metadata` alone, as
+   * `residentViewFilter` is, so it must decide on `metadata` (a row's
+   * `participant` or content aren't there for it): a filter that reads
+   * more answers wrongly, not by throwing.
    */
-  viewFilter?: (message: import('@animalabs/context-manager').StoredMessage) => boolean;
+  viewFilter?: (message: Pick<import('@animalabs/context-manager').StoredMessage, 'metadata'>) => boolean;
 }
 
 export interface ForkReaderConfig extends SubconsciousConfigBase {

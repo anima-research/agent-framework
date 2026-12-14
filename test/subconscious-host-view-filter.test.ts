@@ -20,7 +20,7 @@ import { MockMembrane } from './helpers/mock-membrane.js';
 const text = (t: string) => ({ type: 'text', text: t }) as ContentBlock;
 const textsOf = (messages: ReadonlyArray<{ content: ReadonlyArray<{ type: string; text?: string }> }>) =>
   messages.map((m) => m.content.filter((b) => b.type === 'text').map((b) => b.text ?? '').join('')).filter((t) => t !== '');
-const notADream = (message: StoredMessage) => (message.metadata as Record<string, unknown> | undefined)?.kind !== 'dream';
+const notADream = (message: Pick<StoredMessage, 'metadata'>) => (message.metadata as Record<string, unknown> | undefined)?.kind !== 'dream';
 /** Whether the installed context-manager ANDs a strategy's own viewFilter into its view. */
 const seam = (contextManager as Record<string, unknown>).STRATEGY_VIEW_FILTER === true;
 
@@ -31,7 +31,7 @@ afterEach(async () => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-async function boot(viewFilter?: (message: StoredMessage) => boolean) {
+async function boot(viewFilter?: (message: Pick<StoredMessage, 'metadata'>) => boolean) {
   const dir = mkdtempSync(join(tmpdir(), 'subconscious-host-filter-'));
   dirs.push(dir);
   const framework = await AgentFramework.create({

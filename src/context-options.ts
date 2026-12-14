@@ -92,8 +92,8 @@ export function subconsciousContextOptions(options: {
   name?: string;
   reAnchorFraction?: number;
   maxMessageTokens?: number;
-  /** The host's own filter, PersistentReaderConfig.viewFilter: the strategy's own viewFilter. */
-  viewFilter?: (message: StoredMessage) => boolean;
+  /** The host's own filter, PersistentReaderConfig.viewFilter: the strategy's own viewFilter. Decides on `metadata` alone. */
+  viewFilter?: (message: Pick<StoredMessage, 'metadata'>) => boolean;
 }): ContextManagerOpenOptions {
   const name = persistentReaderName(options);
   const strategy = new WindowedPassthroughStrategy({
@@ -102,7 +102,7 @@ export function subconsciousContextOptions(options: {
   });
   // The strategy's own filter (context-manager ANDs it with the manager's
   // below), so the host's rule reads where its residents' strategies read it.
-  if (options.viewFilter) (strategy as { viewFilter?: (message: StoredMessage) => boolean }).viewFilter = options.viewFilter;
+  if (options.viewFilter) (strategy as { viewFilter?: (message: Pick<StoredMessage, 'metadata'>) => boolean }).viewFilter = options.viewFilter;
   return {
     namespace: `subconscious/${options.serves}`,
     isolate: true,
