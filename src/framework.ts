@@ -5432,7 +5432,7 @@ export class AgentFramework {
   // dispatchScriptToolCall that passes no route gets one left false, the
   // reading that withholds more.
   private codeExecution: { settings: IsolateSettings; scripts: AgentScripts } | null = null;
-  private scriptToolWaiters: Map<string, { resolve: (result: ToolResult) => void; route: { toServer: boolean } }> = new Map();
+  private scriptToolWaiters: Map<string, { resolve: (result: ToolResult) => void; route: { toServer: boolean }; script?: ToolCall['script'] }> = new Map();
   /** A script's call being dispatched, by its call id: what its script was
    *  started with, its words' turn and reading. `turnId` is the turn the
    *  script was started in, if one was (callingTurnOf); `readThrough` is the
@@ -33212,7 +33212,10 @@ export class AgentFramework {
   }
 
   private async executeToolCallFrom(given: ToolCall, origin: ChannelToolOrigin): Promise<ToolResult> {
-    const call = asCalled(given);
+    // Only the script bridge names a call's script (ToolCall.script); one a
+    // module or the host passes on doesn't keep it.
+    const { script: _script, ...unscripted } = given;
+    const call = asCalled(unscripted);
     // A programmatic call, off the dispatcher: no RFC-007 call opened, so a
     // denial here is a failure. It's this call's end, so it's traced here.
     const failed = (failure: ToolResult, traced = failure.error ?? ''): ToolResult => {
@@ -34655,6 +34658,7 @@ export class AgentFramework {
           resolve(result);
         },
         route,
+        ...(script ? { script } : {}),
       });
 
       const call = { id: callId, name: toolName, input: args, ...(script ? { script } : {}) };
@@ -37209,6 +37213,11 @@ export class AgentFramework {
    * take. Listeners never get it with the event.
    */
   private emitTrace(event: TraceEventInput, exhausted?: { carried: ReadonlySet<MessageId> }): void {
+    // A script's call names its script on its start, whatever route takes it.
+    if (event.type === 'tool:started') {
+      const script = this.scriptToolWaiters.get(event.callId)?.script;
+      if (script) event = { ...event, script };
+    }
     // Centralized inference-health observability. Every terminal failure path
     // funnels through an `inference:exhausted` trace and every successful model
     // response through `inference:completed`, so intercepting here is the one

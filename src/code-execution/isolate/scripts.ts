@@ -122,7 +122,9 @@ interface Script {
   /** The code it runs. */
   code: string;
   run: ScriptRun;
-  context: { origin?: unknown; startReadThrough?: ReadMark | null; runCallId?: string };
+  context: { origin?: unknown; startReadThrough?: ReadMark | null };
+  /** The id of the code_execution call that started it (ScriptCallContext.script). */
+  runCallId: string | undefined;
   /** The turn its run call was made in, when one was: its agent's turns end it by that. */
   turnId: number | undefined;
   startedAt: number;
@@ -214,8 +216,8 @@ export class AgentScripts {
       context: {
         ...(options.origin === undefined ? {} : { origin: options.origin }),
         ...(options.startReadThrough === undefined ? {} : { startReadThrough: options.startReadThrough }),
-        ...(options.runCallId === undefined ? {} : { runCallId: options.runCallId }),
       },
+      runCallId: options.runCallId,
       turnId: options.watch?.turnId,
       startedAt: Date.now(),
       endedAt: null,
@@ -245,7 +247,7 @@ export class AgentScripts {
           ...(script.watch ? { watch: script.watch } : {}),
           watching: () => script.watch ?? undefined,
           ...(script.turnId !== undefined ? { startTurnId: script.turnId } : {}),
-          script: { id: script.id, ...(script.context.runCallId === undefined ? {} : { runCallId: script.context.runCallId }) },
+          script: { id: script.id, ...(script.runCallId === undefined ? {} : { runCallId: script.runCallId }) },
         }),
       onWake: (payload, n) => this.wake(script, payload, n),
       onEnd: (ending) => this.ended(script, ending),
