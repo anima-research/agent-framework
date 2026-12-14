@@ -916,3 +916,107 @@ test('a frame the host sends over WebSocket carries U+2028 and U+2029 escaped, a
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   }
 });
+
+/** A server whose first tools/call drops the socket unanswered; later calls echo. */
+function startDropFirstCallWsServer(calls: string[]) {
+  const wss = startMockMcplWsServer((ws) => {
+    ws.on('message', (data) => {
+      const msg = JSON.parse(String(data)) as { method?: string; params?: { arguments?: { text?: string } } };
+      if (msg.method !== 'tools/call') return;
+      calls.push(String(msg.params?.arguments?.text));
+      if (calls.length === 1) ws.terminate();
+    });
+  });
+  return wss;
+}
+
+test('resendUnansweredCalls: a call its dropped connection left unanswered is sent again once the host has reconnected', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const calls: string[] = [];
+  const wss = startDropFirstCallWsServer(calls);
+  await waitListening(wss);
+  let conn: McplServerConnection | undefined;
+  try {
+    conn = await McplServerConnection.connect(
+      { id: 'mail', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 50, resendUnansweredCalls: true },
+      HOST_CAPS,
+    );
+    // As the framework does: the planes open once the reconnect's grant is settled.
+    conn.on('reconnect', () => conn!.ready());
+    conn.ready();
+    const result = await withDeadline(conn.sendToolsCall('echo', { text: 'send once' }), 10_000, 'the call to be answered');
+    assert.equal((result.content as Array<{ text?: string }>)[0].text, 'send once');
+    assert.deepEqual(calls, ['send once', 'send once']);
+  } finally {
+    await conn?.close();
+    wss.close();
+  }
+});
+
+test('without resendUnansweredCalls, a call its dropped connection left unanswered fails as unknown', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const calls: string[] = [];
+  const wss = startDropFirstCallWsServer(calls);
+  await waitListening(wss);
+  let conn: McplServerConnection | undefined;
+  try {
+    conn = await McplServerConnection.connect(
+      { id: 'mail', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 50 },
+      HOST_CAPS,
+    );
+    conn.on('reconnect', () => conn!.ready());
+    conn.ready();
+    await assert.rejects(
+      withDeadline(conn.sendToolsCall('echo', { text: 'send once' }), 10_000, 'the call to be rejected'),
+      /closed before it answered, so whether the request took effect is unknown/,
+    );
+    assert.deepEqual(calls, ['send once']);
+  } finally {
+    await conn?.close();
+    wss.close();
+  }
+});
+
+test('resendUnansweredCalls sends nothing again for a connection that does not reconnect', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const calls: string[] = [];
+  const wss = startDropFirstCallWsServer(calls);
+  await waitListening(wss);
+  let conn: McplServerConnection | undefined;
+  try {
+    conn = await McplServerConnection.connect({ id: 'mail', url: wsUrl(wss), resendUnansweredCalls: true }, HOST_CAPS);
+    conn.ready();
+    await assert.rejects(
+      withDeadline(conn.sendToolsCall('echo', { text: 'send once' }), 10_000, 'the call to be rejected'),
+      /closed before it answered/,
+    );
+    assert.deepEqual(calls, ['send once']);
+  } finally {
+    await conn?.close();
+    wss.close();
+  }
+});
+
+test('resendUnansweredCalls: a host close ends the wait for the reconnect, and the call fails as before', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const calls: string[] = [];
+  const wss = startDropFirstCallWsServer(calls);
+  await waitListening(wss);
+  let conn: McplServerConnection | undefined;
+  try {
+    conn = await McplServerConnection.connect(
+      // A reconnect that never comes in time: the host's close must end the wait.
+      { id: 'mail', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 60_000, resendUnansweredCalls: true },
+      HOST_CAPS,
+    );
+    conn.ready();
+    const call = conn.sendToolsCall('echo', { text: 'send once' });
+    const closedAfterDrop = new Promise<void>((resolve) => conn!.once('close', () => resolve()));
+    await withDeadline(closedAfterDrop, 10_000, 'the drop');
+    await conn.close();
+    await assert.rejects(withDeadline(call, 10_000, 'the call to be rejected'), /closed before it answered/);
+    assert.deepEqual(calls, ['send once']);
+  } finally {
+    wss.close();
+  }
+});
