@@ -105,7 +105,8 @@ test('flood: past maxMessages a run of held messages stores one line and wakes n
   now += 600_000;
   const after = admit(msg(), T('later'))!;
   assert.equal(after.wake, true, 'the window slid past');
-  assert.match(all(after.content), new RegExp(`^\\[6 messages from eve\\(9\\) before this one were held, without waking you, because they came too fast; they are at ${path.replace(/[.]/g, '\\.')}\\.\\]\n<<external`));
+  assert.ok(all(after.content).startsWith(
+    `[6 messages from eve(9) before this one were held, without waking you, because they came too fast; they are at ${path}.]\n<<external`), all(after.content));
 });
 
 test('flood: only messages let through count, so a sender who keeps talking gets through at the window\'s rate', () => {
