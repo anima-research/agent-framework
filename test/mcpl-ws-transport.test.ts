@@ -7,7 +7,7 @@ import type { IncomingMessage } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { McplServerConnection, type McplConnectionCloseInfo } from '../src/mcpl/server-connection.js';
-import { buildWebSocketUrl, clientErrorText, isWebSocketTransport, openTransport, setWebSocketKeepaliveForTests } from '../src/mcpl/transport.js';
+import { buildWebSocketUrl, clientErrorText, isWebSocketTransport, openTransport } from '../src/mcpl/transport.js';
 import { noteDialSent, redactServerText, serverConfigProblems } from '../src/mcpl/protocol-family.js';
 import type { McplHostCapabilities } from '../src/mcpl/types.js';
 
@@ -264,17 +264,15 @@ test('reconnect: an unexpected socket drop triggers a background reconnect', asy
   }
 });
 
-test('a link that goes silent without a close is ended by the keepalive, and the host dials again', async (t) => {
+test('a link that goes silent without a close is ended by the keepalive, and the host dials again', async () => {
   // A server whose socket stops reading stays open at the TCP level but
   // answers no ping: what a peer that vanished without a close frame does.
-  setWebSocketKeepaliveForTests({ pingMs: 50, deadMs: 300 });
-  t.after(() => setWebSocketKeepaliveForTests(undefined));
   const sockets: WebSocket[] = [];
   const wss = startMockMcplWsServer((ws) => sockets.push(ws));
   await waitListening(wss);
   try {
     const conn = await McplServerConnection.connect(
-      { id: 'editor', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 100 },
+      { id: 'editor', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 100, keepalive: { pingMs: 50, deadMs: 300 } },
       HOST_CAPS,
     );
     conn.ready();
@@ -286,9 +284,9 @@ test('a link that goes silent without a close is ended by the keepalive, and the
     await new Promise((resolve) => setTimeout(resolve, 600));
     assert.equal(sockets.length, 1);
 
-    (sockets[0] as unknown as { _socket: { pause(): void } })._socket.pause();
+    sockets[0].pause();
     const info = await withDeadline(closed, 5_000, 'the keepalive to end the silent link');
-    assert.match(String(info?.reason), /no answer to keepalive pings/);
+    assert.match(String(info?.reason), /^no answer to \d+ keepalive pings in a row$/);
     await withDeadline(reconnected, 5_000, 'the reconnect');
     assert.equal(sockets.length, 2);
     const result = await conn.sendToolsCall('echo', { text: 'after keepalive' });

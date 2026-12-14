@@ -642,18 +642,9 @@ export function setStdioLineBoundForTests(maxChars: number | undefined): void {
 /** Timeout for the WebSocket to reach OPEN before we give up (ms). */
 const WS_OPEN_TIMEOUT_MS = 15_000;
 
-/** An open WebSocket pings its server this often (ms), and ends the socket
- *  once it has heard nothing from it, no pong and no frame, for the dead
- *  time: a link that died without a close frame otherwise looks open until
- *  the OS gives up on it, and what is sent into it meanwhile is lost. */
-let wsPingMs = 15_000;
-let wsDeadMs = 45_000;
-
-/** @internal */
-export function setWebSocketKeepaliveForTests(times: { pingMs: number; deadMs: number } | undefined): void {
-  wsPingMs = times?.pingMs ?? 15_000;
-  wsDeadMs = times?.deadMs ?? 45_000;
-}
+/** McplServerConfig.keepalive's defaults (ms). */
+export const DEFAULT_WS_PING_MS = 15_000;
+export const DEFAULT_WS_DEAD_MS = 45_000;
 
 /** `work`, or `signal`'s reason once it aborts, whichever comes first. The
  *  listener comes off the signal when `work` settles, so a long-lived signal,
@@ -688,25 +679,35 @@ export class WebSocketTransport extends McplTransport {
     // masked, as a new error with no cause (clientErrorText).
     this.ws.on('error', (err: Error) => this.reportError(new Error(clientErrorText(err, config, dialed))));
 
-    let heard = Date.now();
-    const alive = (): void => { heard = Date.now(); };
-    this.ws.on('pong', alive);
-    this.ws.on('message', alive);
-    const keepalive = setInterval(() => {
+    // Keepalive (McplServerConfig.keepalive): a link that died without a
+    // close frame otherwise looks open until the OS gives up on it. It is
+    // judged by pings sent and not answered, not by time since the server
+    // was last heard: after this process was stalled or suspended, the
+    // answer to the last ping may still wait in the socket's buffer.
+    const pingMs = (config.keepalive || undefined)?.pingMs ?? DEFAULT_WS_PING_MS;
+    const deadMs = (config.keepalive || undefined)?.deadMs ?? DEFAULT_WS_DEAD_MS;
+    let unanswered = 0;
+    const heard = (): void => { unanswered = 0; };
+    this.ws.on('pong', heard);
+    this.ws.on('ping', heard);
+    this.ws.on('message', heard);
+    const keepalive = config.keepalive === false ? undefined : setInterval(() => {
       if (this.closed) { clearInterval(keepalive); return; }
-      const silent = Date.now() - heard;
-      if (silent > wsDeadMs) {
+      // A closing socket is ws's own close timer's to end, with the peer's code.
+      if (this.ws.readyState !== WebSocket.OPEN) return;
+      if (unanswered * pingMs >= deadMs) {
         clearInterval(keepalive);
-        this.markClosed({ code: 1006, reason: `no answer to keepalive pings for ${Math.round(silent / 1000)} s` });
+        this.markClosed({ code: 1006, reason: `no answer to ${unanswered} keepalive pings in a row` });
         this.ws.terminate();
         return;
       }
-      if (this.ws.readyState === WebSocket.OPEN) this.ws.ping();
-    }, wsPingMs);
-    keepalive.unref();
+      unanswered++;
+      this.ws.ping();
+    }, pingMs);
+    keepalive?.unref();
 
     this.ws.on('close', (code: number, reason: Buffer) => {
-      clearInterval(keepalive);
+      if (keepalive) clearInterval(keepalive);
       const text = reason?.toString('utf8');
       this.markClosed(text ? { code, reason: text, reasonFromPeer: true } : { code, reason: 'websocket closed' });
     });

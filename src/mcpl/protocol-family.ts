@@ -764,6 +764,7 @@ export function serverConfigProblems(config: McplServerConfig): string[] {
       );
     }
   }
+  problems.push(...keepaliveProblems(config, binding));
   const timeout = config.requestTimeoutMs;
   if (binding.family === 'modern') {
     if (timeout !== undefined && !(Number.isInteger(timeout) && timeout >= 1 && timeout <= MAX_TIMER_MS)) {
@@ -788,6 +789,24 @@ export function serverConfigProblems(config: McplServerConfig): string[] {
     problems.push(
       `MCP server "${config.id}": requestTimeoutMs must be at most ${MAX_TIMER_MS} (got ${String(timeout)}), or 0 to disable the request timeout; a larger value times every request out at once`,
     );
+  }
+  return problems;
+}
+
+function keepaliveProblems(config: McplServerConfig, binding: ServerBinding): string[] {
+  const keepalive: unknown = config.keepalive;
+  if (keepalive === undefined || keepalive === null || keepalive === false) return [];
+  const id = `MCP server "${config.id}"`;
+  if (binding.transport !== 'websocket') return [`${id}: "keepalive" applies only to a ws(s):// server`];
+  if (typeof keepalive !== 'object' || Array.isArray(keepalive)) {
+    return [`${id}: keepalive must be false or an object with pingMs and deadMs (got ${asText(keepalive)})`];
+  }
+  const problems: string[] = [];
+  for (const key of ['pingMs', 'deadMs'] as const) {
+    const value = (keepalive as Record<string, unknown>)[key];
+    if (value !== undefined && !(Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_TIMER_MS)) {
+      problems.push(`${id}: keepalive.${key} must be an integer from 1 to ${MAX_TIMER_MS} ms (got ${asText(value)})`);
+    }
   }
   return problems;
 }
