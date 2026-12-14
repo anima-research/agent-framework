@@ -293,8 +293,10 @@ export interface PersistentReaderConfig extends SubconsciousConfigBase {
    * same seam a host's strategies for its residents take: a host that keeps
    * some rows out of its residents' conversation (rows it shows in a block of
    * their own, an agent's dreams say) keeps them out of the reader's too.
-   * It doesn't change what the reader's arrivals and wakes read: a row it
-   * leaves out still arrives. A context-manager that doesn't compose a
+   * It changes what the reader's arrivals read too: the reader's agentSees
+   * asks it, so noteArrival, noteSpokenTo and defaultAudience treat a row it
+   * leaves out as one the reader doesn't see (a held row addressed to the
+   * reader gets no audience, say). A context-manager that doesn't compose a
    * strategy's own viewFilter (it exports no `STRATEGY_VIEW_FILTER`) ignores
    * it, and so does the framework: nothing is hidden then.
    *
