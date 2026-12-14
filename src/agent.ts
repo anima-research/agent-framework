@@ -214,6 +214,11 @@ export function assertThinkingBinding(setting: string, value: AgentConfig['think
 export function assertAgentSwitches(config: AgentConfig): void {
   const agent = `Agent "${config.name}"`;
   assertBooleanSetting(
+    `${agent} compressionSystemPrompt`,
+    config.compressionSystemPrompt,
+    'true serves the agent\'s own compressor its current system prompt, and false or leaving it out keeps the compressor\'s requests as they were',
+  );
+  assertBooleanSetting(
     `${agent} promptCaching`,
     config.promptCaching,
     'true or leaving it out marks requests for prompt caching, and false leaves the markers off, for transports that refuse them',
@@ -515,6 +520,9 @@ export class Agent {
   /** Told when that changes (the framework records it beside the persisted budget). */
   private compiledBudgetListener?: (budget: number, fit: boolean) => boolean;
   private contextManager: ContextManager;
+  /** AgentConfig.compressionSystemPrompt (serveCompressionSystemPrompt). */
+  private readonly compressionSystemPrompt: boolean;
+  private compressionSystemPromptUnsupported = false;
   private membrane: Membrane;
 
   constructor(
@@ -563,6 +571,10 @@ export class Agent {
     this.configuredContextBudgetTokens = config.contextBudgetTokens;
     this.contextManager = contextManager;
     this.membrane = membrane;
+    this.compressionSystemPrompt = config.compressionSystemPrompt === true;
+    // Before any compression the manager runs on its own (a first
+    // activation's, or maintenance's).
+    this.serveCompressionSystemPrompt([]);
     const hot = this.getHotContextSettings();
     this.configuredTailTokens = hot?.tailTokens;
     this.configuredTransitionPaceTokens = hot?.transitionPaceTokens;
@@ -2029,11 +2041,15 @@ export class Agent {
       .filter((injection) => injection.position === 'system')
       .flatMap((injection) => injection.content));
     const assemble = async (): Promise<NormalizedRequest> => {
+      this.serveCompressionSystemPrompt((injections ?? [])
+        .filter((injection) => injection.position === 'system')
+        .flatMap((injection) => injection.content));
       const compiled = await this.toolResultGuard.afterAnnotations(
         () => this.compileWithInjections(budget, injections, binding.thinkingBinding ? binding : undefined));
       // What it holds of the stored injections is what the agent last saw.
       this.noteRenderedInjections(compiled);
       const { systemInjections } = compiled;
+      this.serveCompressionSystemPrompt(systemInjections);
       // The framework's own pricing stamp never goes out (thinking-token-stamp.ts);
       // the agent's own turns are then presented under its name (presentOwnTurns).
       const messages = this.presentOwnTurns(this.foreignRoundsAsSent(withoutTokenEstimates(compiled.messages)));
@@ -2208,6 +2224,8 @@ export class Agent {
         })
       : undefined;
     const binding = this.bindingCompileOptions(availableTools, prospectiveSystemInjections);
+    // A preview's injections are hypothetical: they don't reach the compressor.
+    if (!options.dryRun) this.serveCompressionSystemPrompt(prospectiveSystemInjections);
     const compiledResult = await this.compileWithInjections(
       budget,
       injections,
@@ -2221,6 +2239,7 @@ export class Agent {
     );
     let { messages } = compiledResult;
     const { systemInjections } = compiledResult;
+    if (!options.dryRun) this.serveCompressionSystemPrompt(systemInjections);
     // It counts what the compile selected, so a preview's stand-ins
     // (appendedMessages, below) aren't in it.
     const { renderStats } = compiledResult;
@@ -2823,6 +2842,25 @@ export class Agent {
    * orchestrator tells a server's operator once per server and namespace,
    * and the module registry tells a module's once per module and namespace.
    */
+  /**
+   * AgentConfig.compressionSystemPrompt: the prompt the agent's requests
+   * carry with these injections, for its context manager's compression
+   * calls. Called before a compile with the injections it is given, so the
+   * compressions it runs read them, and after it with those it rendered.
+   */
+  private serveCompressionSystemPrompt(systemInjections: ContentBlock[]): void {
+    if (!this.compressionSystemPrompt) return;
+    const cm = this.contextManager as unknown as { replaceSystemPrompt?: (text: string | undefined) => void };
+    if (typeof cm.replaceSystemPrompt !== 'function') {
+      if (!this.compressionSystemPromptUnsupported) {
+        this.compressionSystemPromptUnsupported = true;
+        console.warn(`[agent] ${this.name}: compressionSystemPrompt is set, but its context manager has no replaceSystemPrompt (a context-manager release after 0.30); its compressor's requests are unchanged`);
+      }
+      return;
+    }
+    cm.replaceSystemPrompt(this.buildSystemPrompt(systemInjections));
+  }
+
   private buildSystemPrompt(systemInjections: ContentBlock[]): string {
     if (systemInjections.length === 0) {
       return this.systemPrompt;
