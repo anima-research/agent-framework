@@ -3094,13 +3094,6 @@ function toAuthorSet(spec: AuthorSpec | undefined, field: string): Set<string> |
   return set;
 }
 
-/**
- * Predicate for `author`/`excludeAuthor`, or null when neither is given.
- * A message's identities are its metadata.author name and id when it has
- * one, and otherwise its stored participant, which is what identifies the
- * agent's own turns (and anything else ingested without author metadata). Exact match after
- * normalization, never substring: "ann" must not pull in "joanne".
- */
 /** Both filters, or the one given, or null for neither. */
 function bothFilters(
   a: ((m: StoredMessage) => boolean) | null,
@@ -3111,6 +3104,13 @@ function bothFilters(
   return (m) => a(m) && b(m);
 }
 
+/**
+ * Predicate for `author`/`excludeAuthor`, or null when neither is given.
+ * A message's identities are its metadata.author name and id when it has
+ * one, and otherwise its stored participant, which is what identifies the
+ * agent's own turns (and anything else ingested without author metadata). Exact match after
+ * normalization, never substring: "ann" must not pull in "joanne".
+ */
 function buildAuthorFilter(include: AuthorSpec | undefined, exclude: AuthorSpec | undefined): ((m: StoredMessage) => boolean) | null {
   const inc = toAuthorSet(include, 'author');
   const exc = toAuthorSet(exclude, 'excludeAuthor');

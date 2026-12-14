@@ -609,7 +609,9 @@ export interface ModuleContext {
    * traffic out (a resident), a row a tune-out holds from the residents. A
    * row the agent is shown is one windowStatusOf reads `'in'` and this
    * keeps. It reads the view the agent's context was opened with
-   * (context-options.ts), for the delivery agent, or with `opts.forAgent`
+   * (context-options.ts) and, when context-manager composes one, its
+   * strategy's own viewFilter, asked with the row's metadata alone, for the
+   * delivery agent, or with `opts.forAgent`
    * the named agent, which must be registered, as for windowStatusOf: a name
    * that isn't throws. Optional, as windowStatusOf is, and offered with it.
    */

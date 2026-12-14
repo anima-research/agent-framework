@@ -37228,8 +37228,11 @@ export class AgentFramework {
    * through the agent a shared derivation's view came from): a resident's
    * leaves out held traffic, the other agents' stored context injections
    * and what a suppress rule hid, the subconscious's those injections and
-   * suppressed rows, and an agent opened with no view keeps every row. An agent the registry has no
-   * record of is read through a resident's view, the one that keeps least.
+   * suppressed rows, and an agent opened with no view keeps every row. On top
+   * of it, its strategy's own viewFilter (a host's dreams, say), when
+   * context-manager composes one (strategyKeeps), asked with the row's
+   * metadata alone. An agent the registry has no record of is read through a
+   * resident's view, the one that keeps least.
    */
   private viewKeepsFor(row: StoredMessage, opts?: { forAgent?: string }): boolean {
     const named = opts?.forAgent;
