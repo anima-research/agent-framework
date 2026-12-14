@@ -5952,6 +5952,10 @@ export class AgentFramework {
     framework.presentation = new AgentPresentation({
       liveAgents: () => framework.agents.values(),
       registry: framework.registry,
+      viewKeeps: (name, metadata) => {
+        const agent = framework.agents.get(name);
+        return !agent || strategyKeeps(agent.getContextManager(), metadata);
+      },
       turnAlive: (name) => {
         const agent = framework.agents.get(name);
         return !!agent && framework.logicalTurnAlive(agent);
@@ -20386,11 +20390,13 @@ export class AgentFramework {
           // to one (one stored before audience stamps stays in a window
           // written down from the record; the view still leaves it out), nor
           // heard (#232 gap 5), and neither is another agent's
-          // stored context injection: what the agent's own view leaves out
-          // (agentSees, main's #853) is never its arrival (bearingOf reads the
-          // same facts: a resident's hidesHeld, isAnotherAgentsInjection, an
-          // observe edge's includeHeld), so injecting it can't put in the live
-          // turn what the next compile hides. The mail a message carries was
+          // stored context injection (bearingOf reads those facts: a
+          // resident's hidesHeld, isAnotherAgentsInjection, an observe edge's
+          // includeHeld). What the strategy's own view leaves out
+          // (PresentationHost.viewKeeps) is left out of the boundary's bodies
+          // before they are presented, so it waits for the turn's end:
+          // injecting it would put in the live turn what the next compile
+          // hides. The mail a message carries was
           // released when it was stored. Only a stream that declares it
           // carries injected messages (supportsInjectedMessages true:
           // membrane's native path) hears what arrived. Membrane's XML prefill
@@ -20457,9 +20463,9 @@ export class AgentFramework {
             // cap reaches it. And a body the strategy stored in parts goes in
             // whole, joined as the store reads it back, where the next
             // compile sends it in more than one piece.
-            // That rests on two things. A message the agent's own view filter
-            // leaves out is never its arrival (bearingOf, above), so it is
-            // never heard, and no null here means a message the view hides.
+            // That rests on two things. A message the strategy's own view filter
+            // leaves out is never presented at a boundary (viewKeeps, above), so
+            // it is never heard, and no null here means a message the view hides.
             // And the presentation and the render run with nothing between
             // them, so nothing can put a summary in place of what this
             // boundary presented, or move windowed passthrough's anchor past

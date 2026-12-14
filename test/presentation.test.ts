@@ -84,6 +84,7 @@ async function rig(options: { beforeOpen?: (store: JsStore) => void } = {}) {
   let frozen = false;
   const host: PresentationHost = {
     liveAgents: () => live.values(),
+    viewKeeps: () => true,
     registry,
     turnAlive: (name) => alive.has(name),
     frozen: () => frozen,
@@ -412,6 +413,7 @@ describe('the presentation module', () => {
     r.live.set('mira', reopened);
     const fresh = new AgentPresentation({
       liveAgents: () => r.live.values(), registry: r.registry, turnAlive: () => false, frozen: () => false, emitTrace: () => {},
+      viewKeeps: () => true,
     });
     fresh.adopt(reopened);
     assert.equal(reopened.cm.windowMode(), 'presented', 'the index survived');
@@ -433,6 +435,7 @@ describe('the presentation module', () => {
     const traces: PresentationTrace[] = [];
     const fresh = new AgentPresentation({
       liveAgents: () => r.live.values(), registry: r.registry, turnAlive: () => false, frozen: () => false, emitTrace: (e) => { traces.push(e); },
+      viewKeeps: () => true,
     });
     fresh.adopt(reopened);
     assert.equal(reopened.has(kept), true, 'repaired at adopt');
@@ -705,6 +708,7 @@ describe('the presentation module for a reader that observes more than one slot'
     const traces: PresentationTrace[] = [];
     const presentation = new AgentPresentation({
       liveAgents: () => live.values(), registry, turnAlive: (name) => alive.has(name), frozen: () => false, emitTrace: (e) => { traces.push(e); },
+      viewKeeps: () => true,
     });
     const write = (writer: TestAgent, participant: string, content: ContentBlock[], audience: string[], metadata: MessageMetadata = {}): MessageId => {
       const id = writer.cm.addMessage(participant, content, withAudience(metadata, audience));
