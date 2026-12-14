@@ -493,15 +493,9 @@ export interface McplServerConfig {
   requestTimeoutMs?: number;
 
   /**
-   * A ws(s):// server's keepalive. The host pings the server every `pingMs`
-   * and ends the socket once `deadMs` worth of pings in a row have gone
-   * unanswered (anything heard from the server, a pong, a ping or a frame,
-   * counts as an answer), so a link that died without a close frame closes
-   * within about `deadMs + pingMs`, and a server with `reconnect` is dialed
-   * again. Raise them for a server that can't answer a ping while it works
-   * (one that runs each call inline in its socket loop) or that sends frames
-   * that take long to arrive; `false` turns the keepalive off. Defaults:
-   * pingMs 15000, deadMs 45000. Other transports ignore it.
+   * A ws(s):// server's keepalive: ping every `pingMs` (default 15000) and
+   * close once `deadMs` (default 45000) of pings in a row go unanswered;
+   * anything heard from the server counts as an answer. `false` turns it off.
    */
   keepalive?: false | { pingMs?: number; deadMs?: number };
 

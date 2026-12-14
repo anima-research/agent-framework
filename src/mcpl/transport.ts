@@ -679,11 +679,8 @@ export class WebSocketTransport extends McplTransport {
     // masked, as a new error with no cause (clientErrorText).
     this.ws.on('error', (err: Error) => this.reportError(new Error(clientErrorText(err, config, dialed))));
 
-    // Keepalive (McplServerConfig.keepalive): a link that died without a
-    // close frame otherwise looks open until the OS gives up on it. It is
-    // judged by pings sent and not answered, not by time since the server
-    // was last heard: after this process was stalled or suspended, the
-    // answer to the last ping may still wait in the socket's buffer.
+    // Counted in unanswered pings, not time since last heard: after this
+    // process was stalled, the answer may still wait in the socket's buffer.
     const pingMs = (config.keepalive || undefined)?.pingMs ?? DEFAULT_WS_PING_MS;
     const deadMs = (config.keepalive || undefined)?.deadMs ?? DEFAULT_WS_DEAD_MS;
     let unanswered = 0;

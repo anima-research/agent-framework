@@ -1,9 +1,4 @@
-/**
- * The WebSocket keepalive (McplServerConfig.keepalive), against a minimal
- * WebSocket server written on node:net, so the same file runs under Node
- * and under Bun, whose `ws` is its own: a server that answers pings, one
- * that never does, and a host stalled past the dead time.
- */
+// A raw node:net WebSocket server, so this file runs under Bun's own `ws` too.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
