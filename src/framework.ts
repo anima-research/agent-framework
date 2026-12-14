@@ -1576,6 +1576,18 @@ const SCRIPT_RESULT_UNCONVERTIBLE = new WeakMap<ToolResult, unknown>();
  */
 const SCRIPT_VIEW_CLAIMS = new WeakMap<object, { claims: ResultClaims } | { error: unknown }>();
 
+/** Why a wake's row has nothing left for the agent to do (AgentFramework.rowDoneReason), or false. */
+type RowDone = false | 'gone' | 'read' | 'spoke' | 'declined';
+
+/** Each reason a wake was dropped, as the scheduler's line names it. */
+const ROW_DONE_SHOWN: Record<Exclude<RowDone, false> | 'withdrawn', string> = {
+  read: 'rows an answered request carried that asked for no reply',
+  spoke: 'rows an answered request carried that it spoke after in the channel a reply was owed in',
+  declined: 'rows an answered request carried in the channel of a turn it then ended with skip_reply',
+  gone: 'rows removed from the store or left on another branch',
+  withdrawn: 'writes withdrawn',
+};
+
 /**
  * One logical turn's routing state and receipt tallies
  * (AgentFramework.turnRouting): everything the turn has decided about where
@@ -1589,18 +1601,6 @@ const SCRIPT_VIEW_CLAIMS = new WeakMap<object, { claims: ResultClaims } | { erro
  * disturbs an open turn's. A queued delivery keeps the object of the turn
  * that queued it.
  */
-/** Why a wake's row has nothing left for the agent to do (AgentFramework.rowDone), or false. */
-type RowDone = false | 'gone' | 'read' | 'spoke' | 'declined';
-
-/** Each reason a wake was dropped, as the scheduler's line names it. */
-const ROW_DONE_SHOWN: Record<Exclude<RowDone, false> | 'withdrawn', string> = {
-  read: 'rows an answered request carried that asked for no reply',
-  spoke: 'rows an answered request carried that it spoke after in the channel a reply was owed in',
-  declined: 'rows an answered request carried in the channel of a turn it then ended with skip_reply',
-  gone: 'rows removed from the store or left on another branch',
-  withdrawn: 'writes withdrawn',
-};
-
 interface TurnRouting {
   /**
    * The turn's id, numbered when its routing is made, so every stream of the
