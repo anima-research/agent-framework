@@ -913,7 +913,9 @@ export class HistoryModule implements Module {
    * with dreams, say, takes a `dreams` argument). Applied as the author
    * filter is, before the page is cut: extract pages through the filtered
    * sequence (offset/limit, `resume`), search's candidates are the rows it
-   * keeps, so a page is short only at the window's end. Default none.
+   * keeps. `maxScan` counts raw rows before it, as with the author filter,
+   * so a page can be short (even empty, `truncated`) before the window's
+   * end: resume it. Default none.
    */
   protected rowFilter(
     _tool: 'extract' | 'search',
@@ -1154,10 +1156,10 @@ export class HistoryModule implements Module {
     if (!authorFilter && resumeOnly.length > 0) {
       const one = resumeOnly.length === 1;
       throw new Error(
-        `Nothing was read: ${quotedList(resumeOnly, 'and')} ${one ? 'resumes' : 'resume'} an author-filtered ` +
-          `extract, so ${one ? 'it goes' : 'they go'} with the "author" or "excludeAuthor" of the call that returned ` +
-          `${one ? 'it' : 'them'}: repeat that call with the fields of its "resume". To page through a range without an ` +
-          'author filter, use "offset".',
+        `Nothing was read: ${quotedList(resumeOnly, 'and')} ${one ? 'resumes' : 'resume'} a filtered ` +
+          `extract, so ${one ? 'it goes' : 'they go'} with the same arguments (the filter, such as "author" or "excludeAuthor") ` +
+          `of the call that returned ${one ? 'it' : 'them'}: repeat that call with the fields of its "resume". To page ` +
+          'through a range without a filter, use "offset".',
       );
     }
 
@@ -1587,7 +1589,9 @@ export class HistoryModule implements Module {
       );
     }
     // A subclass's own filter (rowFilter) narrows the candidates with the
-    // author filter, before `limit` and `maxScan` count them.
+    // author filter, before `limit` counts them. `maxScan` counts raw rows of
+    // the range, before either filter: it cuts the pool first, so a pool of
+    // rows the filters leave out comes back empty and truncated.
     const authorFilter = bothFilters(
       buildAuthorFilter(input.author, input.excludeAuthor),
       this.rowFilter('search', input as unknown as Readonly<Record<string, unknown>>),
