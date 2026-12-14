@@ -294,8 +294,9 @@ export interface PersistentReaderConfig extends SubconsciousConfigBase {
    * some rows out of its residents' conversation (rows it shows in a block of
    * their own, an agent's dreams say) keeps them out of the reader's too.
    * It doesn't change what the reader's arrivals and wakes read: a row it
-   * leaves out still arrives. A context-manager that predates a strategy's
-   * own viewFilter ignores it.
+   * leaves out still arrives. A context-manager that doesn't compose a
+   * strategy's own viewFilter (it exports no `STRATEGY_VIEW_FILTER`) ignores
+   * it, and so does the framework: nothing is hidden then.
    *
    * The framework asks it with the row's `metadata` alone, as
    * `residentViewFilter` is, so it must decide on `metadata` (a row's

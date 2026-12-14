@@ -18,6 +18,7 @@ import { MembraneError } from '@animalabs/membrane';
 import { classifyFailure, retryDecision, MEMBRANE_RETRY_SETTINGS, type RetryClass, type RetrySettings } from '@animalabs/membrane/retry';
 import { deadlineCut, isDeadlineExpiry, resolveInferenceBounds, wholeCallMs, type InferenceBounds } from './inference-bounds.js';
 import { boundFailureText, compileRefusalType, failureWords, FAILURE_TEXT_MAX_CHARS, houseReason, isMembraneError, PROVIDER_ERROR_CODE_MAX_CHARS } from './failure-text.js';
+import * as contextManagerModule from '@animalabs/context-manager';
 import { ContextManager, PassthroughStrategy, WindowedPassthroughStrategy, stripUnpairedToolBlocks, continuesBody, MalformedContentError, malformedContentPlaces, CompressionWithdrawn } from '@animalabs/context-manager';
 // Not named imports from context-manager: 0.24.0 has neither, and a named
 // import of either would fail this package's load there before create()
@@ -4669,11 +4670,17 @@ const JUDGE_PARAMETER: ToolParameter = {
 /**
  * Whether a manager's strategy's own view (ContextStrategy.viewFilter in
  * context-manager) keeps a row with this metadata: true
- * when its strategy has none. Asked with the metadata alone, as the views
+ * when its strategy has none, and true whenever the installed
+ * context-manager doesn't compose a strategy's viewFilter into its compile
+ * (it exports no `STRATEGY_VIEW_FILTER === true`): a filter the compile
+ * ignores must not hide a row the request still carries. Read through a
+ * namespace import, as a named import of a missing export fails at load.
+ * Asked with the metadata alone, as the views
  * agentSees records are (a host's filter on its residents' dreams reads
  * `metadata.kind`); one that throws on that keeps the row.
  */
 function strategyKeeps(contextManager: ContextManager, metadata: unknown): boolean {
+  if ((contextManagerModule as Record<string, unknown>).STRATEGY_VIEW_FILTER !== true) return true;
   let filter: unknown;
   try {
     filter = (contextManager as { getStrategy?: () => { viewFilter?: unknown } | undefined }).getStrategy?.()?.viewFilter;

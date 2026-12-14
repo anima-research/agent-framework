@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import * as contextManagerModule from '@animalabs/context-manager';
 import { PassthroughStrategy } from '@animalabs/context-manager';
 import type { StoredMessage } from '@animalabs/context-manager';
 import type { ContentBlock } from '@animalabs/membrane';
@@ -21,6 +22,10 @@ import { MockMembrane } from './helpers/mock-membrane.js';
 
 const text = (t: string) => ({ type: 'text', text: t }) as ContentBlock;
 const notADream = (message: StoredMessage) => (message.metadata as Record<string, unknown> | undefined)?.kind !== 'dream';
+
+/** Whether the installed context-manager ANDs a strategy's own viewFilter into its compile. */
+const seam = (contextManagerModule as Record<string, unknown>).STRATEGY_VIEW_FILTER === true;
+const needsSeam = seam ? {} : { skip: 'context-manager has no STRATEGY_VIEW_FILTER seam' };
 
 const dirs: string[] = [];
 const frameworks: AgentFramework[] = [];
@@ -58,10 +63,18 @@ async function boot(filter?: (message: StoredMessage) => boolean, throwing = fal
 }
 
 describe("agentSees and the checks on it read the strategy's own view", () => {
-  it('a dream the strategy leaves out is not seen; an event is', async () => {
+  it('a dream the strategy leaves out is not seen; an event is', needsSeam, async () => {
     const h = await boot(notADream);
     assert.equal(h.p.agentSees(h.agent, { kind: 'dream', dream: { source: 'simulation' } }), false);
     assert.equal(h.p.agentSees(h.agent, {}), true);
+  });
+
+  it('without the seam in context-manager, a strategy view is ignored: the compile sends the dream, so it is seen', { skip: seam ? 'context-manager has the seam' : false }, async () => {
+    const h = await boot(notADream);
+    assert.equal(h.p.agentSees(h.agent, { kind: 'dream' }), true);
+    h.cm.presentRows(h.cm.getUnpresentedMessages().map((m) => m.id));
+    assert.equal(h.p.batchIsNewest(h.agent, [h.event]), false);
+    assert.equal(h.p.windowHolds(h.agent, h.dream), true);
   });
 
   it('without a strategy view, the dream is seen as before', async () => {
@@ -69,12 +82,12 @@ describe("agentSees and the checks on it read the strategy's own view", () => {
     assert.equal(h.p.agentSees(h.agent, { kind: 'dream' }), true);
   });
 
-  it('a strategy view that throws on metadata alone keeps the row', async () => {
+  it('a strategy view that throws on metadata alone keeps the row', needsSeam, async () => {
     const h = await boot(notADream, true);
     assert.equal(h.p.agentSees(h.agent, { kind: 'dream' }), true);
   });
 
-  it('a dream written after the event does not make the event "not the newest", and is not in the request', async () => {
+  it('a dream written after the event does not make the event "not the newest", and is not in the request', needsSeam, async () => {
     const h = await boot(notADream);
     h.cm.presentRows(h.cm.getUnpresentedMessages().map((m) => m.id));
     assert.equal(h.cm.windowMode(), 'presented');
