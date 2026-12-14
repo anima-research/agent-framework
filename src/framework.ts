@@ -3251,6 +3251,10 @@ const MAINTENANCE_TICKS_PER_PASS = 8;
  *  startup's delivery. */
 const FAILED_CREATE_TEARDOWN_TIMEOUT_MS = 30_000;
 const ABANDON_GRACE_MS = 10_000;
+/** How long resume() waits for a maintenance pass in flight before its fit check, and for one between preview retries. */
+const RESUME_PASS_WAIT_MS = 30_000;
+const RESUME_PREVIEW_PASS_WAIT_MS = 5_000;
+const testResumePassWaits = new WeakMap<AgentFramework, number>();
 
 const testAbandonGraces = new WeakMap<AgentFramework, number>();
 
@@ -3262,6 +3266,11 @@ const testAbandonGraces = new WeakMap<AgentFramework, number>();
  */
 export function setAbandonGraceForTests(framework: AgentFramework, ms: number): void {
   testAbandonGraces.set(framework, ms);
+}
+
+/** For tests only: `framework`'s resume waits at most `ms` for a maintenance pass in flight, in place of {@link RESUME_PASS_WAIT_MS}. */
+export function setResumePassWaitForTests(framework: AgentFramework, ms: number): void {
+  testResumePassWaits.set(framework, ms);
 }
 
 /** The version of @animalabs/chronicle this package loads, as its package.json says, or undefined where that can't be read. */
@@ -6519,6 +6528,16 @@ export class AgentFramework {
       AgentFramework.diagnosticsListenerInstalled = true;
     } catch {
       // SIGUSR2 not available on this platform — non-fatal.
+    }
+  }
+
+  /** `work`, or nothing once `ms` has passed, whichever comes first; `work` goes on either way. */
+  private static async withinMs(work: Promise<unknown>, ms: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -10989,8 +11008,12 @@ export class AgentFramework {
     // pass may still be mid-flight: previewContext refuses to overlap one
     // ("already running"), which used to degrade the gate to "no opinion".
     // Wait for the pass first, then retry a few times for the case where a
-    // fresh pass started in between.
-    if (this.maintenanceRunning()) await this.settleMaintenancePass();
+    // fresh pass started in between. Both waits are bounded: a pass whose
+    // provider call waits behind a turn the quiesce holds can't end before
+    // the resume does. The preview retries below already go on without a
+    // verdict while a pass runs.
+    const passWaitMs = testResumePassWaits.get(this) ?? RESUME_PASS_WAIT_MS;
+    if (this.maintenanceRunning()) await AgentFramework.withinMs(this.settleMaintenancePass(), passWaitMs);
     const failing: Array<{ agentName: string; preview: RuntimeSettingsPreview }> = [];
     for (const agentName of this.agents.keys()) {
       // A preview that isn't available gives no verdict, and resume goes on
@@ -11001,7 +11024,9 @@ export class AgentFramework {
       let preview = this.previewAgentRuntimeSettings(agentName);
       for (let attempt = 0; attempt < 8 && !preview.available && preview.reason === 'preview_in_flight'; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 250));
-        if (this.maintenancePass) await this.maintenancePass.catch(() => {});
+        if (this.maintenancePass) {
+          await AgentFramework.withinMs(this.maintenancePass.catch(() => {}), Math.min(passWaitMs, RESUME_PREVIEW_PASS_WAIT_MS));
+        }
         preview = this.previewAgentRuntimeSettings(agentName);
       }
       if (preview.available && preview.effective && !preview.effective.fits) {

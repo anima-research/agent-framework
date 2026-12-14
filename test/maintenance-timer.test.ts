@@ -24,6 +24,7 @@ import type {
 } from '../src/index.js';
 import { AgentFramework, ShutdownTimeoutError } from '../src/index.js';
 import { OperatorActionError } from '../src/operator-log.js';
+import { setResumePassWaitForTests } from '../src/framework.js';
 import type { NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
 import { MembraneError } from '@animalabs/membrane';
 
@@ -2104,6 +2105,42 @@ describe('queued context maintenance timer', () => {
       assert.ok(!logged.some((line) => line.includes('drain kicked')), logged.join('\n'));
     } finally {
       console.error = quiet;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('resume goes on after a bounded wait for a pass whose provider call waits behind a turn the quiesce holds', { timeout: 10_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'af-maintenance-resume-parked-'));
+    const strategy = new ParkedCallTickStrategy();
+    const framework = await AgentFramework.create({
+      storePath: join(dir, 'store'),
+      membrane,
+      agents: [{ name: 'agent', model: 'test-model', systemPrompt: 'test', strategy }],
+      modules: [],
+      syncIntervalMs: 0,
+      maintenanceIntervalMs: 10,
+    });
+    strategy.framework = framework;
+    setResumePassWaitForTests(framework, 200);
+    const internals = framework as unknown as { providerGate(name: string): { auxiliaryWaiters: unknown[]; primaryPending: boolean } };
+    const quiet = console.error;
+    console.error = () => {};
+    try {
+      await framework.quiesce();
+      framework.start();
+      // The pass's call waits for the primary turn, which the quiesce holds:
+      // only the resume can let it run.
+      await waitFor(() => internals.providerGate('agent').auxiliaryWaiters.length === 1);
+      const resumed = await Promise.race([
+        framework.resume().then((status) => status.quiesced),
+        new Promise<string>((resolve) => setTimeout(() => resolve('resume still waits'), 3_000)),
+      ]);
+      assert.equal(resumed, false, 'resumed');
+      assert.equal(internals.providerGate('agent').auxiliaryWaiters.length, 1, 'premise: the pass still waits');
+    } finally {
+      internals.providerGate('agent').primaryPending = false;
+      console.error = quiet;
+      await framework.stop();
       rmSync(dir, { recursive: true, force: true });
     }
   });
