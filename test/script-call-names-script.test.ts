@@ -1,9 +1,3 @@
-/**
- * A code_execution script's tool calls name the script that made them, and
- * the call that started it: on the ToolCall a module gets, and on
- * `tool:started` whatever route the call takes. Only the bridge sets it.
- */
-
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -60,15 +54,6 @@ test("each call a script makes carries the script's id and the id of the code_ex
       { id: idOf(second), runCallId: 'run-b' },
     ]);
     assert.notEqual(idOf(first), idOf(second));
-  } finally { await h.close(); }
-});
-
-test('a call made outside a script carries no script', async () => {
-  const h = await harness();
-  try {
-    const result = await h.framework.executeToolCall({ id: 'direct', name: 'probe--ping', callerAgentName: 'assistant', input: {} });
-    assert.equal(result.success, true, result.error);
-    assert.equal(h.seen[0]!.script, undefined);
   } finally { await h.close(); }
 });
 

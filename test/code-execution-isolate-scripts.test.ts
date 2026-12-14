@@ -306,8 +306,6 @@ test("each call carries the script's origin, and the watching call's turn only w
       { name: 'slow', origin: 'origin-1', watch, startTurnId: 7 },
     ],
   );
-  // Both name the script that made them and its run call (ToolCall.script), and only there: the
-  // exact contexts above carry no runCallId of their own.
   const named = contexts.map((c) => (c as { script?: { id: string; runCallId?: string } }).script);
   assert.match(named[0]!.id, /^s\d+-[0-9a-z]{4}$/);
   assert.deepEqual(named, [{ id: named[0]!.id, runCallId: 'run-1' }, { id: named[0]!.id, runCallId: 'run-1' }]);
