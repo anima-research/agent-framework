@@ -112,12 +112,9 @@ export interface HeartbeatOptions {
    */
   importFrom?: { configPath?: string; remindersPath?: string };
   /**
-   * Text for each scheduled tick, asked for as the tick falls due and added
-   * to its message on a line of its own: for a host that has something
-   * current to tell the agent at each tick (what ran since the last one,
-   * say). Nothing (undefined, empty), a rejection, or no answer within 30
-   * seconds leaves the tick its message alone. A manual tick
-   * (`heartbeat_trigger`) doesn't ask.
+   * Text added on its own line to each scheduled tick's message, asked for as
+   * the tick falls due. Nothing, a rejection, or no answer within 30 s leaves
+   * the message alone; a manual tick doesn't ask.
    */
   tickInput?: () => Promise<string | undefined> | string | undefined;
 }
