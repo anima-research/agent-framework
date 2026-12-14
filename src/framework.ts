@@ -20630,11 +20630,9 @@ export class AgentFramework {
             // The stream goes on, so the turn hasn't ended: nothing of the
             // end below runs.
           } else if (shouldEndTurn) {
-            // A direct skip_reply call that ended the turn answers, in the
-            // channel the turn's speech went to, the rows it had read
-            // (Agent.noteDeclined). A legacy-mode mark isn't noted: one a
-            // due clock row moved to the store's head covers what the model
-            // never saw.
+            // A skip_reply that ended the turn answers what it had read in the
+            // turn's channel. A legacy-mode mark isn't noted: a due clock row
+            // moved to the store's head would cover what the model never saw.
             const declinedIn = this.turnRouting.get(agent.name);
             const declinedAt = declinedIn?.locus ?? declinedIn?.triggerChannel;
             const declinedThrough = agent.getAnsweredWatermark();
@@ -36770,15 +36768,10 @@ export class AgentFramework {
    * (removed, or left on a branch the agent has switched from, where a turn
    * now would find nothing of it), or once an answered request's consumed
    * watermark covers it and the agent has spoken, or declined with
-   * skip_reply, where the wake asks (answeredCovers). rowDoneReason says
-   * which rule matched. A row stored and not yet presented to the agent isn't
+   * skip_reply, where the wake asks (answeredCovers). A row stored and not yet presented to the agent isn't
    * covered, so its wake stays: its turn presents the row. Any doubt keeps
    * the wake, such as a store that can't be read.
    */
-  private rowDone(agent: Agent, readsRow: string, to: PublishDestination | undefined): boolean {
-    return this.rowDoneReason(agent, readsRow, to) !== false;
-  }
-
   private rowDoneReason(agent: Agent, readsRow: string, to: PublishDestination | undefined): RowDone {
     try {
       const cm = agent.getContextManager();

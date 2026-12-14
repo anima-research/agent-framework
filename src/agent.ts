@@ -1471,20 +1471,11 @@ export class Agent {
     return !!noted && covers(noted, cm, row) === 'covered';
   }
 
-  /**
-   * Per destination (by its key), the newest answered watermark of a turn
-   * that the agent ended by calling skip_reply while that destination was
-   * where the turn's speech went: its choice not to reply there to what it
-   * had read. A wake for a row in that channel that the mark covers has
-   * been answered as a publish there would answer it (publishedThrough).
-   * One in another channel keeps its wake: declining the turn's own
-   * conversation answers nothing it glimpsed elsewhere.
-   */
+  /** Per destination key, the answered watermark of the newest turn there that
+   *  the agent ended with skip_reply; read like publishedThrough. */
   private declinedThrough = new Map<string, ReadMark>();
 
-  /** A turn whose speech went to `destination` (its key) ended by
-   *  skip_reply, having read through `readThrough`. Replaced as
-   *  notePublished's marks are. */
+  /** A turn whose speech went to `destination` ended by skip_reply, having read through `readThrough`. */
   noteDeclined(destination: string, readThrough: ReadMark | null): void {
     if (!readThrough) return;
     const noted = this.declinedThrough.get(destination);
@@ -1492,8 +1483,7 @@ export class Agent {
     this.declinedThrough.set(destination, readThrough);
   }
 
-  /** Whether a turn whose speech went to `destination` ended by skip_reply
-   *  having read `row`, as `cm` says. A mark that can't say says no. */
+  /** Whether a turn whose speech went to `destination` ended by skip_reply having read `row`. */
   declinedAfterReading(destination: string, row: MarkedRow, cm: MarkCm): boolean {
     const noted = this.declinedThrough.get(destination);
     return !!noted && covers(noted, cm, row) === 'covered';

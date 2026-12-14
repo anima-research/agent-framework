@@ -14,10 +14,9 @@
  * wake then starts no turn of its own once nothing is left for the agent to
  * do: a request that carried the write was answered and, for a wake that
  * carries a channel, unless its message's server marked it ambient, the agent
- * has since published into that channel having read it, or ended a turn
- * whose speech went to that channel by calling skip_reply having read it.
- * Hearing a message isn't answering it, so such a wake whose channel the
- * agent hasn't spoken in, or declined in, since reading still starts its
+ * has since published into that channel (or ended a turn there with
+ * skip_reply) having read it. Hearing a message isn't answering it, so such a
+ * wake whose channel the agent hasn't spoken in since reading still starts its
  * turn.
  */
 
