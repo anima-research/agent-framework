@@ -8118,15 +8118,10 @@ export class AgentFramework {
   }
 
   /**
-   * An ephemeral run's start, compiled again while its compile is refused
-   * for its budget and its context has compression pending: between
-   * compiles its compression runs here, a few ticks a round, each counted as
-   * the run's progress. A resident's refused start is the budget hold's
-   * (holdForBudgetRefusal); an ephemeral run has no hold, and the background
-   * drain doesn't wait for its start, so a fork's copied context, or a run
-   * that read large files, ended at its first refused compile. Past
-   * EPHEMERAL_START_COMPRESSION_ROUNDS, or once nothing is pending, the
-   * refusal goes to the error policy as before.
+   * An ephemeral run has no budget hold, so a start refused for its budget
+   * while compression is pending runs a few compression ticks and compiles
+   * again, up to EPHEMERAL_START_COMPRESSION_ROUNDS times; otherwise the
+   * refusal goes to the error policy.
    */
   private async compressingEphemeralStart<T>(agent: Agent, start: () => Promise<T>): Promise<T> {
     for (let round = 1; ; round++) {
@@ -8138,8 +8133,7 @@ export class AgentFramework {
         if (errorType !== 'over_budget' && errorType !== 'context_refusal') throw error;
         if (round > EPHEMERAL_START_COMPRESSION_ROUNDS) throw error;
         const cm = agent.getContextManager();
-        // As a maintenance pass does: a chunk whose request carries tool
-        // blocks (a fork's copied history) is deferred until the tools are set.
+        // A chunk carrying tool blocks (a fork's copied history) waits for these.
         cm.setToolDefinitions(this.compressionToolsForAgent(agent.name));
         let ticks = 0;
         while (ticks < EPHEMERAL_START_TICKS_PER_ROUND && this.compressionPending(agent)
