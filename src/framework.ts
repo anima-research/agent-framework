@@ -11010,8 +11010,7 @@ export class AgentFramework {
     // Wait for the pass first, then retry a few times for the case where a
     // fresh pass started in between. Both waits are bounded: a pass whose
     // provider call waits behind a turn the quiesce holds can't end before
-    // the resume does. The preview retries below already go on without a
-    // verdict while a pass runs.
+    // the resume does.
     const passWaitMs = testResumePassWaits.get(this) ?? RESUME_PASS_WAIT_MS;
     if (this.maintenanceRunning()) await AgentFramework.withinMs(this.settleMaintenancePass(), passWaitMs);
     const failing: Array<{ agentName: string; preview: RuntimeSettingsPreview }> = [];
