@@ -8460,6 +8460,25 @@ export class AgentFramework {
       ? Math.min(remaining, MAX_TIMER_DELAY_MS)
       : this.providerWaits?.retryReadMs ?? MAX_TIMER_DELAY_MS;
   }
+  /**
+   * Ask the host's `providerHold` hook again now about every running host
+   * hold, instead of only when its slice ends: for a host whose reason to
+   * hold just changed, as after a credential switch. A hold the host still
+   * wants is extended in place, and one it no longer wants is released, as
+   * at the end of its slice. A provider's stated wait (a wait hold) is left
+   * alone: it ends when its wait does. Returns the agents asked.
+   */
+  reconsultHostProviderHolds(): string[] {
+    const asked: string[] = [];
+    for (const [agentName, cooldown] of [...this.providerAccelerationCooldowns]) {
+      if (!cooldown.hostHoldError || cooldown.waitModel !== undefined || cooldown.until <= Date.now()) continue;
+      cooldown.until = Date.now();
+      asked.push(agentName);
+      this.releaseProviderAccelerationCooldown(agentName);
+    }
+    return asked;
+  }
+
   private releaseProviderAccelerationCooldown(agentName: string): void {
     const cooldown = this.providerAccelerationCooldowns.get(agentName); if (!cooldown) return;
     // A wait hold lasts exactly as long as its wait binds: longer once the
