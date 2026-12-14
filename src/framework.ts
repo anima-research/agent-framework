@@ -3543,7 +3543,8 @@ interface HostCommandParams {
    *  `returnedToArrivals`, and those it presented with the tail,
    *  `keptInWindowAfterTarget`).
    *  Counted in the agent's window once it is presented (#291), over the
-   *  rows of the agent's own slot. Mutually exclusive with `turns`. */
+   *  rows of the agent's own slot, as raw rows: a row its strategy's
+   *  viewFilter hides from the compile still counts. Mutually exclusive with `turns`. */
   messages?: number;
   /** Message-granular undo: awareness marks on the removed Discord
    *  messages, `none` (the default), `addressed` or `all`. Any other value
@@ -13076,7 +13077,8 @@ export class AgentFramework {
    *
    * The returned manager uses a passthrough strategy, so nothing is
    * folded: its compile is the agent's window as the agent's view shows it
-   * (the rows the window holds, through its view filter), and in legacy
+   * (the rows the window holds, through its view filter and, on a live
+   * agent's snapshot, the filter its strategy declares), and in legacy
    * mode, where the window is the record, the record so. These compiled
    * views omit legacy reasoning-loss notices. getAllMessages()
    * lists the record. An ended agent's context is the real one — treat it as
@@ -13094,11 +13096,24 @@ export class AgentFramework {
       const taken = new Set(this.store.listBranches().map((branch) => branch.name));
       let n = 1;
       while (taken.has(`dendrite/inspect/${name}/${n}`)) n++;
+      // The snapshot's own strategy is a bare passthrough, and context-manager
+      // doesn't carry the source strategy's own viewFilter to a derived
+      // manager, so the live agent's view would show rows its compile leaves
+      // out. The view goes to derive explicitly (it replaces the parent's, so
+      // the recorded view it composes with is the parent's own), as the
+      // shared forks' does. Only when the strategy has a filter in force.
+      const sourceSees = this.storeSees.get(source);
+      const strategyHas = typeof (source.getStrategy?.() as { viewFilter?: unknown } | undefined)?.viewFilter === 'function'
+        && (contextManagerModule as Record<string, unknown>).STRATEGY_VIEW_FILTER === true;
+      const view = sourceSees && strategyHas
+        ? (message: StoredMessage) => sourceSees(message.metadata) && strategyKeeps(source, message.metadata)
+        : undefined;
       return source.derive({
         branch: `dendrite/inspect/${name}/${n}`,
         strategy: new PassthroughStrategy(),
         membrane: this.membrane,
         solve: 'fresh',
+        ...(view ? { viewFilter: view } : {}),
         ...(options.atSequence !== undefined ? { atSequence: options.atSequence } : {}),
       });
     }
@@ -16518,9 +16533,11 @@ export class AgentFramework {
       }
       const n = Math.max(1, Math.min(50, Math.floor(params.messages)));
       const cm = agent.getContextManager();
-      // Counted in what the agent is shown: its window's rows on a presented
+      // Counted on the raw rows, not through the strategy's own view: its
+      // window's rows on a presented
       // window (#291), whose order isn't the record's, and the record's rows
-      // on one that is still the record. Only the rows of the agent's own
+      // on one that is still the record. A row the strategy's viewFilter
+      // hides (a dream) still counts as one of the n. Only the rows of the agent's own
       // slot count, as the record's did: a window can merge a slot the agent
       // observes (the residents' rows in a persistent subconscious's), and a
       // rollback finds its target in the agent's own slot alone.

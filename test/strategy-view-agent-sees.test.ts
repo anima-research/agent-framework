@@ -101,4 +101,17 @@ describe("agentSees and the checks on it read the strategy's own view", () => {
     h.cm.presentRows(h.cm.getUnpresentedMessages().map((m) => m.id));
     assert.equal(h.p.batchIsNewest(h.agent, [h.event]), false);
   });
+
+  it("inspectAgentContext's snapshot compiles as the live agent does, without the dream", needsSeam, async () => {
+    const h = await boot(notADream);
+    const framework = frameworks[frameworks.length - 1]!;
+    const texts = async (cm: typeof h.cm) =>
+      (await cm.compile(undefined, undefined, { dryRun: true } as never)).messages
+        .map((m) => m.content.map((b) => (b as { text?: string }).text ?? '').join(''));
+    const live = await texts(h.cm);
+    const snapshot = await framework.inspectAgentContext('mira');
+    const inspected = await texts(snapshot);
+    assert.equal(live.some((t) => t.includes('I dreamt')), false);
+    assert.deepEqual(inspected, live);
+  });
 });
