@@ -7502,13 +7502,13 @@ export class AgentFramework {
   private dispatchHeartbeatToolCall(agentName: string, call: ToolCall): void {
     const refusal = this.heartbeatRefusal(agentName, call);
     if (refusal) {
-      this.emitTrace({ type: 'tool:failed', module: 'heartbeat', tool: call.name, callId: call.id, error: `${agentName}: ${refusal}` });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'heartbeat', tool: call.name, callId: call.id, error: `${agentName}: ${refusal}` });
       this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'heartbeat', result: this.refusedResult(agentName, call.id, refusal) });
       return;
     }
     this.emitTrace({ type: 'tool:started', agentName, module: 'heartbeat', tool: call.name, callId: call.id, input: call.input });
     const result = this.runHeartbeatTool(call);
-    this.traceToolOutcome('heartbeat', call.name, call.id, result, 0);
+    this.traceToolOutcome(agentName, 'heartbeat', call.name, call.id, result, 0);
     this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'heartbeat', result });
   }
 
@@ -31169,7 +31169,7 @@ export class AgentFramework {
                 } catch {
                   stack = undefined;
                 }
-                this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: message, stack });
+                this.emitTrace({ type: 'tool:failed', agentName: agent.name, module: 'framework', tool: call.name, callId: call.id, error: message, stack });
                 console.error(
                   `[tool-dispatch] agent=${agent.name} tool=${call.name} call=${call.id}: its dispatch threw, so the host ` +
                   `queues a failed result for the call and the round goes on: ${describeFailureWithFrames(error)}`,
@@ -31523,7 +31523,7 @@ export class AgentFramework {
             }
             if (cut && cut.calls.length > 0) {
               for (const { id, name, result } of cutResults!.completed) {
-                this.emitTrace({ type: 'tool:failed', module: 'framework', tool: name, callId: id, error: result.error ?? '' });
+                this.emitTrace({ type: 'tool:failed', agentName: agent.name, module: 'framework', tool: name, callId: id, error: result.error ?? '' });
               }
               hadToolCalls = true;
               const cutRound = toolRounds++;
@@ -33199,10 +33199,11 @@ export class AgentFramework {
 
   private async executeToolCallFrom(given: ToolCall, origin: ChannelToolOrigin): Promise<ToolResult> {
     const call = asCalled(given);
+    const subject = origin.kind === 'agent' ? origin.agentName : call.callerAgentName ?? '__ephemeral__';
     // A programmatic call, off the dispatcher: no RFC-007 call opened, so a
     // denial here is a failure. It's this call's end, so it's traced here.
     const failed = (failure: ToolResult, traced = failure.error ?? ''): ToolResult => {
-      this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: traced });
+      this.emitTrace({ type: 'tool:failed', agentName: subject, module: 'framework', tool: call.name, callId: call.id, error: traced });
       return failure;
     };
     // utils was removed: said whatever the allowlist names (dispatchToolCall).
@@ -33213,11 +33214,10 @@ export class AgentFramework {
     }
     const marked = markedInputRefusal(call);
     if (marked !== undefined) {
-      this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: marked });
+      this.emitTrace({ type: 'tool:failed', agentName: subject, module: 'framework', tool: call.name, callId: call.id, error: marked });
       return { success: false, error: marked, isError: true };
     }
 
-    const subject = origin.kind === 'agent' ? origin.agentName : call.callerAgentName ?? '__ephemeral__';
     const route = this.toolRoute(call, call.callerAgentName);
     switch (route.kind) {
       case 'presentation':
@@ -33423,7 +33423,7 @@ export class AgentFramework {
    *  with the act's id, so its result is the act's. */
   private dispatchHostAct(agentName: string, call: ToolCall, host: HostActTarget, turnId: number | undefined): void {
     if (host.kind === 'refused') {
-      this.emitTrace({ type: 'tool:failed', module: TOOLSETS_MODULE, tool: call.name, callId: call.id, error: host.error });
+      this.emitTrace({ type: 'tool:failed', agentName, module: TOOLSETS_MODULE, tool: call.name, callId: call.id, error: host.error });
       this.pushEvent({
         type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: TOOLSETS_MODULE,
         result: this.refusedResult(agentName, call.id, host.error),
@@ -33448,7 +33448,7 @@ export class AgentFramework {
   private dispatchToolsetAct(agentName: string, call: ToolCall): void {
     const target = this.resolveToolsetAct(call);
     if (!target.ok) {
-      this.emitTrace({ type: 'tool:failed', module: TOOLSETS_MODULE, tool: call.name, callId: call.id, error: this.everyServerRedactor()(target.error) });
+      this.emitTrace({ type: 'tool:failed', agentName, module: TOOLSETS_MODULE, tool: call.name, callId: call.id, error: this.everyServerRedactor()(target.error) });
       this.pushEvent({
         type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: TOOLSETS_MODULE,
         result: this.refusedResult(agentName, call.id, target.error),
@@ -33599,6 +33599,7 @@ export class AgentFramework {
         if (result.isError) {
           this.emitTrace({
             type: 'tool:failed',
+            agentName,
             module: 'code_execution',
             tool: call.name,
             callId: call.id,
@@ -33607,6 +33608,7 @@ export class AgentFramework {
         } else {
           this.emitTrace({
             type: 'tool:completed',
+            agentName,
             module: 'code_execution',
             tool: call.name,
             callId: call.id,
@@ -35132,7 +35134,7 @@ export class AgentFramework {
     const error = denied ? why : `${why}.`;
     const refusal = this.refusedResult(agentName, call.id, error);
     this.emitTrace({
-      type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error,
+      type: 'tool:failed', agentName, module: 'framework', tool: call.name, callId: call.id, error,
     });
     return refusal;
   }
@@ -35140,7 +35142,7 @@ export class AgentFramework {
   private markedInputFailure(agentName: string, call: ToolCall): ToolResult | undefined {
     const error = markedInputRefusal(call);
     if (error === undefined) return undefined;
-    this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error });
+    this.emitTrace({ type: 'tool:failed', agentName, module: 'framework', tool: call.name, callId: call.id, error });
     return this.refusedResult(agentName, call.id, error);
   }
 
@@ -35273,7 +35275,7 @@ export class AgentFramework {
     }
     if (failed.length > 0) console.error(`[skip-reply] agent=${agentName} skip_reply refused once: ${named} failed in the same step`);
     const result = this.refusedResult(agentName, call.id, error);
-    this.emitTrace({ type: 'tool:failed', module: 'channels', tool: call.name, callId: call.id, error });
+    this.emitTrace({ type: 'tool:failed', agentName, module: 'channels', tool: call.name, callId: call.id, error });
     this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'channels', result });
   }
 
@@ -35339,7 +35341,7 @@ export class AgentFramework {
     // whatever the allowlist names, so an old call learns where they went.
     if (call.name === 'utils') {
       const removed = this.utilsRemoved(agentName);
-      this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: removed });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'framework', tool: call.name, callId: call.id, error: removed });
       this.pushEvent({
         type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'framework',
         result: this.refusedResult(agentName, call.id, removed),
@@ -35352,7 +35354,7 @@ export class AgentFramework {
     if (this.deniedAtDispatch(agentName, call.name)) {
       const error = `${call.name} is not available to ${agentName}`;
       const result = this.refusedResult(agentName, call.id, error);
-      this.emitTrace({ type: 'tool:failed', module: 'dendrite', tool: call.name, callId: call.id, error });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'dendrite', tool: call.name, callId: call.id, error });
       this.pushEvent({
         type: 'tool-result',
         callId: call.id,
@@ -35380,6 +35382,7 @@ export class AgentFramework {
     const route = this.toolRoute(enrichedCall, agentName);
     switch (route.kind) {
       case 'presentation': {
+        this.emitTrace({ type: 'tool:started', agentName, module: 'tool-presentation', tool: call.name, callId: call.id, input: call.input });
         const result = this.editToolPresentation(agentName, enrichedCall);
         this.pushEvent({type:'tool-result',callId:call.id,toolName:call.name,agentName,moduleName:'tool-presentation',result});
         return;
@@ -35455,11 +35458,12 @@ export class AgentFramework {
         return;
       }
       case 'subconscious': {
+        this.emitTrace({ type: 'tool:started', agentName, module: 'tune-out', tool: call.name, callId: call.id, input: call.input });
         const routed = this.readerToolCall(agentName, enrichedCall);
         if ('refused' in routed) {
           const error = routed.refused;
           const result = this.refusedResult(agentName, call.id, error);
-          this.emitTrace({ type: 'tool:failed', module: 'tune-out', tool: call.name, callId: call.id, error });
+          this.emitTrace({ type: 'tool:failed', agentName, module: 'tune-out', tool: call.name, callId: call.id, error });
           this.pushEvent({
             type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'tune-out', result,
           });
@@ -35520,7 +35524,7 @@ export class AgentFramework {
             const wakeValue = (enrichedCall.input as { wake_in_seconds?: unknown } | null | undefined)?.wake_in_seconds;
             console.error(`[self-wake] agent=${agentName} wake_in_seconds=${logValue(wakeValue)} skip_reply refused: ${logDetail(error)}`);
             const result = this.refusedResult(agentName, enrichedCall.id, error);
-            this.emitTrace({ type: 'tool:failed', module: 'channels', tool: enrichedCall.name, callId: enrichedCall.id, error });
+            this.emitTrace({ type: 'tool:failed', agentName, module: 'channels', tool: enrichedCall.name, callId: enrichedCall.id, error });
             this.pushEvent({ type: 'tool-result', callId: enrichedCall.id, toolName: enrichedCall.name, agentName, moduleName: 'channels', result });
             return;
           }
@@ -35561,7 +35565,7 @@ export class AgentFramework {
         this.emitTrace({ type: 'tool:started', agentName, module: 'framework', tool: 'drafts', callId: enrichedCall.id, input: enrichedCall.input });
         void this.draftsToolResult(agentName, enrichedCall.input, this.callingTurnOf(agentName, enrichedCall), enrichedCall.id)
           .then((result) => {
-            this.emitTrace({ type: 'tool:completed', module: 'framework', tool: 'drafts', callId: enrichedCall.id, durationMs: Date.now() - startedAt });
+            this.emitTrace({ type: 'tool:completed', agentName, module: 'framework', tool: 'drafts', callId: enrichedCall.id, durationMs: Date.now() - startedAt });
             this.pushEvent({ type: 'tool-result', callId: enrichedCall.id, toolName: enrichedCall.name, agentName, moduleName: 'framework', result });
           });
         return;
@@ -35571,7 +35575,8 @@ export class AgentFramework {
       // Answered inline — the grammar is a tool RESULT (model-requested), never
       // ambient context (see PROSE_ROUTING_HELP / teach-by-bounce).
       case 'prose-help': {
-        this.emitTrace({ type: 'tool:completed', module: 'framework', tool: 'prose_help', callId: enrichedCall.id, durationMs: 0 });
+        this.emitTrace({ type: 'tool:started', agentName, module: 'framework', tool: 'prose_help', callId: enrichedCall.id, input: enrichedCall.input });
+        this.emitTrace({ type: 'tool:completed', agentName, module: 'framework', tool: 'prose_help', callId: enrichedCall.id, durationMs: 0 });
         this.pushEvent({
           type: 'tool-result',
           callId: enrichedCall.id,
@@ -35586,9 +35591,10 @@ export class AgentFramework {
       // prose_locus: locked prose routing's mover. Answered inline; the move
       // applies to the calling turn's later rounds and to later turns.
       case 'prose-locus': {
+        this.emitTrace({ type: 'tool:started', agentName, module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, input: enrichedCall.input });
         const result = this.proseLocusToolResult(agentName, enrichedCall.input, this.callingTurnOf(agentName, enrichedCall));
-        if (result.success) this.emitTrace({ type: 'tool:completed', module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, durationMs: 0 });
-        else this.emitTrace({ type: 'tool:failed', module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, error: result.error ?? '' });
+        if (result.success) this.emitTrace({ type: 'tool:completed', agentName, module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, durationMs: 0 });
+        else this.emitTrace({ type: 'tool:failed', agentName, module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, error: result.error ?? '' });
         this.pushEvent({
           type: 'tool-result',
           callId: enrichedCall.id,
@@ -35642,6 +35648,7 @@ export class AgentFramework {
         const durationMs = Date.now() - startTime;
         this.emitTrace({
           type: 'tool:completed',
+          agentName,
           module: moduleName,
           tool: call.name,
           callId: call.id,
@@ -35663,6 +35670,7 @@ export class AgentFramework {
         this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
         this.emitTrace({
           type: 'tool:failed',
+          agentName,
           module: moduleName,
           tool: call.name,
           callId: call.id,
@@ -41498,11 +41506,11 @@ export class AgentFramework {
     });
   }
 
-  private traceToolOutcome(module: string, tool: string, callId: string, result: ToolResult, durationMs: number): void {
+  private traceToolOutcome(agentName: string, module: string, tool: string, callId: string, result: ToolResult, durationMs: number): void {
     if (result.isError) {
-      this.emitTrace({ type: 'tool:failed', module, tool, callId, durationMs, error: result.error ?? 'tool returned an error' });
+      this.emitTrace({ type: 'tool:failed', agentName, module, tool, callId, durationMs, error: result.error ?? 'tool returned an error' });
     } else {
-      this.emitTrace({ type: 'tool:completed', module, tool, callId, durationMs });
+      this.emitTrace({ type: 'tool:completed', agentName, module, tool, callId, durationMs });
     }
   }
 
@@ -41955,7 +41963,7 @@ export class AgentFramework {
     const config = this.mcplServerConfigs.get(serverId);
     if (!isToolAllowed(toolName, config)) {
       const result = this.refusedResult(agentName, call.id, mcplToolDeniedText(serverId, call.name));
-      this.emitTrace({ type: 'tool:failed', module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: 'denied by tool policy' });
+      this.emitTrace({ type: 'tool:failed', agentName, module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: 'denied by tool policy' });
       this.pushEvent({
         type: 'tool-result',
         callId: call.id,
@@ -41971,7 +41979,7 @@ export class AgentFramework {
     const act = this.toolsetActCalls?.get(call);
     const dynamicRefusal = modern || act ? null : this.toolsetHub?.get(serverId)?.dynamicCallRefusal(toolName, call.name) ?? null;
     if (dynamicRefusal) {
-      this.emitTrace({ type: 'tool:failed', module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: 'a dynamic tool, called through toolsets--act' });
+      this.emitTrace({ type: 'tool:failed', agentName, module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: 'a dynamic tool, called through toolsets--act' });
       this.pushEvent({
         type: 'tool-result',
         callId: call.id,
@@ -42009,7 +42017,7 @@ export class AgentFramework {
       // configuration the call was dispatched under.
       const recorded = dispatchRedactor;
       const err = { message: recorded(raw.message), stack: raw.stack === undefined ? undefined : recorded(raw.stack) };
-      this.emitTrace({ type: 'tool:failed', module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: err.message, stack: err.stack });
+      this.emitTrace({ type: 'tool:failed', agentName, module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: err.message, stack: err.stack });
       // RFC-007: transport error, closed connection or timeout — no result.
       this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
       // A request that couldn't be written is a failure, not a refusal: the
@@ -42121,7 +42129,7 @@ export class AgentFramework {
       modern.callTool(toolName, args)
         .then((result) => reading(result, false))
         .then((result) => {
-          this.traceToolOutcome(`mcpl:${serverId}`, toolName, call.id, result, Date.now() - startTime);
+          this.traceToolOutcome(agentName, `mcpl:${serverId}`, toolName, call.id, result, Date.now() - startTime);
           this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: `mcpl:${serverId}`, result });
         })
         .catch(failDispatch);
@@ -42230,7 +42238,7 @@ export class AgentFramework {
       .then(({ result, toolResult: answer }) => {
         let toolResult = answer;
         const durationMs = Date.now() - startTime;
-        this.traceToolOutcome(`mcpl:${serverId}`, toolName, call.id, toolResult, durationMs);
+        this.traceToolOutcome(agentName, `mcpl:${serverId}`, toolName, call.id, toolResult, durationMs);
 
         // Record checkpoint from stateful tool response (Step 8).
         // Explicit response attribution is authoritative. Otherwise use the
@@ -42727,7 +42735,7 @@ export class AgentFramework {
         // RFC-007: the guard refuses before the tool runs — no lifecycle events.
         const result = this.refusedResult(agentName, call.id, error);
         this.emitTrace({
-          type: 'tool:failed', module: 'channels', tool: call.name, callId: call.id,
+          type: 'tool:failed', agentName, module: 'channels', tool: call.name, callId: call.id,
           error: `conversation agent ${agentName}: ${error}`,
         });
         this.pushEvent({
@@ -42843,7 +42851,7 @@ export class AgentFramework {
         const credited = readThrough?.release() ?? null;
         if (publisher && destination) publisher.notePublished(destinationKey(destination), credited);
         const durationMs = Date.now() - startTime;
-        this.traceToolOutcome('channels', call.name, call.id, result, durationMs);
+        this.traceToolOutcome(agentName, 'channels', call.name, call.id, result, durationMs);
         // A successful channel_open plants the agent's feet in the opened
         // channel. The agent's own deliberate open is the strongest "my next
         // words go here" signal in the system — stronger than any injection —
@@ -42929,7 +42937,7 @@ export class AgentFramework {
       .catch((error) => {
         readThrough?.release();
         const err = error instanceof Error ? error : new Error(String(error));
-        this.emitTrace({ type: 'tool:failed', module: 'channels', tool: call.name, callId: call.id, error: err.message });
+        this.emitTrace({ type: 'tool:failed', agentName, module: 'channels', tool: call.name, callId: call.id, error: err.message });
         this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
         this.pushEvent({
           type: 'tool-result',
@@ -43085,7 +43093,7 @@ export class AgentFramework {
       // Where notes follow an error that doesn't end in a stop, it gets one, so each reads as a sentence of its own.
       const said = given.error && !/[.!?]$/.test(given.error) ? `${given.error}.` : given.error;
       const result = given.isError && ignored.length > 0 ? { ...given, error: [said, ...ignored].join(' ') } : given;
-      this.traceToolOutcome('gate', call.name, call.id, result, 0);
+      this.traceToolOutcome(agentName, 'gate', call.name, call.id, result, 0);
       deliver(result);
     };
 
@@ -43377,6 +43385,7 @@ export class AgentFramework {
    */
   /** tune_out tool (residents): enter or cancel a channel tune-out. */
   private dispatchTuneOutToolCall(agentName: string, call: ToolCall): void {
+    this.emitTrace({ type: 'tool:started', agentName, module: 'tune-out', tool: call.name, callId: call.id, input: call.input });
     const input = (call.input ?? {}) as Record<string, unknown>;
     // Inside the calling turn, a name one of the turn's own channels answers
     // to by its id means that channel, as for the channel tools
@@ -43979,7 +43988,7 @@ export class AgentFramework {
       const error = call.name === 'sleep'
         ? `Nothing was set: a sleep quiets the whole agent, not one ${one}.${comeBack}`
         : `Nothing was changed: a sleep is the agent's, so this ${one} can't end one.`;
-      this.emitTrace({ type: 'tool:failed', module: 'gate', tool: call.name, callId: call.id, error: `${agentName}: ${error}` });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'gate', tool: call.name, callId: call.id, error: `${agentName}: ${error}` });
       deliver(this.refusedResult(agentName, call.id, error));
       return;
     }
@@ -43988,7 +43997,7 @@ export class AgentFramework {
     const input = (call.input ?? {}) as { seconds?: number; announce?: boolean; message?: string };
 
     const finish = (result: ToolResult) => {
-      this.emitTrace({ type: 'tool:completed', module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
+      this.emitTrace({ type: 'tool:completed', agentName, module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
       deliver(result);
     };
 
@@ -44148,7 +44157,7 @@ export class AgentFramework {
       } catch (error) {
         result = { success: false, isError: true, error: `fetch_reference couldn't answer: ${thrownText(error)}` };
       }
-      this.traceToolOutcome('workspace', call.name, call.id, result, Date.now() - startTime);
+      this.traceToolOutcome(agentName, 'workspace', call.name, call.id, result, Date.now() - startTime);
       deliver({ ...result, isError: result.isError ?? false });
     })();
   }
@@ -44156,7 +44165,7 @@ export class AgentFramework {
   private dispatchReadImageToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'workspace')): void {
     this.emitTrace({ type: 'tool:started', agentName, module: 'workspace', tool: call.name, callId: call.id, input: call.input });
     const finish = (result: ToolResult): void => {
-      this.traceToolOutcome('workspace', call.name, call.id, result, 0);
+      this.traceToolOutcome(agentName, 'workspace', call.name, call.id, result, 0);
       deliver(result);
     };
     void (async (): Promise<void> => {
@@ -44293,7 +44302,7 @@ export class AgentFramework {
   private dispatchSaveImageToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'workspace')): void {
     this.emitTrace({ type: 'tool:started', agentName, module: 'workspace', tool: call.name, callId: call.id, input: call.input });
     const finish = (result: ToolResult): void => {
-      this.traceToolOutcome('workspace', call.name, call.id, result, 0);
+      this.traceToolOutcome(agentName, 'workspace', call.name, call.id, result, 0);
       deliver(result);
     };
     type Candidate =
@@ -44951,7 +44960,7 @@ export class AgentFramework {
         isError: true,
       };
     }
-    this.traceToolOutcome('agent', call.name, call.id, result, 0);
+    this.traceToolOutcome(agentName, 'agent', call.name, call.id, result, 0);
     deliver(result);
   }
 
@@ -44994,10 +45003,10 @@ export class AgentFramework {
     let result: import('./types/events.js').ToolResult;
     try {
       result = { success: true, data: this.buildEventTagsResult() };
-      this.emitTrace({ type: 'tool:completed', module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
+      this.emitTrace({ type: 'tool:completed', agentName, module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      this.emitTrace({ type: 'tool:failed', module: 'gate', tool: call.name, callId: call.id, error: err.message });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'gate', tool: call.name, callId: call.id, error: err.message });
       this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
       result = { success: false, error: err.message, isError: true };
     }
@@ -45011,12 +45020,12 @@ export class AgentFramework {
     this.eventGate!.handleToolCall()
       .then((result) => {
         const durationMs = Date.now() - startTime;
-        this.emitTrace({ type: 'tool:completed', module: 'gate', tool: call.name, callId: call.id, durationMs });
+        this.emitTrace({ type: 'tool:completed', agentName, module: 'gate', tool: call.name, callId: call.id, durationMs });
         deliver(result);
       })
       .catch((error) => {
         const err = error instanceof Error ? error : new Error(String(error));
-        this.emitTrace({ type: 'tool:failed', module: 'gate', tool: call.name, callId: call.id, error: err.message });
+        this.emitTrace({ type: 'tool:failed', agentName, module: 'gate', tool: call.name, callId: call.id, error: err.message });
         this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
         deliver({ success: false, error: err.message, isError: true });
       });
@@ -45032,7 +45041,7 @@ export class AgentFramework {
     this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     const finish = (result: ToolResult) => {
-      this.traceToolOutcome('gate', call.name, call.id, result, Date.now() - startTime);
+      this.traceToolOutcome(agentName, 'gate', call.name, call.id, result, Date.now() - startTime);
       deliver(result);
     };
     try {
@@ -45097,7 +45106,7 @@ export class AgentFramework {
     this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     const finish = (result: ToolResult) => {
-      this.traceToolOutcome('gate', call.name, call.id, result, Date.now() - startTime);
+      this.traceToolOutcome(agentName, 'gate', call.name, call.id, result, Date.now() - startTime);
       deliver(result);
     };
     const refuse = (error: string) => finish({ success: false, error: `dump_suppressed: ${error}`, isError: true });

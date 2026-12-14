@@ -394,7 +394,19 @@ export type TraceEvent =
   // Tool lifecycle
   | (TraceEventBase & {
       type: 'tool:started';
-      /** The agent whose call this is: for a code_execution script's inner call, the agent that ran the script. */
+      /**
+       * The agent whose call this is: for a code_execution script's inner
+       * call, the agent that ran the script. A call a module or the host
+       * makes (`ModuleContext.callTool`, `executeToolCall`) names the
+       * `callerAgentName` it was given, or `'__ephemeral__'` when it was
+       * given none.
+       *
+       * Every call the dispatcher routes raises `tool:started` before it
+       * runs. These don't: a call refused before routing (a removed tool,
+       * `denyToolsAtDispatch`, `allowedTools`, marked input), which raises
+       * only `tool:failed`; and a module's, channel's or MCPL server's tool
+       * called through `executeToolCall` or `ModuleContext.callTool`.
+       */
       agentName: string;
       module: string;
       tool: string;
@@ -403,6 +415,8 @@ export type TraceEvent =
     })
   | (TraceEventBase & {
       type: 'tool:completed';
+      /** As on `tool:started`. */
+      agentName: string;
       module: string;
       tool: string;
       callId: string;
@@ -410,6 +424,8 @@ export type TraceEvent =
     })
   | (TraceEventBase & {
       type: 'tool:failed';
+      /** As on `tool:started`; a call refused before it started names its agent here only. */
+      agentName: string;
       module: string;
       tool: string;
       callId: string;
