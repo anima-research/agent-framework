@@ -739,6 +739,13 @@ function markedHistory(history: readonly unknown[]): unknown[] {
   });
 }
 
+/** One backscroll item's author, as servers report it: an `author` object, or flat fields. */
+function historyAuthor(item: Record<string, unknown>): { authorId?: string; authorName?: string } {
+  const author = (item.author ?? {}) as { id?: unknown; name?: unknown };
+  const named = (v: unknown) => ((typeof v === 'string' || typeof v === 'number') && v !== '' ? String(v) : undefined);
+  return { authorId: named(author.id) ?? named(item.authorId), authorName: named(author.name) ?? named(item.authorName) };
+}
+
 function withEmbeddedTextMarked(block: unknown): unknown {
   if (block === null || typeof block !== 'object' || (block as { type?: unknown }).type !== 'resource') return block;
   const { resource } = block as { resource?: unknown };
@@ -1051,7 +1058,7 @@ interface ChannelRegistryOptions {
    * decision, so a held message never forms a gate batch (issue #232 gap 3).
    */
   shouldTriggerInference?: (content: string, metadata: Record<string, unknown>) => boolean;
-  /** Marks, caps and flood-holds external bodies (FrameworkConfig.externalContent). */
+  /** Marks a source's `channel_open` backscroll as external (FrameworkConfig.externalContent). */
   externalContent?: ExternalContent;
   /**
    * Whether the most recent delivered inbound message is a fallback speech
@@ -2279,10 +2286,6 @@ export class ChannelRegistry {
         );
       }
 
-      // Marked as external (and capped, or held in a flood) after the wake
-      // filter read it plain; a held message doesn't wake the agent.
-      const admitted = this.externalContent?.admit({ serverId, where: String(message.metadata?.channelName ?? message.channelId),
-        authorId: message.author?.id !== undefined ? String(message.author.id) : undefined, authorName: message.author?.name, tags: message.tags }, convertedContent);
       // Build the incoming event
       const event: McplChannelIncomingEvent = {
         type: 'mcpl:channel-incoming',
@@ -2291,11 +2294,11 @@ export class ChannelRegistry {
         messageId: message.messageId,
         threadId: message.threadId,
         author: message.author,
-        content: admitted?.content ?? convertedContent,
+        content: convertedContent,
         timestamp: message.timestamp,
         metadata: message.metadata,
         ...(message.tags ? { tags: message.tags } : {}),
-        triggerInference: triggerInference && !admitted?.held,
+        triggerInference,
         acceptedAt: Date.now(),
       };
 
@@ -4629,6 +4632,22 @@ export class ChannelRegistry {
     };
   }
 
+  /** A source's backscroll, each item's content marked as external as a
+   *  delivered message of the channel is (FrameworkConfig.externalContent). */
+  private externalHistory(entry: ChannelEntry, history: unknown[]): unknown[] {
+    const external = this.externalContent;
+    if (!external?.isSource(entry.serverId)) return history;
+    const where = entry.descriptor.label || entry.descriptor.id;
+    return history.map((item) => {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
+      const record = item as Record<string, unknown>;
+      const message = { serverId: entry.serverId, where, ...historyAuthor(record) };
+      if (Array.isArray(record.content)) return { ...record, content: external.mark(message, record.content as ContentBlock[]) };
+      if (typeof record.content !== 'string') return item;
+      return { ...record, content: external.mark(message, [{ type: 'text', text: record.content }]).map((b) => (b.type === 'text' ? b.text : '')).join('\n') };
+    });
+  }
+
   /**
    * Record durable desired-open intent, then queue the channel's lifecycle
    * work (applyDesiredChannelState), which tells the server to subscribe and
@@ -5478,7 +5497,7 @@ export class ChannelRegistry {
           channelId: input.channelId,
           serverId: entry.serverId,
           status: alreadyDesiredOpen ? 'reconciled' : 'opened',
-          ...(result.history ? { history: markedHistory(result.history) } : {}),
+          ...(result.history ? { history: this.externalHistory(entry, markedHistory(result.history)) } : {}),
           ...(result.historyTruncated ? { historyTruncated: true } : {}),
         },
       };

@@ -210,15 +210,20 @@ export interface FrameworkConfig {
    * (AgentConfig.proseRouting 'locked'): its turns speak at its lock,
    * whatever arrives.
    */
-  /**
-   * Mark inbound traffic from the named MCPL servers as outside content, with
-   * optional size cap and per-sender flood hold (external-content.ts). Off
-   * when absent: inbound bodies reach the agent as the server sent them.
-   */
-  externalContent?: ExternalContentConfig;
   speech?: {
     locus?: 'delivery' | 'latest-inbound';
   };
+
+  /**
+   * Mark what the named MCPL servers bring in as outside content: their
+   * channel messages, pushes, `channel_open` backscroll and context
+   * injections (`sources`), and the tool results of `toolServers`. Optional
+   * size cap (`cap`, `capToolResults`), with full texts saved in the agent's
+   * workspace, and a per-sender flood hold (`flood`) that never holds a
+   * message addressed to the agent (external-content.ts). Off when absent:
+   * everything reaches the agent as the server sent it.
+   */
+  externalContent?: ExternalContentConfig;
 
   /**
    * IANA zone of the agent's wall clock: it renders wall-clock times for the

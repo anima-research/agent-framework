@@ -5973,7 +5973,9 @@ export class AgentFramework {
     framework.beforeDerive = config.dendrite?.beforeDerive;
     framework.derivationNoticeHook = config.dendrite?.derivationNotice;
     framework.speechLocus = config.speech?.locus ?? 'delivery';
-    if (config.externalContent) framework.externalContent = new ExternalContent(config.externalContent);
+    if (config.externalContent) {
+      framework.externalContent = new ExternalContent(config.externalContent, (name, text) => framework.saveExternalText(name, text));
+    }
     framework.tuneOutOffered = !!config.subconscious?.enabled;
     framework.tuneOutAnnounce = config.tuneOut?.announce !== false;
 
@@ -21281,7 +21283,24 @@ export class AgentFramework {
     // anonymous `user`, so a body stored bare reaches the model as
     // `user: <text>` with the author nowhere (Weft's rig, 2026-10-13). A
     // server that renders the name into the text itself is left as is.
-    const content = presentAuthor({ participant: 'user', content: event.content, metadata }).content;
+    const presented = presentAuthor({ participant: 'user', content: event.content, metadata }).content;
+    // From a host-named source, stored marked as external, the author line
+    // inside the block (FrameworkConfig.externalContent). A coalesced
+    // subject is one row however many messages it folds: no flood count.
+    const external = this.externalContent
+      ? this.externalContent.admit({
+        serverId: event.serverId,
+        where: String(event.metadata?.channelName ?? event.channelId),
+        authorId: event.author?.id || undefined,
+        authorName: event.author?.name || undefined,
+        tags: event.tags,
+      }, presented, !event.coalescingSubject)
+      : { content: presented, wake: true };
+    if (!external) {
+      console.error(`[channel-incoming-held] server=${event.serverId} channel=${logValue(event.channelId)} messageId=${logValue(event.messageId)} reason=flood`);
+      return undefined;
+    }
+    const content = external.content;
 
     // Admission (Dendrite §D, #232 root cause A): decided once, here, before
     // anything downstream acts — the hold, the wake gate, who may be woken,
@@ -21299,7 +21318,7 @@ export class AgentFramework {
       authorId: event.author?.id,
       tags: event.tags,
       addressed,
-      vetoed: event.triggerInference === false,
+      vetoed: event.triggerInference === false || !external.wake,
       targetAgents: event.deliverTo ? [event.deliverTo] : event.targetAgents,
       gateContent: event.content
         .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
@@ -22908,8 +22927,7 @@ export class AgentFramework {
         ...((identity.messageId ?? str(origin.messageId)) ? {} : { eventIdAsMessageId: true as const }),
         threadId: identity.threadId ?? str(origin.threadId),
         author: identity.author ?? { id: str(origin.authorId) ?? '', name: str(origin.authorName) ?? str(origin.authorId) ?? 'Someone' },
-        content: materialized ? this.markMaterialized(occ.serverId, convertBlocks(materialized, 'attachment on push event', occ.serverId), occ.scope.id,
-          str(origin.authorId), str(origin.authorName), push.tags) : push.content,
+        content: materialized ? convertBlocks(materialized, 'attachment on push event', occ.serverId) : push.content,
         timestamp: occ.timestamp,
         metadata: origin,
         tags: push.tags,
@@ -22933,8 +22951,7 @@ export class AgentFramework {
       ...occ.event.event,
       eventId: occ.eventId,
       timestamp: occ.timestamp,
-      ...(materialized ? { content: this.markMaterialized(occ.serverId, convertBlocks(materialized, 'attachment on push event', occ.serverId),
-        occ.event.event.featureSet, undefined, undefined, occ.event.event.tags) } : {}),
+      ...(materialized ? { content: convertBlocks(materialized, 'attachment on push event', occ.serverId) } : {}),
       coalescingSubject,
       // §5.2: the materialized occurrence is consumed by the request being
       // assembled; the wake that started it is not repeated.
@@ -23357,13 +23374,32 @@ export class AgentFramework {
     }
     metadata[INBOUND_SOURCE_KEY] = source;
 
-    const content = [...event.content];
     // The delivered body's version identity, before any host decoration
-    // (the closed-channel invitation below). Every push that reaches here
-    // gets one, written over any value the adapter's origin carried. (A
-    // visibly-empty push is refused at admission; the silent-heartbeat marker
-    // stores nothing, so its metadata is never kept.)
-    metadata.sourceBodyDigest = sourceBodyDigest(content);
+    // (the external marking and the closed-channel invitation below). Every
+    // push that reaches here gets one, written over any value the adapter's
+    // origin carried. (A visibly-empty push is refused at admission; the
+    // silent-heartbeat marker stores nothing, so its metadata is never kept.)
+    metadata.sourceBodyDigest = sourceBodyDigest(event.content);
+    // From a host-named source, stored marked as external
+    // (FrameworkConfig.externalContent); the gate reads the body as sent.
+    const pushOrigin = (event.origin ?? {}) as Record<string, unknown>;
+    const author = (pushOrigin.author ?? {}) as { id?: unknown; name?: unknown };
+    const named = (v: unknown) => ((typeof v === 'string' || typeof v === 'number') && v !== '' ? String(v) : undefined);
+    const external = this.externalContent
+      ? this.externalContent.admit({
+        serverId: event.serverId,
+        where: String(pushOrigin.channelName ?? pushOrigin.channelId ?? event.featureSet),
+        authorId: named(pushOrigin.authorId) ?? named(author.id),
+        authorName: named(pushOrigin.authorName) ?? named(author.name),
+        tags: event.tags,
+      }, event.content, !event.coalescingSubject)
+      : { content: event.content, wake: true };
+    if (!external) {
+      console.error(`[push-event-held] server=${event.serverId} eventId=${logValue(event.eventId ?? '')} reason=flood`);
+      return undefined;
+    }
+    const content = [...external.content];
+    const gateBlocks = [...event.content];
     if (triggerChannel) {
       const origin = (event.origin ?? {}) as Record<string, unknown>;
       const invitation = this.buildClosedChannelInvitation({
@@ -23381,6 +23417,7 @@ export class AgentFramework {
       });
       if (invitation) {
         content.push(invitation.block);
+        gateBlocks.push(invitation.block);
         Object.assign(metadata, invitation.metadataPatch);
       }
     }
@@ -23403,9 +23440,9 @@ export class AgentFramework {
       authorId: typeof event.origin?.authorId === 'string' ? event.origin.authorId : undefined,
       tags: event.tags,
       addressed: isAddressedMessage(event.tags),
-      vetoed: event.triggerInference === false,
+      vetoed: event.triggerInference === false || !external.wake,
       targetAgents: event.targetAgents,
-      gateContent: content
+      gateContent: gateBlocks
         .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
         .map((b) => b.text)
         .join('\n'),
@@ -38050,7 +38087,7 @@ export class AgentFramework {
     this.featureSetManager = new FeatureSetManager(
       (event) => this.emitTrace(event),
     );
-    this.hookOrchestrator = new HookOrchestrator(this.mcplServerRegistry, this.featureSetManager);
+    this.hookOrchestrator = new HookOrchestrator(this.mcplServerRegistry, this.featureSetManager, this.externalContent);
     this.toolLifecycleEmitter = new ToolLifecycleEmitter({
       observers: () => this.mcplServerRegistry?.getAllServers() ?? [],
       configFor: (serverId) => this.mcplServerConfigs.get(serverId)?.toolLifecycle,
@@ -38085,7 +38122,6 @@ export class AgentFramework {
         this.noteInboundAccepted(source);
         return source;
       },
-      this.externalContent,
     );
 
     // Server-initiated inference router (Step 6)
@@ -42059,9 +42095,11 @@ export class AgentFramework {
     const forScript = this.scriptToolWaiters?.has(call.id) ?? false;
     const reading = async (result: { content?: unknown; isError?: boolean; structuredContent?: unknown }, mcpl: boolean): Promise<ToolResult> => {
       if (!forScript || !Object.prototype.hasOwnProperty.call(result, 'structuredContent')) {
-        return this.mcpToolResult(result, call.id, mcpl, serverId, call.name);
+        return this.mcpToolResult(result, call.id, mcpl, serverId, call.name, forScript);
       }
-      const direct = AgentFramework.directToolResult(result, serverId, call.name);
+      const direct = this.externalContent
+        ? this.externalContent.toolResult(serverId, call.name, AgentFramework.directToolResult(result, serverId, call.name), false)
+        : AgentFramework.directToolResult(result, serverId, call.name);
       if (mcpl) {
         if (!Array.isArray(direct.data)) return direct;
         // Each block by the classifier, then what's nested in each, at any
@@ -42395,9 +42433,32 @@ export class AgentFramework {
     return { success: true, data: result.content, ...structured };
   }
 
-  /** A coalesced subject's materialized body, marked as the body it stands for was (FrameworkConfig.externalContent). */
-  private markMaterialized(serverId: string, content: ContentBlock[], where: string, authorId?: string, authorName?: string, tags?: string[]): ContentBlock[] {
-    return this.externalContent?.admit({ serverId, where, authorId, authorName, tags }, content, false).content ?? content;
+  /** Pending writes of externalContent's files, by path, so a rewrite never lands before the one it replaces. */
+  private readonly externalWrites = new Map<string, Promise<void>>();
+
+  /**
+   * Save a text externalContent took out of context (a capped body's full
+   * text, a sender's held messages) under `<first writable mount>/external/`,
+   * where the agent's workspace tools can open it. Returns that path at once;
+   * the write goes on in the background, and a failure is logged. Null when
+   * there is no mount to keep it in.
+   */
+  private saveExternalText(name: string, text: string): string | null {
+    const workspace = this.getWorkspaceModule();
+    const mount = workspace ? this.firstWritableMountName(workspace) : null;
+    if (!workspace || !mount) return null;
+    const path = `${mount}/external/${name}`;
+    const write = (this.externalWrites.get(path) ?? Promise.resolve()).then(async () => {
+      try {
+        const written = await workspace.writeBinary(path, Buffer.from(text, 'utf8'), 'text/plain');
+        if (!written.success) console.error(`[external] saving ${path} failed: ${written.error ?? 'the workspace refused the write'}`);
+      } catch (error) {
+        console.error(`[external] saving ${path} failed:`, error);
+      }
+    });
+    this.externalWrites.set(path, write);
+    void write.then(() => { if (this.externalWrites.get(path) === write) this.externalWrites.delete(path); });
+    return path;
   }
 
   /**
@@ -42421,8 +42482,20 @@ export class AgentFramework {
     mcplPeer: boolean,
     serverId: string,
     callName: string,
+    forScript = false,
   ): Promise<ToolResult> {
-    if (this.externalContent) result = this.externalContent.toolResult(serverId, callName, result);
+    const read = await this.readMcpToolResult(result, callId, mcplPeer, serverId, callName);
+    // Marked and capped as the model reads it (FrameworkConfig.externalContent); a script's call isn't capped.
+    return this.externalContent ? this.externalContent.toolResult(serverId, callName, read, !forScript) : read;
+  }
+
+  private async readMcpToolResult(
+    result: { content?: unknown; isError?: boolean; structuredContent?: unknown },
+    callId: string,
+    mcplPeer: boolean,
+    serverId: string,
+    callName: string,
+  ): Promise<ToolResult> {
     const hasStructured = Object.prototype.hasOwnProperty.call(result, 'structuredContent');
     if (!mcplPeer) {
       // The date and call id make a saved payload's name readable; the UUID

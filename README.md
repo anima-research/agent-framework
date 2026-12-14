@@ -648,45 +648,61 @@ stop, and at a start that finds changes since. Audit lines are
 
 #### External content marking
 
-`FrameworkConfig.externalContent` marks inbound traffic from the MCPL servers
-a host names as outside content, so the model can tell text a third party
-wrote from its host's and operator's own lines. Off when absent.
+`FrameworkConfig.externalContent` marks what the MCPL servers a host names
+bring in as outside content, so the model can tell text a third party wrote
+from its host's and operator's own lines. Off when absent.
 
 ```ts
 externalContent: {
-  sources: ['discord', 'mail'],           // server ids whose messages/pushes are external
+  sources: ['discord', 'mail'],           // channel messages, pushes, backscroll, injections
+  toolServers: ['discord', 'browser'],    // tool results (discord's fetch_history, a browser's page)
   labels: { discord: 'chat' },            // name shown in src= (default: the id)
   signed: ['mail'],                       // servers that verify the author themselves
   hostLinePattern: /\[host\b|operator:/, // body lines that open like this get a leading \
   exempt: (m) => m.tags?.includes('operator') ?? false, // passes untouched
-  cap: {},                                // >8,000 chars -> 3,000-char preview + file path
+  cap: {},                                // >8,000 chars -> 3,000-char preview + workspace path
   flood: { exempt: (m) => m.authorId === 'lead' }, // >30 msgs or 60k chars per sender per 10 min -> held
-  capToolResults: ['web'],                // these tool servers' results get the cap too
-  toolServers: ['browser', 'web'],        // these tool servers' results are marked external too
-  spillDir: '/var/lib/agent/inbound',     // required with cap, flood or capToolResults
+  capToolResults: ['browser'],            // these servers' results get the cap too
 }
 ```
 
-Each body from a source (channel message, push, or a server's render of a
-coalesced subject) is stored as:
+Each body from a source (a channel message, a push, a server's render of a
+coalesced subject, an item of `channel_open`'s backscroll, a
+`context/beforeInference` injection) is stored as:
 
 ```
 <<external src="chat:#general" from="name(id)" signed="no" n="7f3a9c1e">>
-...body...
+eve: ...body...
 <</external n="7f3a9c1e">>
 ```
 
 The nonce is fresh per message; the attributes come from the host's own facts
-(server id, channel, the author the server reported), quoted so they can't
-break the line. Inside the body `<<external` / `<</external` lose their `<<`.
-The wake filter (`shouldTriggerInference`) reads the plain body; marking
-happens after it. A flood-held message is appended to
-`spillDir/held/<server>-<sender>.jsonl` and arrives as one marked line that
-doesn't wake the agent; flood counts are in memory and start over at a
-restart. A result of a tool on a `toolServers` server (a browser, a web
-fetch: the agent asked, a third party wrote it) is marked the same way, as
-`src="<server>:<tool>" signed="no"`, error results included; only its
-content blocks are marked, `structuredContent` passes as it is. This is marking, not a sandbox: it shows where outside text starts
+(server id, channel, the author the server reported), kept to one line and
+quoted so they can't break it. Inside the block `<<external` / `<</external`
+lose their `<<`, and a line that opens like `hostLinePattern` (past any
+invisible characters) gets a leading `\`. The author line the framework writes
+in front of a channel message is inside the block. Marking happens where the
+body is stored: the wake filter, the wake gate's rules, the coalescer and the
+body's digest read it as the server sent it.
+
+`sources` doesn't mark a server's tool results: a chat server's own history
+tools (`fetch_history`, `get_channel_history`) bring back the same strangers'
+text, so list such a server in `toolServers` too. A `toolServers` result is
+marked as the model reads it, `src="<server>:<tool>" signed="no"`, error
+results included; the `structuredContent` a script receives passes as it is.
+
+A capped body's full text, and a sender's held messages, are saved under
+`<first writable workspace mount>/external/`, where the agent's workspace
+tools open them; with no such mount the preview says the rest couldn't be
+saved. `capToolResults` caps a model-issued call's result before the
+framework's own `toolResultInlineMaxChars` (default 24,000) does; a script's
+calls aren't capped by it. In a flood, the first held message of a run is
+stored as one short line that doesn't wake the agent, the rest of the run
+stores nothing, and the sender's next message that gets through says how
+many were held. Only messages let through count toward the window, so the
+hold limits a sender's rate. A message addressed to the agent (a mention, a
+reply, a DM) is never held. Flood counts are in memory and start over at a
+restart. This is marking, not a sandbox: it shows where outside text starts
 and ends, and doesn't stop a model from following what's inside.
 
 #### Tool presence and toolsets (RFC-014)
