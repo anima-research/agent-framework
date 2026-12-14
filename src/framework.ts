@@ -3251,6 +3251,9 @@ const MAINTENANCE_TICKS_PER_PASS = 8;
  *  startup's delivery. */
 const FAILED_CREATE_TEARDOWN_TIMEOUT_MS = 30_000;
 const ABANDON_GRACE_MS = 10_000;
+/** How many times an ephemeral run's refused start compresses and compiles again, and the ticks it runs each time. */
+const EPHEMERAL_START_COMPRESSION_ROUNDS = 16;
+const EPHEMERAL_START_TICKS_PER_ROUND = 4;
 
 const testAbandonGraces = new WeakMap<AgentFramework, number>();
 
@@ -8112,6 +8115,43 @@ export class AgentFramework {
       console.error(`[budget-hold] agent=${agent.name}: could not read the rows its held turn stands on, so a surgery checks its wake's rows alone:`, error);
     }
     return { standsOn, ownRows: rows };
+  }
+
+  /**
+   * An ephemeral run's start, compiled again while its compile is refused
+   * for its budget and its context has compression pending: between
+   * compiles its compression runs here, a few ticks a round, each counted as
+   * the run's progress. A resident's refused start is the budget hold's
+   * (holdForBudgetRefusal); an ephemeral run has no hold, and the background
+   * drain doesn't wait for its start, so a fork's copied context, or a run
+   * that read large files, ended at its first refused compile. Past
+   * EPHEMERAL_START_COMPRESSION_ROUNDS, or once nothing is pending, the
+   * refusal goes to the error policy as before.
+   */
+  private async compressingEphemeralStart<T>(agent: Agent, start: () => Promise<T>): Promise<T> {
+    for (let round = 1; ; round++) {
+      try {
+        return await start();
+      } catch (error) {
+        if (!this.ephemeralRuns.has(agent.name) || !(error instanceof Error)) throw error;
+        const { errorType } = this.classifyInferenceError(error);
+        if (errorType !== 'over_budget' && errorType !== 'context_refusal') throw error;
+        if (round > EPHEMERAL_START_COMPRESSION_ROUNDS) throw error;
+        const cm = agent.getContextManager();
+        // As a maintenance pass does: a chunk whose request carries tool
+        // blocks (a fork's copied history) is deferred until the tools are set.
+        cm.setToolDefinitions(this.compressionToolsForAgent(agent.name));
+        let ticks = 0;
+        while (ticks < EPHEMERAL_START_TICKS_PER_ROUND && this.compressionPending(agent)
+          && !this.providerAdmissionClosed && !this.surgeryHold && this.agents.get(agent.name) === agent) {
+          await cm.tick();
+          ticks++;
+          this.touchEphemeralRun(agent.name);
+        }
+        if (ticks === 0) throw error;
+        console.error(`[ephemeral-start] ${agent.name}: compile refused (${errorType}); ran ${ticks} compression tick(s), compiling again (round ${round} of ${EPHEMERAL_START_COMPRESSION_ROUNDS})`);
+      }
+    }
   }
 
   private compressionPending(agent: Agent): boolean {
@@ -29658,13 +29698,13 @@ export class AgentFramework {
         noteRequestSent,
         noteThinkingDropped,
         carriedBodies,
-      } = await agent.startStreamWithInjections(tools, injections, undefined, compressionTools, {
+      } = await this.compressingEphemeralStart(agent, () => agent.startStreamWithInjections(tools, injections, undefined, compressionTools, {
         silentHeartbeat: trigger?.silentHeartbeat,
         // This turn's retries are the framework's (errorPolicy below), not
         // membrane's inside each attempt.
         membraneRetries: false,
         inferenceBounds: this.inferenceBounds,
-      });
+      }));
       if (trigger) delete (trigger as MarkedRequest)[BUDGET_WAIT];
       if (trigger && released && budgetWaitOf(released.turn)) {
         const { [BUDGET_WAIT]: _wait, ...turn } = released.turn as MarkedRequest;
