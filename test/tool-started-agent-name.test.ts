@@ -1,10 +1,4 @@
-/**
- * Tool traces name the agent whose call it is (TraceEvent agentName): on
- * the model's path, for a code_execution script and its inner calls, on the
- * routes the framework answers itself, and on a refusal. Two agents, and
- * every call made as the one that isn't first, so the name can't come from
- * the agent list. `tool:started` is still emitted before the handler runs.
- */
+// Calls are made as the second agent, so the name can't come from the agent list.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
