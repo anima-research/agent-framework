@@ -1517,6 +1517,8 @@ test("an abandoned guarded round with no usage sample counts and notes its respo
     const withheld = h.framework.queryInferenceLogs({ agentName: 'assistant' }).entries.map((e) => e.entry)
       .find((e) => e.stopReason === 'refusal');
     assert.deepEqual(withheld?.tokenUsage, { input: 10, output: 5 }, "the withheld stream's entry carries the response's usage");
+    assert.deepEqual((withheld?.response as NormalizedResponse).raw, { response: refused().raw.response },
+      'its response leaves out the request membrane returns beside the reply');
   } finally { await h.framework.stop(); }
 });
 

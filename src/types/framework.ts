@@ -727,11 +727,14 @@ export interface InferenceLogEntry {
   error?: string;
   /** `error` in the framework's words, with no provider's text: what an agent may be shown of it */
   errorWords?: string;
-  /** Request data or blob ID if large. A stream the framework ended at a
+  /** Request data or blob ID if large: the last request the provider was
+   *  sent, or the compiled request where the stream has no response to name
+   *  it. A stream the framework ended at a
    *  tool boundary (stopReason 'turn_ended', 'context_budget' or
    *  'physical_window') records a note in place of the body. */
   request: unknown | { blobId: string };
-  /** Response data or blob ID if large (only if successful) */
+  /** Response data or blob ID if large (only if successful), without the
+   *  request membrane returns beside it. Older entries repeat it here. */
   response?: unknown | { blobId: string };
   durationMs: number;
   /** The stream's usage: its final response's, or, for a stream that ended

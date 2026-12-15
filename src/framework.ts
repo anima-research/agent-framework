@@ -30113,6 +30113,9 @@ export class AgentFramework {
     };
     // A turn that ended successfully: with its final response (natural
     // completion), or without one, when a tool result with endTurn ended it.
+    // Membrane's `raw` carries the last request it sent, which holds the
+    // compiled one and every round after it: the entry's request is that one,
+    // and its response leaves it out, so the context is stored once.
     const completeTurn = (usage: DetailedUsage | undefined, durationMs: number, response?: NormalizedResponse): void => {
       // The trace, the session totals and the log entry all say the same.
       const used = usage ?? latestUsage;
@@ -30127,8 +30130,8 @@ export class AgentFramework {
       logStream(response
         ? {
             success: true,
-            request: compiledRequest ?? { note: 'streaming request' },
-            response: response.raw ?? { note: 'streaming response' },
+            request: response.raw?.request ?? compiledRequest ?? { note: 'streaming request' },
+            response: response.raw ? { ...response.raw, request: undefined } : { note: 'streaming response' },
             durationMs,
             tokenUsage,
             stopReason: response.stopReason,
@@ -31252,7 +31255,9 @@ export class AgentFramework {
                 countUsage(abandoned);
                 logStream({
                   success: false, error: 'Tool output withheld by the guard', errorWords: 'Tool output withheld by the guard',
-                  request: compiledRequest ?? {}, response, durationMs, tokenUsage, stopReason: 'refusal',
+                  request: response.raw?.request ?? compiledRequest ?? {},
+                  response: { ...response, raw: { ...response.raw, request: undefined } },
+                  durationMs, tokenUsage, stopReason: 'refusal',
                 });
                 console.error(`[tool-result-guard] agent=${agent.name} withheld ${withheld.length} result(s); retrying inference`);
                 this.emitTrace({
