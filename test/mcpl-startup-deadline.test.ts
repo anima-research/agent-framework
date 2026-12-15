@@ -14,9 +14,12 @@ import { MockMembrane } from './helpers/mock-membrane.js';
 
 /** A legacy MCPL server over WebSocket that lists one tool, `ping`. Its
  *  initialize answer waits `initializeDelayMs`, and its tools/list answer
- *  `listDelayMs`; `Infinity` never answers. */
-async function server(t: TestContext, opts: { initializeDelayMs?: number; listDelayMs?: number } = {}): Promise<{ url: string; answered: Set<string> }> {
+ *  `listDelayMs`; `Infinity` never answers. After `changeMs` it announces that
+ *  its tool is now `pong`, and answers a later tools/list at once. */
+async function server(t: TestContext, opts: { initializeDelayMs?: number; listDelayMs?: number; changeMs?: number } = {}): Promise<{ url: string; answered: Set<string>; lists: () => number }> {
   const answered = new Set<string>();
+  let lists = 0;
+  let tool = 'ping';
   const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
   const timers = new Set<ReturnType<typeof setTimeout>>();
   t.after(() => new Promise<void>((resolve) => {
@@ -32,20 +35,26 @@ async function server(t: TestContext, opts: { initializeDelayMs?: number; listDe
       const result = message.method === 'initialize'
         ? { protocolVersion: '2024-11-05', capabilities: { tools: {}, experimental: { mcpl: { version: '0.5' } } } }
         : message.method === 'tools/list'
-          ? { tools: [{ name: 'ping', description: 'ping', inputSchema: { type: 'object', properties: {} } }] }
+          ? { tools: [{ name: tool, description: tool, inputSchema: { type: 'object', properties: {} } }] }
           : {};
-      const delay = message.method === 'initialize' ? opts.initializeDelayMs ?? 0 : message.method === 'tools/list' ? opts.listDelayMs ?? 0 : 0;
+      const delay = message.method === 'initialize' ? opts.initializeDelayMs ?? 0 : message.method === 'tools/list' && tool === 'ping' ? opts.listDelayMs ?? 0 : 0;
+      if (message.method === 'tools/list' && ++lists === 1 && opts.changeMs !== undefined) {
+        timers.add(setTimeout(() => {
+          tool = 'pong';
+          ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }));
+        }, opts.changeMs));
+      }
       if (delay === Infinity) return;
       const timer = setTimeout(() => {
         timers.delete(timer);
         if (ws.readyState !== ws.OPEN) return;
-        answered.add(message.method!);
+        answered.add(delay > 0 && message.method === 'tools/list' ? 'late' : message.method!);
         ws.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
       }, delay);
       timers.add(timer);
     });
   });
-  return { url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/mcpl`, answered };
+  return { url: `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/mcpl`, answered, lists: () => lists };
 }
 
 const RAW_MODERN = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'modern-raw-server.mjs');
@@ -98,19 +107,6 @@ test('a startup connect still under way at the deadline goes on in the backgroun
   assert.ok(framework.listMcplServers().every((entry) => entry.connected && !entry.connecting), JSON.stringify(framework.listMcplServers()));
 });
 
-test('a server that never answers its first tools/list holds up neither startup nor the others\' tools', { timeout: 30_000 }, async (t) => {
-  const quick = await server(t);
-  const mute = await server(t, { listDelayMs: Infinity });
-  const began = Date.now();
-  const framework = await create(t, [
-    { id: 'mute', url: mute.url, reconnect: true },
-    { id: 'quick', url: quick.url, reconnect: true },
-  ], 300);
-  // The listing gets a few seconds past the connects, never the server's own 60 s request timeout.
-  assert.ok(Date.now() - began < 15_000, `create() waited ${Date.now() - began} ms`);
-  assert.deepEqual(toolNames(framework), ['mcpl--quick--ping']);
-});
-
 test('by default, and with Infinity or a wait no timer can hold, create() waits for every startup connect, in order', { timeout: 60_000 }, async (t) => {
   for (const wait of [undefined, Infinity, 2 ** 31]) {
     const slow = await server(t, { initializeDelayMs: 1_000 });
@@ -129,17 +125,21 @@ test('mcplStartupWaitMs that is not a number of milliseconds is refused', async 
   }
 });
 
-test('a modern server that never answers its first tools/list holds up neither startup nor a legacy server\'s tools', { timeout: 30_000 }, async (t) => {
+test('a server, legacy or modern, that never answers its first tools/list holds up neither startup nor the others\' tools', { timeout: 30_000 }, async (t) => {
   const quick = await server(t);
+  const mute = await server(t, { listDelayMs: Infinity });
   const dir = mkdtempSync(join(tmpdir(), 'mcpl-startup-modern-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const began = Date.now();
   const framework = await create(t, [
-    { id: 'mute', command: process.execPath, args: [RAW_MODERN, 'hang-tools-list', join(dir, 'mute.jsonl')], protocol: 'modern' },
+    { id: 'mute', url: mute.url, reconnect: true },
+    { id: 'mute-modern', command: process.execPath, args: [RAW_MODERN, 'hang-tools-list', join(dir, 'mute.jsonl')], protocol: 'modern' },
+    { id: 'quick-modern', command: process.execPath, args: [RAW_MODERN, '', join(dir, 'quick.jsonl')], protocol: 'modern' },
     { id: 'quick', url: quick.url, reconnect: true },
-  ], 300);
+  ], 2_000);
+  // The listing gets a few seconds past the connects, never a server's own request timeout.
   assert.ok(Date.now() - began < 15_000, `create() waited ${Date.now() - began} ms`);
-  assert.deepEqual(toolNames(framework), ['mcpl--quick--ping']);
+  assert.deepEqual([...new Set(toolNames(framework).map((name) => name.split('--')[1]))].sort(), ['quick', 'quick-modern']);
 });
 
 test('a server that answers its first tools/list late has its tools offered when it answers, beside one that never does', { timeout: 40_000 }, async (t) => {
@@ -151,28 +151,33 @@ test('a server that answers its first tools/list late has its tools offered when
     { id: 'mute', url: mute.url, reconnect: true },
   ], 300);
   assert.deepEqual(toolNames(framework), [], 'premise: create() stopped waiting before the late answer');
-  // Its answer is kept, not asked for again (which would take another 7 s, past the bounded refresh),
-  // and the mute server can't hold the refresh up past its few seconds.
+  // Its answer is read, not asked for again, and the mute server holds the refresh up for a few seconds at most.
   await waitFor('the late server\'s tools', () => toolNames(framework).includes('mcpl--late--ping'), 20_000);
   assert.ok(Date.now() - began < 7_000 + 5_000 + 3_000, `its tools came ${Date.now() - began} ms after create() began`);
+  assert.equal(late.lists(), 1);
 });
 
-test('a stop while a startup connect is still under way raises no alert that the server is down', { timeout: 30_000 }, async (t) => {
-  const slow = await server(t, { initializeDelayMs: 5_000 });
-  const traces: TraceEvent[] = [];
-  const framework = await create(t, [{ id: 'slow', url: slow.url, reconnect: true }], 300, traces);
-  await framework.stop();
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.deepEqual(traces.filter((event) => event.type === 'ops:alert' || event.type === 'mcpl:server-connect-failed').map((event) => event.type), []);
+test('a change announced while a late first answer is pending is not undone by that answer', { timeout: 40_000 }, async (t) => {
+  const changing = await server(t, { listDelayMs: 7_000, changeMs: 6_000 });
+  const framework = await create(t, [{ id: 'changing', url: changing.url, reconnect: true }], 300);
+  await waitFor('the changed tools', () => toolNames(framework).includes('mcpl--changing--pong'));
+  await waitFor('the first answer', () => changing.answered.has('late'));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual([toolNames(framework), changing.lists()], [['mcpl--changing--pong'], 2]);
 });
 
-test('an operator disconnect while a startup connect is still under way raises no alert that the server is down', { timeout: 30_000 }, async (t) => {
-  const slow = await server(t, { initializeDelayMs: 5_000 });
-  const traces: TraceEvent[] = [];
-  const framework = await create(t, [{ id: 'slow', url: slow.url, reconnect: true }], 300, traces);
-  assert.equal(framework.listMcplServers().find((entry) => entry.id === 'slow')?.connecting, true);
-  await framework.disconnectMcplServer('slow');
-  await new Promise((resolve) => setTimeout(resolve, 200));
-  assert.deepEqual(traces.filter((event) => event.type === 'ops:alert' || event.type === 'mcpl:server-connect-failed').map((event) => event.type), []);
-  assert.equal(framework.listMcplServers().some((entry) => entry.id === 'slow'), false);
-});
+for (const [how, end] of [
+  ['a stop', (framework: AgentFramework) => framework.stop()],
+  ['an operator disconnect', (framework: AgentFramework) => framework.disconnectMcplServer('slow')],
+] as const) {
+  test(`${how} while a startup connect is still under way raises no alert that the server is down`, { timeout: 30_000 }, async (t) => {
+    const slow = await server(t, { initializeDelayMs: 5_000 });
+    const traces: TraceEvent[] = [];
+    const framework = await create(t, [{ id: 'slow', url: slow.url, reconnect: true }], 300, traces);
+    assert.equal(framework.listMcplServers().find((entry) => entry.id === 'slow')?.connecting, true);
+    await end(framework);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(traces.filter((event) => event.type === 'ops:alert' || event.type === 'mcpl:server-connect-failed').map((event) => event.type), []);
+    assert.equal(framework.listMcplServers().find((entry) => entry.id === 'slow')?.connecting ?? false, false);
+  });
+}

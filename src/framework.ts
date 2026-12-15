@@ -3250,8 +3250,8 @@ const MAINTENANCE_TICKS_PER_PASS = 8;
  *  together, and then on awareness drains still running, such as its
  *  startup's delivery. */
 const FAILED_CREATE_TEARDOWN_TIMEOUT_MS = 30_000;
-/** The least time a bounded tools/list (FrameworkConfig.mcplStartupWaitMs) gives the servers it asks. */
-const MCPL_STARTUP_LIST_GRACE_MS = 5_000;
+/** How long a bounded tools/list (FrameworkConfig.mcplStartupWaitMs) waits for the servers' answers. */
+const MCPL_LIST_WAIT_MS = 5_000;
 
 /** FrameworkConfig.mcplStartupWaitMs as a wait in ms: unset, Infinity or a
  *  value no timer can wait for means every server is waited for. */
@@ -5509,13 +5509,10 @@ export class AgentFramework {
   private mcplToolRefreshPending = false;
   /** Whether the refresh queued behind the one in flight is a bounded one (handleToolsListChanged). */
   private mcplToolRefreshPendingBounded = false;
-  /** Startup connects create() stopped waiting for, still under way (listMcplServers' `connecting`). */
+  /** Startup connects still under way (listMcplServers' `connecting`); a disconnect takes its id out. */
   private mcplStartupConnecting = new Set<string>();
-  /** Ids whose startup connect, still under way, an operator disconnect
-   *  ended: its failure is the disconnect's doing, not the server's. */
-  private mcplStartupDisconnected = new Set<string>();
-  /** Late tools/list answers by connection, with the close count asked under; the next refresh reads one. */
-  private mcplLateListings?: WeakMap<McplServerConnection | ModernMcpConnection, { closes: number; listing: unknown }>;
+  /** By server id, a bounded listing's tools/list request whose answer hasn't been read (toolsListOf). */
+  private mcplAskedListings?: Map<string, { connection: McplServerConnection | ModernMcpConnection; closes: number; answer: Promise<unknown> }>;
   /** Maps tool prefix → serverId for dispatch routing. */
   private mcplPrefixMap: Map<string, string> = new Map();
   /** Namespaced tool name → the server whose tools/list produced it, from
@@ -38374,132 +38371,92 @@ export class AgentFramework {
       featureSets: true,
     } as McplHostCapabilities;
 
-    const failed = (config: McplServerConfig, error: unknown): null => {
-      // An accounting failure ends startup. create()'s release closes every
-      // server connected so far, within its deadline.
-      if (error instanceof DiscordAwarenessAccountingError) throw error;
-      // A connect the framework's stop ended isn't the server's failure.
-      if (this.stopHasBegun()) {
-        console.error(`[mcpl] server "${config.id}": its startup connect ended as the framework stopped`);
+    const connect = async (config: McplServerConfig) => {
+      this.mcplStartupConnecting.add(config.id);
+      try {
+        // Stage every startup connection with both planes closed, and open
+        // them together once all are staged, so startup does not depend on
+        // server order.
+        return await this.connectMcplServerInternal(config, true);
+      } catch (error) {
+        // An accounting failure ends startup. create()'s release closes every
+        // server connected so far, within its deadline.
+        if (error instanceof DiscordAwarenessAccountingError) throw error;
+        // One a stop or an operator's disconnect ended isn't the server's failure.
+        if (this.stopHasBegun() || !this.mcplStartupConnecting.has(config.id)) {
+          console.error(`[mcpl] server "${config.id}": its startup connect was ended by a stop or a disconnect`);
+          return null;
+        }
+        // Fail-open: log and continue with remaining servers
+        const err = error instanceof Error ? error : new Error(String(error));
+        const message = redactServerText(err.message, config);
+        console.error(`Failed to connect MCPL server "${config.id}": ${message}${withStderr(err, (text) => redactServerText(text, config))}`);
+        // Whether anything retries is the registered connection's to say:
+        // usually nothing is left registered, but a legacy connect whose
+        // setup threw after its handshake leaves a reconnecting stub, and a
+        // launch that couldn't be reaped leaves a connection that won't
+        // reconnect. A protocol-version verdict and a refused configuration
+        // never retry.
+        const left = this.modernServers().get(config.id) ?? this.mcplServerRegistry?.getServer(config.id);
+        const stderrTail = stderrTailOf(err);
+        this.emitTrace({
+          type: 'mcpl:server-connect-failed',
+          serverId: config.id,
+          error: message,
+          ...(stderrTail === undefined ? {} : { stderrTail: redactServerText(stderrTail, config) }),
+          attempt: 0,
+          willRetry: !!left?.willReconnect,
+        });
+        // So the server doesn't vanish quietly: nothing connects it again on
+        // its own, so alert at once. One that connected before its setup
+        // threw is still connected, and gets no alert.
+        if (!left?.willReconnect && !left?.isConnected) {
+          this.opsAlert('mcpl-down', config.id, `MCPL server not connected at startup, and this host won't retry it on its own: ${message}`);
+        }
         return null;
+      } finally {
+        this.mcplStartupConnecting.delete(config.id);
       }
-      // Nor is one an operator's disconnect ended.
-      if (this.mcplStartupDisconnected?.delete(config.id)) {
-        console.error(`[mcpl] server "${config.id}": its startup connect ended as it was disconnected`);
-        return null;
-      }
-      // Fail-open: log and continue with remaining servers
-      const err = error instanceof Error ? error : new Error(String(error));
-      const message = redactServerText(err.message, config);
-      console.error(`Failed to connect MCPL server "${config.id}": ${message}${withStderr(err, (text) => redactServerText(text, config))}`);
-      // Whether anything retries is the registered connection's to say:
-      // usually nothing is left registered, but a legacy connect whose
-      // setup threw after its handshake leaves a reconnecting stub, and a
-      // launch that couldn't be reaped leaves a connection that won't
-      // reconnect. A protocol-version verdict and a refused configuration
-      // never retry.
-      const left = this.modernServers().get(config.id) ?? this.mcplServerRegistry?.getServer(config.id);
-      const stderrTail = stderrTailOf(err);
-      this.emitTrace({
-        type: 'mcpl:server-connect-failed',
-        serverId: config.id,
-        error: message,
-        ...(stderrTail === undefined ? {} : { stderrTail: redactServerText(stderrTail, config) }),
-        attempt: 0,
-        willRetry: !!left?.willReconnect,
-      });
-      // So the server doesn't vanish quietly: nothing connects it again on
-      // its own, so alert at once. One that connected before its setup
-      // threw is still connected, and gets no alert.
-      if (!left?.willReconnect && !left?.isConnected) {
-        this.opsAlert('mcpl-down', config.id, `MCPL server not connected at startup, and this host won't retry it on its own: ${message}`);
-      }
-      return null;
     };
+    const deadline = Date.now() + startupWaitMs;
+    if (startupWaitMs === Infinity) {
+      for (const config of serverConfigs) await connect(config);
+    } else {
+      let waiting = true;
+      await AgentFramework.settledBy(deadline, Promise.all(serverConfigs.map(async (config) => {
+        try {
+          const connection = await connect(config);
+          if (!waiting && connection) this.openLateStartupConnect(connection);
+        } catch (error) {
+          if (waiting) throw error;
+          const message = redactServerText(error instanceof Error ? error.message : String(error), config);
+          if (!this.stopHasBegun()) this.opsAlert('mcpl-down', config.id, `MCPL server's startup connect failed after startup: ${message}`);
+        }
+      })));
+      waiting = false;
+      if (this.mcplStartupConnecting.size > 0) {
+        console.error(`[mcpl] startup goes on without ${[...this.mcplStartupConnecting].map((id) => `"${id}"`).join(', ')}, still connecting after ${startupWaitMs} ms; each is opened when its connect is done`);
+      }
+    }
+
     // Every startup connection is staged with its grant established: open
     // them together (a quiesced boot keeps data planes held). Awareness marks
     // never gate this: queued marks are delivered in the background.
-    const openStaged = (): void => {
-      this.readyMcplPlanes();
-      this.deliverDiscordAwarenessInBackground('startup', 'host');
-      // RFC-014 §5.3: each toolHints server's open toolsets, read once its policy settled.
-      for (const server of this.mcplServerRegistry?.getAllServers() ?? []) {
-        if (server.isConnected) this.reattachToolsets(server);
-      }
-    };
-
-    if (startupWaitMs === Infinity) {
-      for (const config of serverConfigs) {
-        try {
-          // Stage every startup connection with both planes closed, and open
-          // them together once all are staged, so startup does not depend on
-          // server order.
-          await this.connectMcplServerInternal(config, true);
-        } catch (error) {
-          failed(config, error);
-        }
-      }
-      openStaged();
-      // Discover tools from all connected servers
-      await this.refreshMcplTools();
-      return;
+    this.readyMcplPlanes();
+    this.deliverDiscordAwarenessInBackground('startup', 'host');
+    // RFC-014 §5.3: each toolHints server's open toolsets, read once its policy settled.
+    for (const server of this.mcplServerRegistry?.getAllServers() ?? []) {
+      if (server.isConnected) this.reattachToolsets(server);
     }
 
-    // Bounded start: all connects at once, waited for at most startupWaitMs;
-    // a late one is opened when it settles (openLateStartupConnect).
-    const deadline = Date.now() + startupWaitMs;
-    const connects = serverConfigs.map((config) => {
-      const entry: { config: McplServerConfig; settled: boolean; late: boolean; done: Promise<McplServerConnection | ModernMcpConnection | null> } = {
-        config, settled: false, late: false, done: undefined as never,
-      };
-      entry.done = this.connectMcplServerInternal(config, true).catch((error: unknown) => failed(config, error));
-      entry.done.then((connection) => {
-        entry.settled = true;
-        this.mcplStartupConnecting.delete(config.id);
-        this.mcplStartupDisconnected?.delete(config.id);
-        if (entry.late) this.openLateStartupConnect(config, connection);
-      }, (error: unknown) => {
-        entry.settled = true;
-        this.mcplStartupConnecting.delete(config.id);
-        if (!entry.late || this.stopHasBegun()) return;
-        const message = redactServerText(error instanceof Error ? error.message : String(error), config);
-        console.error(`[mcpl] server "${config.id}": its startup connect, finished after startup, failed: ${message}`);
-        this.opsAlert('mcpl-down', config.id, `MCPL server's startup connect failed after startup: ${message}`);
-      });
-      return entry;
-    });
-    await AgentFramework.untilDeadline(Promise.all(connects.map((entry) => entry.done)), deadline);
-    const late = connects.filter((entry) => !entry.settled);
-    for (const entry of late) {
-      entry.late = true;
-      this.mcplStartupConnecting.add(entry.config.id);
-    }
-    if (late.length > 0) {
-      console.error(`[mcpl] startup goes on without ${late.map((entry) => `"${entry.config.id}"`).join(', ')}: ` +
-        `${late.length === 1 ? 'its connect is' : 'their connects are'} still under way after ${startupWaitMs} ms, and ${late.length === 1 ? 'it' : 'each'} is opened when it settles`);
-    }
-
-    openStaged();
-
-    // A server still listing at answerBy has its tools offered when it answers.
-    const answerBy = Math.max(deadline, Date.now() + MCPL_STARTUP_LIST_GRACE_MS);
-    const listing = this.refreshMcplTools({ answerBy });
-    listing.catch((error: unknown) => {
-      console.error('MCPL tool refresh error:', this.everyServerRedactor()(error instanceof Error ? (error.stack ?? error.message) : error));
-    });
-    if (!(await AgentFramework.untilDeadline(listing, answerBy + MCPL_STARTUP_LIST_GRACE_MS))) {
-      console.error(`[mcpl] startup goes on while the first tools/list is still under way; its tools are offered when it ends`);
-    }
+    // Discover tools from all connected servers
+    await this.refreshMcplTools(startupWaitMs === Infinity ? {} : { answerBy: Math.max(deadline, Date.now() + MCPL_LIST_WAIT_MS) });
   }
 
-  /** Whether `work` settled by `deadline` (ms since the epoch; Infinity
-   *  waits for it). A rejection is the caller's to handle: it is rethrown
-   *  only when it comes before the deadline. */
-  private static async untilDeadline(work: Promise<unknown>, deadline: number): Promise<boolean> {
-    const left = deadline - Date.now();
-    if (left === Infinity) { await work; return true; }
+  /** Whether `work` settled by `deadline` (ms since the epoch), rethrowing a rejection that came by then. */
+  private static async settledBy(deadline: number, work: Promise<unknown>): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const out = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, left)); });
+    const out = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); });
     try {
       return await Promise.race([work.then(() => true as const), out]);
     } finally {
@@ -38507,40 +38464,37 @@ export class AgentFramework {
     }
   }
 
-  /** A tools/list answer, if it comes by `answerBy`; a later one is kept (under
-   *  its close count) for a bounded refresh to read, and this listing counts as failed. */
-  private async listedBy<T>(
-    connection: McplServerConnection | ModernMcpConnection, closes: number, asked: Promise<T>, answerBy: number,
-  ): Promise<T> {
-    if (await AgentFramework.untilDeadline(asked.catch(() => undefined), answerBy)) return asked;
-    asked.then((listing) => {
-      if (this.stopHasBegun()) return;
-      (this.mcplLateListings ??= new WeakMap()).set(connection, { closes, listing });
-      this.handleToolsListChanged(connection.id, { bounded: true });
-    }, () => { /* its failure is a later refresh's to see */ });
-    throw new Error(`MCPL server "${connection.id}" had not answered tools/list when the listing stopped waiting; its tools are listed when it answers`);
+  /** A server's tools/list answer. A bounded listing's request is kept until its answer is read or a
+   *  change makes it out of date, so a later listing of the same session reads it instead of asking
+   *  again. One not in by `answerBy` fails this listing and starts a refresh when it comes. */
+  private async toolsListOf<T>(connection: McplServerConnection | ModernMcpConnection, closes: number, ask: () => Promise<T>, answerBy?: number): Promise<T> {
+    const { id } = connection;
+    const kept = this.mcplAskedListings?.get(id);
+    const asked = kept?.connection === connection && kept.closes === closes ? kept : { connection, closes, answer: ask() };
+    const answer = asked.answer as Promise<T>;
+    this.mcplAskedListings?.delete(id);
+    if (answerBy === undefined) return answer;
+    (this.mcplAskedListings ??= new Map()).set(id, asked);
+    const current = () => this.mcplAskedListings?.get(id) === asked;
+    const forget = () => { if (current()) this.mcplAskedListings?.delete(id); };
+    answer.catch(forget);
+    if (await AgentFramework.settledBy(answerBy, answer)) {
+      forget();
+      return answer;
+    }
+    answer.then(() => { if (current() && !this.stopHasBegun()) this.handleToolsListChanged(id, { bounded: true }); }, () => { /* forgotten above */ });
+    throw new Error('no answer yet; its tools are listed when it answers');
   }
 
-  /** Ask `connection` for its tools, unless an answer that came late
-   *  (listedBy) is kept for it under its current close count. */
-  private askToolsList<T>(connection: McplServerConnection | ModernMcpConnection, closes: number, ask: () => Promise<T>): Promise<T> {
-    const kept = this.mcplLateListings?.get(connection);
-    this.mcplLateListings?.delete(connection);
-    return kept && kept.closes === closes ? Promise.resolve(kept.listing as T) : Promise.resolve().then(ask);
-  }
-
-  /** A startup connect that settled after create() stopped waiting for it
-   *  (initializeMcpl): its planes open, as a runtime connect's do, and its
-   *  tools are listed. One that failed was reported when it failed. */
-  private openLateStartupConnect(config: McplServerConfig, connection: McplServerConnection | ModernMcpConnection | null): void {
-    if (connection === null || this.stopHasBegun()) return;
-    console.error(`[mcpl] server "${config.id}": startup connect done after startup; opening it now`);
+  /** A startup connect done after create() stopped waiting for it: open it as a runtime connect's is. */
+  private openLateStartupConnect(connection: McplServerConnection | ModernMcpConnection): void {
+    if (this.stopHasBegun()) return;
     if (!(connection instanceof ModernMcpConnection)) {
       this.readyMcplPlanes([connection]);
       if (connection.isConnected) this.reattachToolsets(connection);
       this.deliverDiscordAwarenessInBackground('connect', 'host');
     }
-    this.handleToolsListChanged(config.id, { bounded: true });
+    this.handleToolsListChanged(connection.id, { bounded: true });
   }
 
   /** The modern connections, created on first use, so a framework assembled
@@ -40462,10 +40416,7 @@ export class AgentFramework {
       throw new Error('MCPL subsystem is not initialized');
     }
     const registry = this.mcplServerRegistry;
-    // A startup connect still under way that this ends fails as the
-    // disconnect's doing, with no alert (initializeMcpl's failed()).
-    // (A framework assembled field by field, as unit tests do, has neither set.)
-    if (this.mcplStartupConnecting?.has(id)) (this.mcplStartupDisconnected ??= new Set()).add(id);
+    this.mcplStartupConnecting?.delete(id);
     const hold = this.holdMcpServerId(id, 'disconnect');
     try {
       // Channel entries go first: removing them cancels the server's queued
@@ -41691,35 +41642,28 @@ export class AgentFramework {
     const repeats: Array<{ serverId: string; tools: string[] }> = [];
     const movesListed = new Map<string, { controller: ToolsetController; prefix: string; moves: Array<{ name: string; to: Presence }> }>();
 
-    // A bounded listing (answerBy) asks every server at once; answers are read
-    // in configured order either way, so the tool list doesn't depend on connect order.
-    const configuredOrder = [...this.mcplServerConfigs.keys()];
-    const byConfig = <C extends { id: string }>(servers: C[]): C[] => servers
-      .map((server, i) => ({ server, at: configuredOrder.indexOf(server.id), i }))
-      .sort((a, b) => (a.at === -1 ? Infinity : a.at) - (b.at === -1 ? Infinity : b.at) || a.i - b.i)
-      .map(({ server }) => server);
-    const mcplServers = byConfig([...this.mcplServerRegistry.getAllServers()]);
-    const modernServing = byConfig([...this.modernServers().values()].filter((server) => server.isConnected));
-    const askedAtOnce = new Map<McplServerConnection | ModernMcpConnection, Promise<unknown>>();
-    if (opts.answerBy !== undefined) {
-      for (const server of [...mcplServers, ...modernServing]) {
+    // Read in configured order, so the tool list doesn't depend on which server connected first.
+    const configured = [...this.mcplServerConfigs.keys()];
+    const rank = ({ id }: { id: string }): number => (configured.indexOf(id) + 1) || configured.length + 1;
+    const inOrder = <C extends { id: string }>(servers: Iterable<C>): C[] => [...servers].sort((a, b) => rank(a) - rank(b));
+    const asked = new Map<unknown, Promise<unknown>>();
+    const listing = <T>(server: McplServerConnection | ModernMcpConnection, ask: () => Promise<T>): Promise<T> => {
+      if (!asked.has(server)) {
         const closes = closesOf(server.id);
         closesAtListing.set(server.id, closes);
-        const asked = this.askToolsList<unknown>(server, closes, () => server instanceof ModernMcpConnection ? server.listTools() : server.sendToolsList());
-        asked.catch(() => { /* read below */ });
-        askedAtOnce.set(server, asked);
+        asked.set(server, this.toolsListOf(server, closes, ask, opts.answerBy));
       }
-    }
-    const listingOf = async <T>(server: McplServerConnection | ModernMcpConnection, ask: () => Promise<T>): Promise<T> => {
-      const asked = askedAtOnce.get(server) as Promise<T> | undefined;
-      return asked === undefined || opts.answerBy === undefined
-        ? this.askToolsList(server, closesAtListing.get(server.id) ?? closesOf(server.id), ask)
-        : this.listedBy(server, closesAtListing.get(server.id)!, asked, opts.answerBy);
+      return asked.get(server) as Promise<T>;
     };
-    for (const server of mcplServers) {
+    // A bounded listing asks every server at once.
+    if (opts.answerBy !== undefined) {
+      for (const server of this.mcplServerRegistry.getAllServers()) listing(server, () => server.sendToolsList()).catch(() => { /* read below */ });
+      for (const server of this.modernServers().values()) if (server.isConnected) listing(server, () => server.listTools()).catch(() => { /* read below */ });
+    }
+
+    for (const server of inOrder(this.mcplServerRegistry.getAllServers())) {
       const config = this.mcplServerConfigs.get(server.id);
       const prefix = config?.toolPrefix ?? `mcpl--${server.id}`;
-      if (!askedAtOnce.has(server)) closesAtListing.set(server.id, closesOf(server.id));
       const stage = () => ({
         tools: [] as import('./types/index.js').ToolDefinition[],
         featureSets: new Map<string, string>(),
@@ -41728,7 +41672,7 @@ export class AgentFramework {
       });
       const staged = stage();
       try {
-        const result = await listingOf(server, () => server.sendToolsList());
+        const result = await listing(server, () => server.sendToolsList());
         const listed = new Set<string>();
         const repeated: string[] = [];
         // RFC-014 §8.1: a toolHints server's dynamic tools are announced in
@@ -41807,13 +41751,12 @@ export class AgentFramework {
     // fails stays unlisted (unknown), never "listed nothing".
     // The servers there now: one connected while this refresh runs is
     // listed by its own connect's refresh.
-    for (const server of modernServing) {
+    for (const server of inOrder(this.modernServers().values())) {
       if (!server.isConnected) continue;
       const config = this.mcplServerConfigs.get(server.id);
       const prefix = config?.toolPrefix ?? `mcpl--${server.id}`;
-      if (!askedAtOnce.has(server)) closesAtListing.set(server.id, closesOf(server.id));
       try {
-        const listed = await listingOf(server, () => server.listTools());
+        const listed = await listing(server, () => server.listTools());
         listedServers.add(server.id);
         for (const tool of listed) {
           if (!isToolAllowed(tool.name, config)) continue;
@@ -42034,9 +41977,11 @@ export class AgentFramework {
   /**
    * Handle a tools/list_changed notification with collapse logic.
    * At most 2 refresh cycles can be in-flight: one running and one pending.
+   * `bounded` asks every server at once and publishes what answered within MCPL_LIST_WAIT_MS.
    */
-  /** `bounded`: ask every server at once and publish what answered within MCPL_STARTUP_LIST_GRACE_MS. */
   private handleToolsListChanged(serverId: string, opts: { bounded?: boolean } = {}): void {
+    // An answer to a request from before the change is out of date.
+    if (!opts.bounded) this.mcplAskedListings?.delete(serverId);
     if (this.mcplToolRefreshInFlight) {
       this.mcplToolRefreshPending = true;
       if (opts.bounded) this.mcplToolRefreshPendingBounded = true;
@@ -42047,7 +41992,7 @@ export class AgentFramework {
     const oldToolNames = new Set(this.mcplTools.map(t => t.name));
     const recorded = this.everyServerRedactor();
 
-    this.refreshMcplTools(opts.bounded ? { answerBy: Date.now() + MCPL_STARTUP_LIST_GRACE_MS } : {})
+    this.refreshMcplTools(opts.bounded ? { answerBy: Date.now() + MCPL_LIST_WAIT_MS } : {})
       .then(() => {
         this.emitMcplToolDiff(oldToolNames, serverId);
       })
