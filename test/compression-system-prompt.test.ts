@@ -34,6 +34,12 @@ describe('compressionSystemPrompt', () => {
     assert.deepEqual(served, []);
   });
 
+  it('false clears the prompt a derived manager takes from its parent, and serves nothing after', async () => {
+    const { cm, served } = manager();
+    await agent(cm, { compressionSystemPrompt: false }).buildActivationRequest([], [system('Today is Monday.') as never]);
+    assert.deepEqual(served, [undefined]);
+  });
+
   it('serves the prompt at construction, and the prompt a request carries, injections included', async () => {
     const { cm, served } = manager();
     const wren = agent(cm, { compressionSystemPrompt: true });
@@ -54,15 +60,13 @@ describe('compressionSystemPrompt', () => {
     assert.equal(served.at(-1), 'You are Wren.');
   });
 
-  it('with a manager that has no replaceSystemPrompt, does nothing and says so once', async (t) => {
+  it('with a manager that has no replaceSystemPrompt, does nothing but warn', async (t) => {
     const warned: string[] = [];
     t.mock.method(console, 'warn', (...args: unknown[]) => { warned.push(args.map(String).join(' ')); });
     const { cm } = manager(false);
     const wren = agent(cm, { compressionSystemPrompt: true });
     await wren.buildActivationRequest([], [system('Today is Monday.') as never]);
-    await wren.buildActivationRequest([], []);
     assert.equal(warned.length, 1);
-    assert.match(warned[0], /wren: compressionSystemPrompt is set, but its context manager has no replaceSystemPrompt/);
+    assert.match(warned[0], /wren: compressionSystemPrompt does nothing: its context manager has no replaceSystemPrompt/);
   });
-
 });
