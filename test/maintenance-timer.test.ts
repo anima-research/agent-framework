@@ -24,7 +24,6 @@ import type {
 } from '../src/index.js';
 import { AgentFramework, ShutdownTimeoutError } from '../src/index.js';
 import { OperatorActionError } from '../src/operator-log.js';
-import { setResumePassWaitForTests } from '../src/framework.js';
 import type { NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
 import { MembraneError } from '@animalabs/membrane';
 
@@ -2109,7 +2108,7 @@ describe('queued context maintenance timer', () => {
     }
   });
 
-  it('resume goes on after a bounded wait for a pass whose provider call waits behind a turn the quiesce holds', { timeout: 10_000 }, async () => {
+  it('resume withdraws a maintenance call parked behind a turn the quiesce holds, rather than wait for it', { timeout: 10_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'af-maintenance-resume-parked-'));
     const strategy = new ParkedCallTickStrategy();
     const framework = await AgentFramework.create({
@@ -2121,24 +2120,21 @@ describe('queued context maintenance timer', () => {
       maintenanceIntervalMs: 10,
     });
     strategy.framework = framework;
-    setResumePassWaitForTests(framework, 200);
-    const internals = framework as unknown as { providerGate(name: string): { auxiliaryWaiters: unknown[]; primaryPending: boolean } };
+    const internals = framework as unknown as { providerGate(name: string): { auxiliaryWaiters: unknown[] } };
     const quiet = console.error;
     console.error = () => {};
     try {
       await framework.quiesce();
       framework.start();
-      // The pass's call waits for the primary turn, which the quiesce holds:
-      // only the resume can let it run.
       await waitFor(() => internals.providerGate('agent').auxiliaryWaiters.length === 1);
       const resumed = await Promise.race([
-        framework.resume().then((status) => status.quiesced),
+        framework.resume().then((status) => !status.quiesced),
         new Promise<string>((resolve) => setTimeout(() => resolve('resume still waits'), 3_000)),
       ]);
-      assert.equal(resumed, false, 'resumed');
-      assert.equal(internals.providerGate('agent').auxiliaryWaiters.length, 1, 'premise: the pass still waits');
+      assert.equal(resumed, true);
+      assert.equal(strategy.outcome, 'MaintenanceWithdrawnError');
+      assert.equal(strategy.calls, 0, 'the withdrawn call sent nothing');
     } finally {
-      internals.providerGate('agent').primaryPending = false;
       console.error = quiet;
       await framework.stop();
       rmSync(dir, { recursive: true, force: true });
