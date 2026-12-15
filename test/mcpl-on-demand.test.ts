@@ -118,7 +118,7 @@ test('a call whose start fails says nothing ran, and the next call tries again',
   idle();
   rmSync(script);
   await assert.rejects(call(), { outcome: 'not-sent', message: /it hasn't started again, so nothing ran/ });
-  assert.ok(logged.some((line) => line.includes('not sent: it exited before it answered initialize')), logged.join('\n'));
+  assert.ok(logged.some((line) => line.includes('not sent: "it exited before it answered initialize"')), logged.join('\n'));
   assert.equal(connection.isConnected, true);
   writeFileSync(script, SERVER);
   assert.equal(await call(), starts()[1]);
