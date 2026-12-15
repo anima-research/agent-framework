@@ -393,6 +393,9 @@ export type TraceEvent =
 
   // Tool lifecycle
   | (TraceEventBase & {
+      /** Raised before each call the dispatcher routes. Not for one refused before routing (only
+       *  `tool:failed`), nor for a module, channel or MCPL tool called through `executeToolCall` or
+       *  `ModuleContext.callTool`. */
       type: 'tool:started';
       /** The agent whose call this is (for a script's inner call, the agent that ran the script);
        *  a call from a module or the host names its `callerAgentName`, else `'__ephemeral__'`. */

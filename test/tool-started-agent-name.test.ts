@@ -81,7 +81,7 @@ test("the framework's own routes start with the agent's name, and a refusal name
       await h.framework.runUntilIdle();
       return pending;
     };
-    for (const tool of ['set_tool_visibility', 'prose_help']) {
+    for (const tool of ['set_tool_visibility', 'prose_help', 'prose_locus']) {
       await call(tool);
       const [first] = h.traces.filter((e) => e.tool === tool);
       assert.deepEqual(first && [first.type, first.agentName], ['tool:started', 'beta'], tool);
