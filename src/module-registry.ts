@@ -114,6 +114,13 @@ interface SpeechHandler {
 
 
 /**
+ * For each module, the agents whose gatherContext call outlasted its budget
+ * and is still running. Keyed by the module itself, so one added again under
+ * the same name starts clear.
+ */
+const overdueContextCalls = new WeakMap<Module, Set<string>>();
+
+/**
  * Registry for managing modules.
  */
 export class ModuleRegistry {
@@ -538,7 +545,9 @@ export class ModuleRegistry {
    * something that isn't an array of objects, or with a `system` entry whose
    * content isn't an array of objects, every block of which the agent's
    * buildSystemPrompt reads, and one that answers after its timeout adds
-   * nothing. Once every answer is in, the answers are merged, and an answer
+   * nothing. That module isn't called again for the same agent until the late
+   * call settles: turns would otherwise pile up calls beside it. Once every
+   * answer is in, the answers are merged, and an answer
    * from a module whose registration has ended by then (its stop()
    * completed, whether or not a module of its name has been added since) is
    * left out, with a line if it held injections; a stop that completes after
@@ -568,6 +577,10 @@ export class ModuleRegistry {
     for (const module of this.modules.values()) {
       const gather = module.gatherContext;
       if (!gather) continue;
+      if (overdueContextCalls.get(module)?.has(agentName)) {
+        console.error(`[${module.name}] gatherContext: still running from an earlier turn of ${agentName}, so it isn't called again`);
+        continue;
+      }
 
       // Clamp the per-module budget. A module declaring `contextTimeoutMs`
       // legitimately needs more than the shared default (e.g. a retrieval
@@ -614,6 +627,10 @@ export class ModuleRegistry {
           timer = setTimeout(
             () => {
               timedOut = true;
+              const overdue = overdueContextCalls.get(module) ?? new Set<string>();
+              overdueContextCalls.set(module, overdue.add(agentName));
+              const settled = (): void => { overdue.delete(agentName); };
+              call.then(settled, settled);
               rej(new Error(`gatherContext timed out after ${budgetMs}ms`));
             },
             budgetMs,
