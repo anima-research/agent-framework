@@ -1151,7 +1151,13 @@ export interface ChannelHistoryRequest {
  * Spec Section 14.4.
  */
 export interface ChannelContext {
-  /** Channel that triggered this inference */
+  /**
+   * The message the agent's current turn replies to, with its channel and
+   * thread (ChannelRegistry.incomingFor, #1100): the one that woke the turn,
+   * or the last one that re-pinned it since; else the latest delivered
+   * inbound message. This is what the host tells the server; where the
+   * server places a reply is its own decision.
+   */
   incoming?: {
     channelId: string;
     messageId: string;
