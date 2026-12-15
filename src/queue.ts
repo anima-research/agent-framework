@@ -9,6 +9,9 @@ export class ProcessQueueImpl implements ProcessQueue {
   private waiters: Array<(event: ProcessEvent) => void> = [];
   private closed = false;
 
+  /** @param onPush Called after each push, once the event is in the queue. */
+  constructor(private readonly onPush?: () => void) {}
+
   /**
    * Push a process event to the queue.
    */
@@ -33,6 +36,7 @@ export class ProcessQueueImpl implements ProcessQueue {
     } else {
       this.queue.push(event);
     }
+    this.onPush?.();
   }
 
   /**

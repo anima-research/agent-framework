@@ -3238,6 +3238,10 @@ const DEFAULT_SYNC_INTERVAL_MS = 1000;
 const WITHHELD_SPILL_DEADLINE_MS = 30_000;
 /** Poll pending context-strategy maintenance independently of user activity. */
 const DEFAULT_MAINTENANCE_INTERVAL_MS = 5000;
+
+/** The longest an idle run loop sleeps before it looks again, for what is due
+ *  by the clock alone (sweepExpiredConversations). */
+const IDLE_LOOK_MS = 1000;
 /** Bound one pass so a large backlog yields to inference and other agents. */
 const MAINTENANCE_TICKS_PER_PASS = 8;
 /** The teardownTimeoutMs a failed create() gives stop(): how long each of its
@@ -4742,11 +4746,30 @@ export class AgentFramework {
   private moduleRegistry: ModuleRegistry;
   private inferencePolicy: InferencePolicy;
   private errorPolicy: ErrorPolicy;
-  private pendingRequests: InferenceRequest[] = [];
+  private requests!: InferenceRequest[];
+  /** Wakes waiting for the scheduler. Adding one, by whatever array method or
+   *  assignment, ends the run loop's sleep (sleepWhileIdle), so no caller has
+   *  to remember to. */
+  private get pendingRequests(): InferenceRequest[] {
+    return this.requests;
+  }
+  private set pendingRequests(requests: InferenceRequest[]) {
+    this.requests = new Proxy(requests, {
+      set: (target, key, value) => {
+        const done = Reflect.set(target, key, value);
+        this.wakeLoop?.();
+        return done;
+      },
+    });
+    this.wakeLoop?.();
+  }
   private readonly exhaustedTurns = new Map<string, { roundsRan: boolean; callsCutOff: boolean; liveSpeech: boolean; deliveries: ChannelRef[]; speechRouting: boolean }>();
   private readonly roundTurns = new WeakMap<ContentBlock[], TurnRouting>();
   private running = false;
   private loopPromise: Promise<void> | null = null;
+  /** Ends the run loop's sleep, while it sleeps (sleepWhileIdle). */
+  private wakeLoop: (() => void) | null = null;
+  private idleLookMs = IDLE_LOOK_MS;
   /** Quiesce/maintenance mode (issue #122). DELIBERATELY separate from
    * `running`, which is overloaded as the runLoop condition, the maintenance
    * admission guard, AND the per-tick loop condition — expressing "paused" by
@@ -5646,7 +5669,8 @@ export class AgentFramework {
     this.discordAwarenessOutbox = discordAwarenessOutbox;
     this.discordAwarenessEmoji = discordAwarenessEmoji;
     this.discordAwarenessDeadlineMs = discordAwarenessDeadlineMs;
-    this.queue = new ProcessQueueImpl();
+    this.queue = new ProcessQueueImpl(() => this.wakeLoop?.());
+    this.pendingRequests = [];
     this.usageTracker = new UsageTracker({
       emitTrace: (e: UsageUpdatedEvent) => this.emitTrace({ ...e }),
     });
@@ -6830,6 +6854,7 @@ export class AgentFramework {
     step(() => this.pushCoalescer?.suspend());
     step(() => this.writeCoalescingTable('stop'));
     this.running = false;
+    this.wakeLoop?.();
     // Bounded work this stop cuts off is neither finished nor failed. Its
     // record stays live in the snapshot, so the next boot ends it as
     // `host-restart` and tells its result recipient — the same as a crash
@@ -20071,14 +20096,34 @@ export class AgentFramework {
     // could make the agent runnable again (the Sol outage, 2026-07-15).
     //
     // No queue event means no foreground progress, so always take the normal
-    // polling backoff. After an event, retain the low-latency macrotask yield
-    // while background work remains. Both paths give Bun/Node a real event-loop
-    // turn; neither can recurse forever through already-resolved promises.
+    // polling backoff, after a sleep when nothing at all is waiting. After an
+    // event, retain the low-latency macrotask yield while background work
+    // remains. Both paths give Bun/Node a real event-loop turn; neither can
+    // recurse forever through already-resolved promises.
     if (!event) {
+      await this.sleepWhileIdle();
       await new Promise((resolve) => setTimeout(resolve, 10));
     } else if (this.pendingRequests.length > 0 || this.activeStreams.size > 0 || (this.activeStartRetries?.size ?? 0) > 0) {
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
+  }
+
+  /**
+   * Sleep while nothing waits for the loop. The look and the start of the
+   * sleep are one synchronous step: what was added before it is seen by the
+   * look, and what is added after it calls wakeLoop, so nothing falls between.
+   * A request that waits for its busy agent keeps the loop polling, since what
+   * frees the agent adds nothing.
+   */
+  private async sleepWhileIdle(): Promise<void> {
+    if (!this.running || this.pendingRequests.length > 0 || !this.queue.isEmpty || this.startRetryErrors.length > 0) return;
+    let look: ReturnType<typeof setTimeout> | undefined;
+    await new Promise<void>((resolve) => {
+      this.wakeLoop = resolve;
+      look = setTimeout(resolve, this.idleLookMs);
+    });
+    clearTimeout(look);
+    this.wakeLoop = null;
   }
 
   private async handleProcessEvent(event: ProcessEvent): Promise<void> {
@@ -28703,7 +28748,10 @@ export class AgentFramework {
 
   private keepStartRetryError(error: unknown): void {
     if (this.stopReadStartRetryErrors) console.error('Error in event loop:', error);
-    else this.startRetryErrors.push({ error });
+    else {
+      this.startRetryErrors.push({ error });
+      this.wakeLoop?.();
+    }
   }
 
   private endStartWindow(agentName: string, turnToken: number): void {

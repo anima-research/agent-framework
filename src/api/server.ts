@@ -177,11 +177,6 @@ export class ApiServer {
         resolve();
       });
     });
-
-    // Start subscription polling
-    this.subscriptionPollInterval = setInterval(() => {
-      this.pollSubscriptions();
-    }, SUBSCRIPTION_POLL_INTERVAL);
   }
 
   /**
@@ -1132,6 +1127,7 @@ export class ApiServer {
       this.clientSubscriptions.set(ws, new Set());
     }
     this.clientSubscriptions.get(ws)!.add(subscriptionId);
+    this.subscriptionPollInterval ??= setInterval(() => this.pollSubscriptions(), SUBSCRIPTION_POLL_INTERVAL);
 
     // If fromSequence is set, perform catch-up
     if (params?.fromSequence !== undefined) {
@@ -1187,9 +1183,15 @@ export class ApiServer {
   }
 
   /**
-   * Poll all active subscriptions and push events to clients.
+   * Poll all active subscriptions and push events to clients. The poll ends
+   * with the last client that subscribed, and the next subscription starts it.
    */
   private pollSubscriptions(): void {
+    if (this.clientSubscriptions.size === 0) {
+      clearInterval(this.subscriptionPollInterval!);
+      this.subscriptionPollInterval = null;
+      return;
+    }
     const store = this.framework.getStore();
 
     for (const [ws, subscriptionIds] of this.clientSubscriptions) {
