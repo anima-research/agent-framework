@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Heartbeat, reminderText, type HeartbeatWake } from '../src/heartbeat/heartbeat.js';
+import { Heartbeat, formatHeartbeatTime, reminderText, type HeartbeatWake } from '../src/heartbeat/heartbeat.js';
 import { parseReminderTime } from '../src/heartbeat/reminder-time.js';
 import { conversationForkSpec, workerSpec } from '../src/dendrite/index.js';
 
@@ -42,6 +42,16 @@ function heartbeat(opts: Partial<ConstructorParameters<typeof Heartbeat>[0]> = {
 }
 const call = (hb: Heartbeat, tool: string, input: Record<string, unknown> = {}) => hb.handleToolCall(`heartbeat--${tool}`, input);
 const saved = () => JSON.parse(readFileSync(join(dir, 'heartbeat.json'), 'utf-8'));
+
+it('formatHeartbeatTime makes one formatter per zone, and each zone keeps its own offset across a clock change', (t) => {
+  const made = t.mock.method(Intl, 'DateTimeFormat');
+  for (let i = 0; i < 50; i++) {
+    assert.equal(formatHeartbeatTime(T0, 'Pacific/Auckland'), '2026-10-27T01:00:00+13:00 [Pacific/Auckland]');
+    assert.equal(formatHeartbeatTime(T0, 'Europe/Lisbon'), '2026-10-26T12:00:00+00:00 [Europe/Lisbon]');
+    assert.equal(formatHeartbeatTime(T0 - 2 * 86_400_000, 'Europe/Lisbon'), '2026-10-24T13:00:00+01:00 [Europe/Lisbon]');
+  }
+  assert.equal(made.mock.callCount(), 2);
+});
 
 const plainNote = (seconds: number) => `Turn ended; nothing sent. Self-wake in ~${seconds}s unless something wakes you first.`;
 

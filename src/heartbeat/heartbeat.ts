@@ -206,18 +206,26 @@ const REFUSED: Record<string, string> = {
   reminder_cancel: 'nothing was cancelled',
 };
 
+/** Kept by zone: making one costs far more than using it, and /healthz words every reminder at each read. */
+const timeFormatters = new Map<string, Intl.DateTimeFormat>();
+
 /**
  * A time as the heartbeat's texts show it, to the second, with its offset and
  * zone: `2026-10-26T09:00:00-07:00 [America/Los_Angeles]`, as heartbeat-mcpl
  * wrote it, so the agent reads its ticks and reminders as before.
  */
 export function formatHeartbeatTime(value: number, timeZone: string): string {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-    hourCycle: 'h23', timeZoneName: 'longOffset',
-  }).formatToParts(new Date(value));
+  let formatter = timeFormatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hourCycle: 'h23', timeZoneName: 'longOffset',
+    });
+    timeFormatters.set(timeZone, formatter);
+  }
+  const parts = formatter.formatToParts(new Date(value));
   const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? '';
   const rawOffset = get('timeZoneName');
   const offset = rawOffset === 'GMT' ? '+00:00' : rawOffset.replace('GMT', '');
