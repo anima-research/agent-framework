@@ -1298,15 +1298,6 @@ export interface ChannelsOutgoingCompleteParams {
 export interface ChannelsPublishParams {
   conversationId: string;
   channelId: string;
-  /**
-   * Host extension (#1100): the thread within `channelId` to post in, as
-   * `ChannelIncomingMessage.threadId` names one. Sent only when the agent or
-   * host named a thread; left out, the server places the message as it
-   * always did (typically by the `incoming` reference of the channel
-   * context, §14.4). §14.3 doesn't define it: a server that doesn't read it
-   * places the message as it did before.
-   */
-  threadId?: string;
   stream?: boolean;
   content: McplContentBlock[];
 }
@@ -1317,8 +1308,6 @@ export interface ChannelsPublishParams {
 export interface ChannelsPublishResult {
   delivered: boolean;
   messageId?: string;
-  /** Host extension (#1100): the thread the server posted in, if it says. */
-  threadId?: string;
 }
 
 /**

@@ -318,10 +318,10 @@ describe('channel_publish answers by the receipt rule', () => {
     }>;
   };
 
-  it('answers delivered:true with success, the connector receipt and where it was posted (#1100)', async () => {
+  it('answers delivered:true with success and the connector receipt', async () => {
     const result = await publishWith(ok);
     assert.equal(result.success, true);
-    assert.deepEqual(result.data, { delivered: true, messageId: 'posted-1', serverId: 'discord', channelId: 'c' });
+    assert.deepEqual(result.data, { delivered: true, messageId: 'posted-1' });
   });
 
   it('tells a caller that asks its outcome, with the channel a delivered post went to', async () => {

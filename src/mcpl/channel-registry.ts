@@ -589,12 +589,11 @@ const CHANNEL_TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: 'channel_publish',
-    description: "Publish a message to a channel. If channelId is omitted, publishes where your plain speech goes this turn: your conversation's channel if you are bound to one; otherwise the channel of the message that woke this turn, or one you opened during it; otherwise, while a focus holds, the channel it keeps. Where none of those names a channel, nothing is posted, unless this host is set to use the channel of the latest incoming message instead. A turn with no channel of its own, such as a heartbeat's, has no default, so it names one. A subagent has no default, so it must name a channel. To post in one thread of the channel, name it with threadId; left out, the channel's server decides, as it does for your plain speech. The result says the channel and, where known, the thread it was posted in.",
+    description: "Publish a message to a channel. If channelId is omitted, publishes where your plain speech goes this turn: your conversation's channel if you are bound to one; otherwise the channel of the message that woke this turn, or one you opened during it; otherwise, while a focus holds, the channel it keeps. Where none of those names a channel, nothing is posted, unless this host is set to use the channel of the latest incoming message instead. A turn with no channel of its own, such as a heartbeat's, has no default, so it names one. A subagent has no default, so it must name a channel.",
     inputSchema: {
       type: 'object' as const,
       properties: {
         channelId: { type: 'string', description: "ID of the channel to publish to (defaults to where your plain speech goes this turn, as the tool's description says; required of a subagent)" },
-        threadId: { type: 'string', description: "ID of the thread within the channel to post in, as a message's threadId names it (left out, the channel's server decides)" },
         content: { type: 'string', description: 'Text content to publish' },
         text: { type: 'string', description: 'Alias for content' },
       },
@@ -977,24 +976,6 @@ function publishErrorOutcome(err: unknown, destination: PublishDestination, at: 
     reason: notSent ? message : `${message} (delivery uncertain)`,
     ...(detail !== undefined ? { detail } : {}),
     at,
-  };
-}
-
-/**
- * A delivered channel_publish's result (#1100): the connector's receipt, with
- * where the message was posted, the channel by its server and id, and the
- * thread: the one the server's receipt names, else the one the call named.
- * No thread is given where neither names one, since the server placed it.
- */
-function publishedWhere(receipt: unknown, destination: PublishDestination, threadId: string | undefined): Record<string, unknown> {
-  const fields = receipt !== null && typeof receipt === 'object' && !Array.isArray(receipt) ? receipt as Record<string, unknown> : {};
-  const reported = typeof fields.threadId === 'string' && fields.threadId ? fields.threadId : undefined;
-  const thread = reported ?? threadId;
-  return {
-    ...fields,
-    serverId: destination.serverId,
-    channelId: destination.channelId,
-    ...(thread !== undefined ? { threadId: thread } : {}),
   };
 }
 
@@ -2760,7 +2741,7 @@ export class ChannelRegistry {
         }, origin?.kind === 'agent' ? origin.own : undefined);
 
       case 'channel_publish':
-        return this.handleToolPublish(input as { channelId?: string; serverId?: string; threadId?: string; content?: string; text?: string }, origin, seen);
+        return this.handleToolPublish(input as { channelId?: string; serverId?: string; content?: string; text?: string }, origin, seen);
 
       case 'think':
         return this.handleToolThink(input as { content?: string });
@@ -3786,14 +3767,10 @@ export class ChannelRegistry {
     channel: string | ChannelRef,
     text: string,
     agentName: string,
-    /** `threadId`: the thread within the channel to post in (#1100), sent as
-     *  channels/publish's `threadId`; left out, the server decides. */
-    options?: { threadId?: string },
   ): Promise<{ success: boolean; data?: unknown; error?: string; isError?: boolean; reason?: PublishRefusalReason }> {
-    const thread = options?.threadId !== undefined ? { threadId: options.threadId } : {};
     const input = typeof channel === 'string'
-      ? { channelId: channel, content: text, ...thread }
-      : { channelId: channel.channelId, serverId: channel.serverId, content: text, ...thread };
+      ? { channelId: channel, content: text }
+      : { channelId: channel.channelId, serverId: channel.serverId, content: text };
     const seen: { outcome?: PublishOutcome; resolved?: ChannelRef; refusal?: PublishRefusalReason } = {};
     const result = await this.handleToolPublish(input, undefined, seen, 'speak_in_channel');
     // The destination the publish resolved before it awaited, which the
@@ -6810,7 +6787,7 @@ export class ChannelRegistry {
   private async handleToolPublish(
     /** `serverId` isn't in channel_publish's schema: the framework gives it
      *  with a conversation fork's home, and publishForAgent with a ref. */
-    input: { channelId?: string; serverId?: string; threadId?: string; content?: string; text?: string },
+    input: { channelId?: string; serverId?: string; content?: string; text?: string },
     origin?: ChannelToolOrigin,
     /** Filled for publishForAgent: the channel the call names once it
      *  resolves, and the publish's outcome once a request is attempted, for
@@ -6836,12 +6813,6 @@ export class ChannelRegistry {
     if (input.channelId === '' && tool === 'channel_publish') {
       return { success: false, error: `Nothing was posted: channelId is empty. ${findIds}`, isError: true };
     }
-    // A thread is named only on purpose (#1100): an empty one names none,
-    // and isn't read as one left out, as an empty channelId isn't.
-    if (input.threadId === '') {
-      return { success: false, error: "Nothing was posted: threadId is empty. Leave it out to let the channel's server decide where the message goes.", isError: true };
-    }
-    const threadId = typeof input.threadId === 'string' ? input.threadId : undefined;
     // Resolve channelId: a call made inside the agent's turn (inTurn) has
     // the turn's default applied already, where its plain speech goes, and
     // takes none here. Any other defaults to what the caller falls back to:
@@ -6967,7 +6938,6 @@ export class ChannelRegistry {
     const publishParams: ChannelsPublishParams = {
       conversationId: '', // Framework will fill this when wired
       channelId,
-      ...(threadId !== undefined ? { threadId } : {}),
       content: [{ type: 'text', text: messageText }],
     };
     const destination: PublishDestination = {
@@ -6990,7 +6960,7 @@ export class ChannelRegistry {
       if (seen && err instanceof McplRequestError && err.outcome === 'not-sent') seen.refusal = 'not-sent';
     }
     if (seen) seen.outcome = outcome;
-    if (outcome.status === 'delivered') return { success: true, data: publishedWhere(result, destination, threadId) };
+    if (outcome.status === 'delivered') return { success: true, data: result };
     // The connector's data may say what a multi-part send already posted.
     const detail = outcome.status === 'unknown' && outcome.detail !== undefined ? ` Connector detail: ${connectorText(outcome.detail)}` : '';
     // Named as it's shown now, after the send's await: registrations may have
