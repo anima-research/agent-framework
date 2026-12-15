@@ -13,6 +13,7 @@
  */
 
 import type { JsStore } from '@animalabs/chronicle';
+import { FrameworkStartRefusal } from '../framework-start-refusal.js';
 import { ensureStateRegistered } from '../module-registry.js';
 import { boundedErrorMessage as thrownText } from '../error-message.js';
 
@@ -566,7 +567,7 @@ export class CheckpointManager {
       ensureStateRegistered(this.store, { id: stateId, strategy: 'snapshot' });
       existing = this.store.getStateJson(stateId);
     } catch (error) {
-      throw new Error(
+      throw new FrameworkStartRefusal(
         `the host-managed state of feature set "${featureSet}" on MCPL server "${serverId}" (${stateId}) could not ` +
           `be registered or read: ${thrownText(error)}. ` +
           (when === 'before-connect'
@@ -607,7 +608,7 @@ export class CheckpointManager {
     try {
       data = this.store.getStateJson(CHECKPOINTS_STATE_ID);
     } catch (error) {
-      throw new Error(
+      throw new FrameworkStartRefusal(
         `${what} could not be read: ${thrownText(error)}. ${stops} They're unchanged, and MCPL starts once they can be read.`,
         { cause: error },
       );
@@ -615,7 +616,7 @@ export class CheckpointManager {
     if (data === null || data === undefined) return;
     const trees = isObject(data) ? data.trees : undefined;
     if (!isObject(trees)) {
-      throw new Error(
+      throw new FrameworkStartRefusal(
         `${what} are ${isObject(data) ? `an object whose trees is ${storedKind(trees)}` : storedKind(data)}, not ` +
           `checkpoint trees. ${stops} They're unchanged, and starting again won't help until they're repaired.`,
       );

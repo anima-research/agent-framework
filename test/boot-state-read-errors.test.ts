@@ -927,3 +927,17 @@ test('nothing stored reads as empty: a first boot starts serving, with no usage,
   const first = await f.send('push/event', f.params('1', 'first', { deferred: true }));
   assert.ok(first.result, 'a push is accepted');
 });
+
+test("an agent registry file that can't be read, or isn't a version-1 registry, fails create() as a refusal, and is left as it was", inStoreDir('boot-read-registry-', async (storePath) => {
+  // What a write cut short leaves (0 bytes), and what a hand edit can leave: the host prints the refusal's sentence,
+  // which needs the refusal to carry its class (#1108).
+  const file = join(storePath, 'recovery', 'dendrite-registry.json');
+  JsStore.openOrCreate({ path: storePath }).close();
+  mkdirSync(join(storePath, 'recovery'), { recursive: true });
+  writeFileSync(file, '');
+  await rejectsBuild(() => AgentFramework.create(config(storePath)), /^the agent registry \(.*dendrite-registry\.json\) can't be read\. The framework doesn't start without it/);
+  assert.equal(readFileSync(file, 'utf8'), '');
+  writeFileSync(file, '[]');
+  await rejectsBuild(() => AgentFramework.create(config(storePath)), /^the agent registry \(.*dendrite-registry\.json\) .*The framework doesn't start without it/);
+  assert.equal(readFileSync(file, 'utf8'), '[]');
+}));
