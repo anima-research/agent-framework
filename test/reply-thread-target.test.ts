@@ -29,7 +29,7 @@ type Registry = {
   handleChannelToolCall(toolName: string, input: unknown, origin?: unknown): Promise<{ success: boolean; data?: unknown; error?: string }>;
   publishForAgent(channel: string | Ref, text: string, agentName: string, options?: { threadId?: string }): Promise<{ success: boolean; data?: unknown; error?: string }>;
 };
-type Routing = { answers?: { channel: Ref; messageId?: string }; triggerChannel?: Ref; locus?: Ref };
+type Routing = { answers?: { channel: Ref; messageId?: string }; triggerChannel?: Ref; locus?: Ref; locked?: true };
 const registry = (f: Fixture) => (f.framework as unknown as { channelRegistry: Registry }).channelRegistry;
 const routingOf = (f: Fixture) => (f.framework as unknown as { turnRouting: Map<string, Routing> }).turnRouting.get('agent');
 
@@ -178,6 +178,47 @@ describe('a thread-aware reply target (#1100)', () => {
       const descriptor = (r: Ref) => (registry(f) as unknown as { getDescriptor(r: Ref): unknown }).getDescriptor(r);
       await eventually(() => descriptor({ serverId: 'editor', channelId: CHAT }) === undefined, 'chat is removed');
       assert.equal(registry(f).incomingFor('agent'), undefined);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a locked turn's channel_open moves neither its speech nor the message it answers", async () => {
+    // The open rewrites the turn's trigger channel, but a locked turn speaks
+    // at its lock (none here: drafts), and is still answering m1 in CHAT.
+    const f = await fixture({ agents: [{ name: 'agent', model: 'test', systemPrompt: 'test', proseRouting: 'locked', primaryWaitsForAuxiliary: true }] });
+    try {
+      await ready(f);
+      f.holdReplies('channels/publish');
+      f.membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'p1', name: 'channel_publish', input: { channelId: CHAT, content: 'before the open' } }], 'tool_use'));
+      f.membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'o1', name: 'channel_open', input: { channelId: SIDE } }], 'tool_use'));
+      f.membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'p2', name: 'channel_publish', input: { channelId: CHAT, content: 'after the open' } }], 'tool_use'));
+      f.membrane.pushResponse(createMockResponse([{ type: 'text', text: 'done' }]));
+      await f.send('channels/incoming', { messages: [message('m1', 'T1', 'please answer in my thread')] });
+      const idle = f.framework.runUntilIdle();
+      await eventually(() => JSON.stringify(f.published).includes('before the open'), 'the turn calls channel_publish');
+
+      // m2, in another thread, is delivered while the publish is held.
+      await f.send('channels/incoming', { messages: [message('m2', 'T2', 'something in another thread')] });
+      await eventually(() => registry(f).incomingFor()?.messageId === 'm2', 'm2 is delivered: the latest inbound message');
+      assert.deepEqual(registry(f).buildChannelContext('agent', 'editor')?.incoming, { channelId: CHAT, messageId: 'm1', threadId: 'T1' },
+        'control: before the open, the turn is told m1');
+
+      // The turn opens SIDE, then publishes again; that publish is held.
+      f.releaseReplies();
+      f.holdReplies('channels/publish');
+      await eventually(() => JSON.stringify(f.published).includes('after the open'), 'the turn publishes after channel_open');
+      const routing = routingOf(f)!;
+      assert.equal(routing.locked, true, 'premise: the turn is locked');
+      assert.equal(routing.answers?.messageId, 'm1', 'premise: the turn answers m1');
+      assert.deepEqual(routing.triggerChannel, { serverId: 'editor', channelId: SIDE }, 'premise: the open moved the trigger channel, as it does for every turn');
+      assert.equal(routing.locus, undefined, 'premise: and moved no speech (drafts)');
+      const told = registry(f).buildChannelContext('agent', 'editor')?.incoming;
+
+      f.alwaysRespond();
+      f.releaseReplies();
+      await idle;
+      assert.deepEqual(told, { channelId: CHAT, messageId: 'm1', threadId: 'T1' }, 'after the open, the turn is still told m1 in T1');
     } finally {
       await f.close();
     }

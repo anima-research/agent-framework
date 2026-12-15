@@ -25669,17 +25669,20 @@ export class AgentFramework {
    * the agent answers, in another thread or channel, doesn't take its place.
    * Only while the turn is still in that message's channel: a re-pin or a
    * channel_open that moved the turn elsewhere leaves it to the latest
-   * delivered inbound message, as before. A locked turn's lock is where it
-   * speaks, not a move, so only its trigger channel is read. Undefined for a
-   * turn no one message woke (a batch's, a timer's) and for an ephemeral
-   * run, which has no answer.
+   * delivered inbound message, as before. Nothing moves a locked turn off
+   * its message: its lock is where it speaks, which prose_locus moves, not
+   * what it answers, and its channel_open moves neither. That open still
+   * rewrites the turn's trigger channel for its other readers (the turn's
+   * own channels, a continuation's or re-arm's wake), so the locked turn's
+   * message is read from its answer, never compared with that trigger
+   * channel. Undefined for a turn no one message woke (a batch's, a
+   * timer's) and for an ephemeral run, which has no answer.
    */
   private turnIncoming(agentName: string): { channel: ChannelRef; messageId: string; threadId?: string } | undefined {
     const routing = this.turnRouting.get(agentName);
     const answers = routing?.answers;
     if (!routing || !answers?.messageId) return undefined;
-    const at = routing.locked ? routing.triggerChannel : routing.locus ?? routing.triggerChannel;
-    if (!sameChannel(at, answers.channel)) return undefined;
+    if (!routing.locked && !sameChannel(routing.locus ?? routing.triggerChannel, answers.channel)) return undefined;
     const threadId = answers.origin?.threadId;
     return { channel: answers.channel, messageId: answers.messageId, ...(threadId ? { threadId } : {}) };
   }
