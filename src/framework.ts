@@ -25662,6 +25662,29 @@ export class AgentFramework {
   }
 
   /**
+   * The message the agent's current turn replies to, as servers are told it
+   * (ChannelRegistry.incomingFor, #1100): the one message that woke the turn
+   * (TurnRouting.answers), with the thread admission recorded for it in its
+   * origin. Kept on the turn as its locus is, so a message delivered while
+   * the agent answers, in another thread or channel, doesn't take its place.
+   * Only while the turn is still in that message's channel: a re-pin or a
+   * channel_open that moved the turn elsewhere leaves it to the latest
+   * delivered inbound message, as before. A locked turn's lock is where it
+   * speaks, not a move, so only its trigger channel is read. Undefined for a
+   * turn no one message woke (a batch's, a timer's) and for an ephemeral
+   * run, which has no answer.
+   */
+  private turnIncoming(agentName: string): { channel: ChannelRef; messageId: string; threadId?: string } | undefined {
+    const routing = this.turnRouting.get(agentName);
+    const answers = routing?.answers;
+    if (!routing || !answers?.messageId) return undefined;
+    const at = routing.locked ? routing.triggerChannel : routing.locus ?? routing.triggerChannel;
+    if (!sameChannel(at, answers.channel)) return undefined;
+    const threadId = answers.origin?.threadId;
+    return { channel: answers.channel, messageId: answers.messageId, ...(threadId ? { threadId } : {}) };
+  }
+
+  /**
    * The prose routing an agent's turns run under: its configured mode, except
    * for a locked agent's conversation fork and ephemeral run, which have no
    * lock of their own. A fork is bound to its home channel, so it routes as
@@ -38212,6 +38235,9 @@ export class AgentFramework {
         // channel that names none) is replying to no message. A locked
         // turn's null locus (drafts) is where it speaks, not what it answers.
         channellessTurn: (agentName) => this.channellessTurn(agentName),
+        // The message the turn replies to, and its thread, kept per turn
+        // (#1100): servers are told it rather than whatever arrived last.
+        turnIncoming: (agentName) => this.turnIncoming(agentName),
         activeChannelResolver: (agentName) => {
           const routing = this.turnRouting.get(agentName);
           // A locked turn's channel is its lock, or none: the channel that

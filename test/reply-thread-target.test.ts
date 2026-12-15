@@ -1,0 +1,126 @@
+/**
+ * A thread-aware reply target (#1100).
+ *
+ * 1. Servers are told the message a turn replies to (the channel context's
+ *    `incoming`, §14.4), with its thread. That is the message that woke the
+ *    turn, kept per turn as its locus is: a message delivered in another
+ *    thread while the agent answers doesn't take its place.
+ *
+ * Harness: the RFC-006 loopback MCPL server and a mocked model; the event
+ * loop is driven explicitly.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture, eventually, TS } from './helpers/coalescing-fixture.js';
+import { createMockResponse, type MockYieldingStream } from './helpers/mock-membrane.js';
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type Ref = { serverId: string; channelId: string };
+type Incoming = { channelId: string; messageId: string; threadId?: string };
+type Registry = {
+  getDesiredState(serverId: string, channelId: string): string | undefined;
+  buildChannelContext(agentName: string | undefined, serverId: string): { incoming?: Incoming } | undefined;
+  incomingFor(agentName?: string): { channel: Ref; messageId: string; threadId?: string } | undefined;
+  noteDelivered(channel: Ref, messageId: string, threadId?: string): void;
+};
+type Routing = { answers?: { channel: Ref; messageId?: string }; triggerChannel?: Ref; locus?: Ref };
+const registry = (f: Fixture) => (f.framework as unknown as { channelRegistry: Registry }).channelRegistry;
+const routingOf = (f: Fixture) => (f.framework as unknown as { turnRouting: Map<string, Routing> }).turnRouting.get('agent');
+
+const CHAT = 'discord:g1:chat';
+const SIDE = 'discord:g1:side';
+
+/** An addressed message in `CHAT`, in thread `threadId`. */
+function message(messageId: string, threadId: string, text: string, channelId = CHAT) {
+  return {
+    channelId, messageId, threadId, timestamp: TS, author: { id: 'U1', name: 'antra' },
+    tags: ['chat:mention', 'chat:addressed', 'chat:from-human'], content: [{ type: 'text', text }],
+  };
+}
+
+/** Register and open CHAT and SIDE, then let a first turn take the fixture's scripted 'ok'. */
+async function ready(f: Fixture): Promise<void> {
+  await f.send('channels/register', {
+    channels: [
+      { id: CHAT, type: 'discord', label: 'chat', initiallyOpen: true, metadata: { channelType: 'guild_text' } },
+      { id: SIDE, type: 'discord', label: 'side', initiallyOpen: true, metadata: { channelType: 'guild_text' } },
+    ],
+  });
+  await eventually(() => registry(f).getDesiredState('editor', CHAT) === 'open', 'chat is open');
+  await f.send('channels/incoming', { messages: [message('m0', 'T0', 'hello')] });
+  await f.framework.runUntilIdle();
+}
+
+/**
+ * The issue's case: a turn woken by m1 in thread T1 calls channel_publish
+ * with `publish`; while the server holds that publish's answer, m2 arrives in
+ * thread T2 of the same channel and is delivered. Returns what the server
+ * would be told at that point (the turn's next start reads the same), the
+ * channels/publish request the call sent, and the tool result the model got.
+ */
+async function answeringWhileAnotherThreadArrives(f: Fixture, publish: Record<string, unknown>) {
+  await ready(f);
+  f.holdReplies('channels/publish');
+  f.membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'p1', name: 'channel_publish', input: publish }], 'tool_use'));
+  f.membrane.pushResponse(createMockResponse([{ type: 'text', text: 'done' }]));
+  await f.send('channels/incoming', { messages: [message('m1', 'T1', 'please answer in my thread')] });
+  const idle = f.framework.runUntilIdle();
+  await eventually(() => JSON.stringify(f.published).includes('the reply'), 'the turn calls channel_publish');
+  const stream = f.membrane.lastStream as MockYieldingStream & { receivedToolResults: unknown[][] };
+  f.alwaysRespond(); // m2's own turn, after this one
+
+  await f.send('channels/incoming', { messages: [message('m2', 'T2', 'something in another thread')] });
+  await eventually(() => registry(f).incomingFor()?.messageId === 'm2', 'm2 is delivered: the latest inbound message');
+  const told = registry(f).buildChannelContext('agent', 'editor')?.incoming;
+  const sent = f.published.find((p) => JSON.stringify(p.content).includes('the reply'))!;
+
+  f.releaseReplies();
+  await idle;
+  await eventually(() => stream.receivedToolResults.length > 0, 'the publish result reaches the model');
+  return { told, sent, result: JSON.stringify(stream.receivedToolResults[0]) };
+}
+
+describe('a thread-aware reply target (#1100)', () => {
+  it("servers are told the turn's own message and thread, not one delivered in another thread meanwhile", async () => {
+    const f = await fixture();
+    try {
+      const { told } = await answeringWhileAnotherThreadArrives(f, { content: 'the reply' });
+      assert.deepEqual(told, { channelId: CHAT, messageId: 'm1', threadId: 'T1' });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a turn moved to another channel, or whose message's channel is gone, isn't told its old message", async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      await f.send('channels/incoming', { messages: [message('m1', 'T1', 'one')] });
+      f.alwaysRespond();
+      await f.framework.runUntilIdle();
+      const routing = routingOf(f)!;
+      assert.equal(routing.answers?.messageId, 'm1', 'control: the turn answered m1');
+      // m2 recorded as delivered, as the framework records a message
+      // admitted while the turn runs, without a turn of its own.
+      registry(f).noteDelivered({ serverId: 'editor', channelId: CHAT }, 'm2', 'T2');
+      assert.equal(registry(f).incomingFor()?.messageId, 'm2', 'control: m2 is the latest inbound message');
+      assert.deepEqual(registry(f).buildChannelContext('agent', 'editor')?.incoming, { channelId: CHAT, messageId: 'm1', threadId: 'T1' },
+        "while the turn is in m1's channel, it's told m1");
+
+      // A re-pin or a channel_open moved the turn: it's told the latest
+      // inbound message, as before.
+      routing.locus = { serverId: 'editor', channelId: SIDE };
+      assert.equal(registry(f).buildChannelContext('agent', 'editor')?.incoming?.messageId, 'm2');
+      delete routing.locus;
+
+      // m1's channel removed: no message, rather than the latest inbound one.
+      await f.send('channels/changed', { removed: [CHAT] });
+      const descriptor = (r: Ref) => (registry(f) as unknown as { getDescriptor(r: Ref): unknown }).getDescriptor(r);
+      await eventually(() => descriptor({ serverId: 'editor', channelId: CHAT }) === undefined, 'chat is removed');
+      assert.equal(registry(f).incomingFor('agent'), undefined);
+    } finally {
+      await f.close();
+    }
+  });
+});
+
