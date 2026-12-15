@@ -1862,6 +1862,9 @@ describe('save_recent_image provenance (issue #104)', () => {
       await until(() => caught !== undefined, 'the barrier to expire on the held clock');
       assert.match(String(caught), /still pending after 120s/);
     } finally {
+      // The fake agent's pending set is what awaitSiblingToolCalls polls; cleared, so a barrier that never expired
+      // doesn't leave the poll loop running past the test under a plain node --test (R3-2).
+      pending.clear();
       Date.now = realNow;
       await h.framework.stop();
       rmSync(h.tempDir, { recursive: true, force: true });
