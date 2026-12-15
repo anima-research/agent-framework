@@ -65,6 +65,13 @@ export interface ActivationRequestOptions {
  *  `CompileResult.renderStats`. */
 export type RenderStats = NonNullable<ReturnType<ContextManager['getRenderStats']>>;
 
+/** What context-manager's `overBudgetElideOldest` left out of a compile
+ *  (`RenderStats.leftOut`, absent from releases without the option). */
+export interface LeftOutHistory {
+  messages: number;
+  tokens: number;
+}
+
 /** The render stats of the dry compile behind each request a dry run
  *  assembled (`assembleActivationRequest` with `dryRun`), by that request.
  *  A request that is sent has none here. Read through the framework's
@@ -513,7 +520,7 @@ export class Agent {
    */
   private restoredAtOnce = false;
   /** Told when that changes (the framework records it beside the persisted budget). */
-  private compiledBudgetListener?: (budget: number, fit: boolean) => boolean;
+  private compiledBudgetListener?: (budget: number, fit: boolean, leftOut?: LeftOutHistory) => boolean;
   private contextManager: ContextManager;
   private membrane: Membrane;
 
@@ -798,9 +805,10 @@ export class Agent {
    * Set (or clear) the one listener told when a compile at the live budget
    * comes out differently from the last: it fit at a budget the last one
    * didn't plan at (after a settle, the target), or the context manager
-   * refused a budget the last one fit at.
+   * refused a budget the last one fit at, or left history (`leftOut`) out of
+   * the request to compile at it.
    */
-  onContextBudgetCompiled(listener: ((budget: number, fit: boolean) => boolean) | undefined): void {
+  onContextBudgetCompiled(listener: ((budget: number, fit: boolean, leftOut?: LeftOutHistory) => boolean) | undefined): void {
     this.compiledBudgetListener = listener;
   }
 
@@ -845,13 +853,13 @@ export class Agent {
    * the listener is told either way, so a refusal withdraws the record's
    * marker for the budget it planned at whatever changed meanwhile.
    */
-  private noteCompiledBudget(budget: number, fit: boolean, epoch: number): void {
+  private noteCompiledBudget(budget: number, fit: boolean, epoch: number, leftOut?: LeftOutHistory): void {
     if (epoch === this.liveBudgetEpoch) this.lastCompiledBudget = { budget, fit, epoch };
     const recorded = this.recordedCompiledBudget;
     if (recorded?.budget === budget && recorded.fit === fit && recorded.epoch === epoch) return;
     // A listener that couldn't record it returns false: nothing is assumed
     // recorded then, so the next compile tells it again whatever it shows.
-    this.recordedCompiledBudget = this.compiledBudgetListener?.(budget, fit) !== false ? { budget, fit, epoch } : undefined;
+    this.recordedCompiledBudget = this.compiledBudgetListener?.(budget, fit, leftOut) !== false ? { budget, fit, epoch } : undefined;
   }
 
   /** Compile at the live budget (no explicit one), noting whether it fit. */
@@ -876,23 +884,31 @@ export class Agent {
     const live = this.contextBudgetTokens ?? DEFAULT_CONTEXT_BUDGET_TOKENS;
     const epoch = this.liveBudgetEpoch;
     const descent = this.descentEpoch;
-    let result: CompileResult;
+    let result: CompileResult | undefined;
+    let leftOut: LeftOutHistory | undefined;
     try {
       result = await compile();
+      // A compile that left history out to go through shows what a refusal
+      // does: the budget it planned at doesn't fit.
+      leftOut = (result.renderStats as { leftOut?: LeftOutHistory } | undefined)?.leftOut;
+      if (leftOut) throw Object.assign(new Error('history left out'), { name: 'OverBudgetError' });
     } catch (error) {
       if ((error as { name?: unknown } | null)?.name !== 'OverBudgetError') throw error;
       // A refusal shows the budget it planned at doesn't fit, whatever
       // changed while it ran: the record's marker for it is withdrawn, and
       // nothing is credited, unless a compile that started later has already
       // ended at that budget.
-      if (this.claimLatestAt(live, started)) this.noteCompiledBudget(live, false, epoch);
+      if (this.claimLatestAt(live, started)) this.noteCompiledBudget(live, false, epoch, leftOut);
       // A budget a boot restore applied at once, refused at its first test,
       // before anything wrote the budget: restore it paced instead, as the
       // boot would have without its proof, and compile again from the
       // recipe's budget. (While restoredAtOnce holds, the live budget is the
       // one the boot applied: every write of the budget clears it, and no
       // compile runs before the boot's restore.)
-      if (!this.restoredAtOnce) throw error;
+      if (!this.restoredAtOnce) {
+        if (result) return result;
+        throw error;
+      }
       this.restoredAtOnce = false;
       // The persisted budget stays in the overrides, so if it can't be
       // restored paced, no later write erases it.

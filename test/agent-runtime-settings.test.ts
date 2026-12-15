@@ -1062,6 +1062,45 @@ describe('a reached budget across a restart', () => {
     });
   });
 
+  it('a compile that left history out to go through is no fit: it withdraws the marker, raises one alert, and restores a boot budget paced', async () => {
+    await run(async (h) => {
+      const original = (ContextManager.prototype as unknown as { compile: (...args: unknown[]) => Promise<object> }).compile;
+      const planned: number[] = [];
+      const leavingOut = async function (this: unknown, budget?: { maxTokens: number }, ...rest: unknown[]) {
+        planned.push(budget?.maxTokens ?? -1);
+        const result = await original.apply(this, [budget, ...rest]);
+        return budget?.maxTokens === 60_000 ? { ...result, renderStats: { leftOut: { messages: 12, tokens: 9_000 } } } : result;
+      };
+      const alertsOf = (f: AgentFramework) => {
+        const alerts: string[] = [];
+        f.onTrace((event) => { if (event.type === 'ops:alert') alerts.push(event.kind); });
+        return alerts;
+      };
+      const f = h.framework();
+      f.updateAgentRuntimeSettings('agent', { contextBudgetTokens: 60_000, immediate: true });
+      await compile(f);
+      assert.equal(persisted(f)?.contextBudgetReachedTokens, 60_000);
+      const alerts = alertsOf(f);
+      await withPatched('compile', leavingOut, async () => {
+        await compile(f);
+        await compile(f);
+      });
+      assert.deepEqual(persisted(f), { contextBudgetTokens: 60_000 });
+      assert.deepEqual([planned, alerts], [[60_000, 60_000], ['context-left-out']], 'each compile goes through; the first tells it');
+
+      const restarted = await provenAtBoot(h, 60_000);
+      planned.length = 0;
+      const log = quietErrors();
+      try {
+        await withPatched('compile', leavingOut, () => compile(restarted));
+      } finally {
+        log.restore();
+      }
+      assert.deepEqual(planned, [60_000, 100_000], 'left out at the boot budget, then compiled from the recipe\'s');
+      assert.equal(budgets(restarted).target, 60_000);
+    });
+  });
+
   it('a dry run under a budget the boot applied at once proves nothing: the fallback stays armed, whether the preview fits or is refused', async () => {
     await run(async (h) => {
       const restarted = await provenAtBoot(h, 60_000);

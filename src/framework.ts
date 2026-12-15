@@ -19615,7 +19615,15 @@ export class AgentFramework {
         this.validatePersistedAgentRuntimeSettings(config.name, restoredSettings),
       );
     }
-    agent.onContextBudgetCompiled((budget, fit) => this.recordCompiledContextBudget(config.name, budget, fit));
+    agent.onContextBudgetCompiled((budget, fit, leftOut) => {
+      if (leftOut) {
+        this.opsAlert('context-left-out', config.name,
+          `a compile at contextBudgetTokens=${budget} left out ${leftOut.messages} message(s), about ${leftOut.tokens} tokens, ` +
+            `since the history doesn't fit; if this persists, raise contextBudgetTokens.`,
+          { data: { ...leftOut } });
+      }
+      return this.recordCompiledContextBudget(config.name, budget, fit);
+    });
     this.agents.set(config.name, agent);
     this.adoptPresentation(agent);
     this.configureForeignRounds(agent, config);
