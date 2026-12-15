@@ -214,7 +214,7 @@ export interface FrameworkConfig {
     locus?: 'delivery' | 'latest-inbound';
   };
 
-  /** Mark what the named MCPL servers bring in as external content (external-content.ts). Off when absent. */
+  /** Mark what the named MCPL servers bring in as external content (README, "External content marking"). Off when absent. */
   externalContent?: ExternalContentConfig;
 
   /**

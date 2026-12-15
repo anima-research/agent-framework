@@ -261,10 +261,9 @@ export class HookOrchestrator {
             continue;
           }
           if (typeof mcplInj.namespace !== 'string') this.readNamespace(server.id, mcplInj.namespace);
-          const converted = convertMcplInjection(mcplInj, server.id);
-          const injection = this.externalContent?.isSource(server.id)
-            ? { ...converted, content: this.externalContent.mark({ serverId: server.id, where: typeof converted.namespace === 'string' ? converted.namespace : converted.position }, converted.content) }
-            : converted;
+          const injection = convertMcplInjection(mcplInj, server.id);
+          const where = String(injection.namespace ?? injection.position);
+          injection.content = this.externalContent?.mark({ serverId: server.id, where }, injection.content, true) ?? injection.content;
           if (injection.position === 'system') this.noteBlocksNotShown(server.id, mcplInj.namespace, injection.content);
           injections.push(injection);
         } catch (error) {

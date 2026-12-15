@@ -16,7 +16,7 @@
 import { NOTICE_TAG } from '../notice-tags.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import { convertBlocks } from './convert-block.js';
-import type { ExternalContent } from '../external-content.js';
+import { reportedAuthor, type ExternalContent } from '../external-content.js';
 import { cutToFit, markedText, markNoticeOpenings, nameToTypeBack, quotedValue, showsAsItself, suppliedValue } from '../supplied-text.js';
 import type { JsStore } from '@animalabs/chronicle';
 import { isDeepStrictEqual } from 'node:util';
@@ -737,13 +737,6 @@ function markedHistory(history: readonly unknown[]): unknown[] {
     if (Array.isArray(content)) return { ...item, content: markNoticeOpenings(content.map(withEmbeddedTextMarked) as object[]) };
     return typeof content === 'string' ? { ...item, content: markedText(content) } : item;
   });
-}
-
-/** One backscroll item's author, as servers report it: an `author` object, or flat fields. */
-function historyAuthor(item: Record<string, unknown>): { authorId?: string; authorName?: string } {
-  const author = (item.author ?? {}) as { id?: unknown; name?: unknown };
-  const named = (v: unknown) => ((typeof v === 'string' || typeof v === 'number') && v !== '' ? String(v) : undefined);
-  return { authorId: named(author.id) ?? named(item.authorId), authorName: named(author.name) ?? named(item.authorName) };
 }
 
 function withEmbeddedTextMarked(block: unknown): unknown {
@@ -4632,19 +4625,16 @@ export class ChannelRegistry {
     };
   }
 
-  /** A source's backscroll, each item's content marked as external as a
-   *  delivered message of the channel is (FrameworkConfig.externalContent). */
+  /** A source's backscroll, each item's content marked as a delivered message's is (FrameworkConfig.externalContent). */
   private externalHistory(entry: ChannelEntry, history: unknown[]): unknown[] {
     const external = this.externalContent;
-    if (!external?.isSource(entry.serverId)) return history;
-    const where = entry.descriptor.label || entry.descriptor.id;
+    if (!external) return history;
     return history.map((item) => {
-      if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
+      const content = (item as { content?: unknown } | null)?.content;
+      if (typeof content !== 'string' && !Array.isArray(content)) return item;
       const record = item as Record<string, unknown>;
-      const message = { serverId: entry.serverId, where, ...historyAuthor(record) };
-      if (Array.isArray(record.content)) return { ...record, content: external.mark(message, record.content as ContentBlock[]) };
-      if (typeof record.content !== 'string') return item;
-      return { ...record, content: external.mark(message, [{ type: 'text', text: record.content }]).map((b) => (b.type === 'text' ? b.text : '')).join('\n') };
+      const message = { serverId: entry.serverId, where: entry.descriptor.label || entry.descriptor.id, ...reportedAuthor(record) };
+      return { ...record, content: external.mark(message, content) };
     });
   }
 

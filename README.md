@@ -656,31 +656,24 @@ from its host's and operator's own lines. Off when absent.
 externalContent: {
   sources: ['discord', 'mail'],           // channel messages, pushes, backscroll, injections
   toolServers: ['discord', 'browser'],    // tool results (discord's fetch_history, a browser's page)
-  labels: { discord: 'chat' },            // name shown in src= (default: the id)
-  signed: ['mail'],                       // servers that verify the author themselves
-  hostLinePattern: /\[host\b|operator:/, // body lines that open like this get a leading \
-  exempt: (m) => m.tags?.includes('operator') ?? false, // passes untouched
-  cap: {},                                // >8,000 chars -> 3,000-char preview + workspace path
-  flood: { exempt: (m) => m.authorId === 'lead' }, // >30 msgs or 60k chars per sender per 10 min -> held
-  capToolResults: ['browser'],            // these servers' results get the cap too
+  hostLinePattern: /\[host\b|operator:/i, // body lines that open like this get a leading \
+  exempt: (m) => m.tags?.includes('operator') ?? false, // passes unmarked
 }
 ```
 
 Each body from a source is stored as:
 
 ```
-<<external src="chat:#general" from="name(id)" signed="no" n="7f3a9c1e">>
+<<external src="discord:#general" from="eve(1234)" n="7f3a9c1e">>
 eve: ...body...
 <</external n="7f3a9c1e">>
 ```
 
-The nonce is fresh per message and the attributes come from host-side facts.
-Inside the block `<<external` / `<</external` lose their `<<`, and a line that
-opens like `hostLinePattern` gets a leading `\`. The wake gate, the coalescer
-and the body digest read the body as the server sent it. Capped bodies and held
-messages are saved under `<first writable workspace mount>/external/`. A message
-addressed to the agent is never held, and flood counts reset at a restart. This
-is marking, not a sandbox.
+The nonce is fresh per message (an injection's is a hash of its body, so an
+unchanged one stays unchanged) and the attributes come from host-side facts.
+Inside the block `<<external` / `<</external` lose their `<<`. The wake gate,
+the coalescer and the body digest read the body as the server sent it. A
+server id that names no server marks nothing. This is marking, not a sandbox.
 
 #### Tool presence and toolsets (RFC-014)
 
