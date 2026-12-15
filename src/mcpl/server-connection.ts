@@ -2340,6 +2340,10 @@ export class McplServerConnection extends EventEmitter {
       const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
       if (timeoutMs > 0) {
         pending.timer = setTimeout(() => {
+          if (this.transport?.withdraw(id)) {
+            this.settleUnsent(id, `the server hadn't started again within ${timeoutMs}ms`);
+            return;
+          }
           this.pendingRequests.delete(id);
           if (options.surfaceOrphanedResponse) {
             this.orphanedRequests.set(id, {
@@ -2400,6 +2404,21 @@ export class McplServerConnection extends EventEmitter {
         );
       }
     });
+  }
+
+  /** Settle a request that waited for an `onDemand` server to start again and
+   *  was never sent. Why is the operator's, so it goes to the log. */
+  private settleUnsent(id: string | number, why: string): void {
+    const pending = this.pendingRequests.get(id);
+    if (!pending) return;
+    this.pendingRequests.delete(id);
+    this.hintedRequests.delete(id);
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.reject(new McplRequestError(
+      `The request wasn't sent: this host stops the "${this.id}" server while it's idle, and it hasn't started again, so nothing ran. Try again later.`,
+      'not-sent',
+    ));
+    console.error(`MCPL server "${this.id}": ${pending.method} (id=${id}) not sent: ${logDetail(redactServerText(why, this.config ?? {}))}`);
   }
 
   /**
@@ -2976,6 +2995,7 @@ export class McplServerConnection extends EventEmitter {
       }
     };
     transport.on('close', lost);
+    transport.on('not-sent', (id: string | number, why: string) => this.settleUnsent(id, why));
     transport.on('unreaped', (failure: Error) => {
       if (this.closed || this.transport !== transport) return;
       this.holdUnreaped(transport, failure);

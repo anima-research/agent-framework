@@ -266,9 +266,11 @@ export interface McplServerConfig {
    * again at the next call, which waits for it. Default false.
    *
    * Set it only for a server that keeps nothing between calls and does nothing
-   * between them: a stop ends its sessions, jobs and listeners. A server that
-   * speaks MCPL, or sends requests or notifications of its own, is kept running
-   * whatever this says. Refused for a network server and for `protocol: 'modern'`.
+   * between them: a stop ends its sessions, jobs and listeners. One behind a
+   * wrapper such as `npx` must exit when its stdin closes, since the stop
+   * signals only the wrapper. A server that speaks MCPL is kept running
+   * whatever this says, and so is one that has sent a request or a
+   * notification of its own. Refused for a network server and for `protocol: 'modern'`.
    */
   onDemand?: boolean;
 
