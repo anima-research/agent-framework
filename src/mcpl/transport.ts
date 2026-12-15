@@ -28,6 +28,7 @@ import WebSocket from 'ws';
 import type { McplServerConfig } from './types.js';
 import { WITHHELD_TEXT, describeCredentialError, headerCarries, maskedError, noteDialSent, redactServerText, redactUrl, resolveServerBinding, serverConfigProblems, serverTextRedactor, tokenTransportProblem, urlAsDialed, type Redaction } from './protocol-family.js';
 import { assertBooleanSetting } from '../config-checks.js';
+import { describeCause } from './errors.js';
 import { logDetail } from './log-value.js';
 
 /** Why/how a transport closed. `code`/`signal` are populated for stdio child
@@ -577,6 +578,198 @@ export class StdioTransport extends McplTransport {
   }
 }
 
+/** How long an `onDemand` server runs with nothing to answer before it's stopped. */
+export const ON_DEMAND_IDLE_MS = 5 * 60_000;
+/** How long one started again gets to answer `initialize`. */
+const ON_DEMAND_START_MS = 30_000;
+
+/** The parts of a JSON-RPC message {@link OnDemandTransport} reads. */
+interface RpcMessage {
+  id?: unknown;
+  method?: unknown;
+  params?: unknown;
+  result?: { capabilities?: { experimental?: { mcpl?: unknown } } };
+}
+
+/**
+ * A stdio server that runs only while it's used (`McplServerConfig.onDemand`).
+ *
+ * The connection sees one transport that stays open. Under it, the child is
+ * stopped once it has had nothing to answer for {@link ON_DEMAND_IDLE_MS}. The
+ * next request starts another, repeats the connection's `initialize` to it and
+ * then sends the request. A `tools/list` is answered from the last answer while
+ * no child runs, so a refresh of the tool list starts nothing.
+ *
+ * Only a server that just answers can be stopped unnoticed. One that speaks
+ * MCPL, or that sends a request or a notification of its own (but a ping or a
+ * log message), is kept running, and the log says so.
+ */
+class OnDemandTransport extends McplTransport {
+  readonly kind = 'stdio' as const;
+  /** Whether `child` runs and has been initialized, or is the first one. */
+  private running = true;
+  private keptRunning = false;
+  private initialize: { id: unknown; line: string } | undefined;
+  /** The last answer to `tools/list`, by its params (a page's cursor). */
+  private readonly lists = new Map<string, unknown>();
+  /** The requests the child hasn't answered: a `tools/list`'s params, or null. */
+  private readonly unanswered = new Map<unknown, string | null>();
+  /** The requests that wait for the child being started. */
+  private queued: Array<{ id: unknown; line: string }> = [];
+  private starting: Promise<void> | null = null;
+  private handshake: { answered: () => void; failed: (why: Error) => void } | null = null;
+  private idle: NodeJS.Timeout | undefined;
+
+  constructor(private readonly config: McplServerConfig, private child: StdioTransport) {
+    super(config.id);
+    this.listen(child);
+  }
+
+  override get stderrTail(): string { return this.child.stderrTail; }
+  override stderrTailRedacted(redact: Redaction): string { return this.child.stderrTailRedacted(redact); }
+  override stderrEnded(ms: number): Promise<void> { return this.child.stderrEnded(ms); }
+  override get stdioStopCause(): Error | undefined { return this.running ? this.child.stdioStopCause : undefined; }
+
+  writeLine(json: string): void {
+    const message = JSON.parse(json) as RpcMessage;
+    const isRequest = message.method !== undefined && message.id !== undefined;
+    if (message.method === 'initialize') this.initialize = { id: message.id, line: json };
+    if (this.running) {
+      if (isRequest) {
+        clearTimeout(this.idle);
+        this.unanswered.set(message.id, message.method === 'tools/list' ? JSON.stringify(message.params) : null);
+      }
+      this.child.writeLine(json);
+      return;
+    }
+    // With no child running, a notification or an answer has nobody to reach.
+    if (!isRequest) return;
+    const listed = message.method === 'tools/list' ? this.lists.get(JSON.stringify(message.params)) : undefined;
+    if (listed !== undefined) {
+      queueMicrotask(() => this.answer(message.id, { result: listed }));
+      return;
+    }
+    this.queued.push({ id: message.id, line: json });
+    this.starting ??= this.start();
+  }
+
+  async close(): Promise<void> {
+    clearTimeout(this.idle);
+    this.queued = [];
+    this.markClosed({ reason: 'closed by host' });
+    await this.child.close();
+    // A start under way has spawned its child by the time it settles.
+    await this.starting;
+    await this.child.close();
+  }
+
+  private answer(id: unknown, outcome: { result: unknown } | { error: { code: number; message: string } }): void {
+    if (!this.closed) this.pushLine(JSON.stringify({ jsonrpc: '2.0', id, ...outcome }));
+  }
+
+  private listen(child: StdioTransport): void {
+    child.on('stderr', (line: string) => this.pushStderr(line));
+    child.on('error', (error: Error) => this.reportError(error));
+    child.on('unreaped', (failure: Error) => { if (this.running) this.emit('unreaped', failure); });
+    child.on('line', (line: string) => this.received(line));
+    child.on('close', (info: TransportCloseInfo) => this.childClosed(info));
+  }
+
+  private received(line: string): void {
+    let message: RpcMessage | null = null;
+    try { message = JSON.parse(line) as RpcMessage | null; } catch { /* the connection logs a line it can't read */ }
+    if (this.handshake) {
+      if (message?.method === 'ping') this.child.writeLine(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }));
+      else if (message?.method === undefined && message?.id === this.initialize?.id) {
+        if (message?.result) this.handshake.answered();
+        else this.handshake.failed(new Error('it refused initialize'));
+      }
+      return;
+    }
+    if (!this.running) return;
+    if (typeof message?.method === 'string') {
+      if (message.method !== 'ping' && message.method !== 'notifications/message') this.keepRunning('sends messages of its own');
+    } else if (message && this.unanswered.has(message.id)) {
+      const listed = this.unanswered.get(message.id);
+      this.unanswered.delete(message.id);
+      if (typeof listed === 'string' && message.result) this.lists.set(listed, message.result);
+      if (message.id === this.initialize?.id && message.result?.capabilities?.experimental?.mcpl) this.keepRunning('speaks MCPL');
+      if (this.unanswered.size === 0 && !this.keptRunning) {
+        clearTimeout(this.idle);
+        this.idle = setTimeout(() => this.rest(), ON_DEMAND_IDLE_MS);
+        this.idle.unref?.();
+      }
+    }
+    this.pushLine(line);
+  }
+
+  private keepRunning(why: string): void {
+    if (this.keptRunning) return;
+    this.keptRunning = true;
+    clearTimeout(this.idle);
+    console.error(`[mcpl] ${this.config.id}: onDemand has no effect, since the server ${why}: it's kept running`);
+  }
+
+  private rest(): void {
+    this.running = false;
+    // A child that can't be reaped fails the next start, so none runs beside it.
+    this.child.close().catch((error: unknown) => console.error(`[mcpl] ${this.config.id}: ${logDetail(describeCause(error))}`));
+  }
+
+  private childClosed(info: TransportCloseInfo): void {
+    if (this.handshake) {
+      this.handshake.failed(new Error('it exited before it answered initialize'));
+      return;
+    }
+    if (!this.running) return;
+    this.running = false;
+    clearTimeout(this.idle);
+    if (!this.initialize || this.unanswered.size > 0 || this.keptRunning) {
+      this.markClosed(info);
+      return;
+    }
+    console.error(`[mcpl] ${this.config.id}: the server exited with nothing to answer (code=${info.code ?? 'n/a'}, signal=${info.signal ?? 'n/a'}); it starts again at the next call`);
+  }
+
+  /** Start a child for the queued requests, or answer them with why it can't. */
+  private async start(): Promise<void> {
+    try {
+      await this.child.close();
+      this.child = await StdioTransport.spawn(this.config);
+      if (this.closed) return;
+      await this.initializeChild();
+    } catch (error) {
+      await this.child.close().catch(() => { /* the next start tries again, and says so */ });
+      this.starting = null;
+      const message = `this host had stopped it while idle and couldn't start it again, so nothing ran (${describeCause(error)}). Try again later.`;
+      for (const { id } of this.queued.splice(0)) this.answer(id, { error: { code: -32000, message } });
+      return;
+    }
+    this.starting = null;
+    this.running = true;
+    this.child.writeLine(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
+    for (const { line } of this.queued.splice(0)) this.writeLine(line);
+    // Its files may have changed since the last start, so its tools are read
+    // again. A list that is the same changes nothing for the agent.
+    this.pushLine(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }));
+  }
+
+  private async initializeChild(): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await new Promise<void>((answered, failed) => {
+        this.handshake = { answered, failed };
+        timer = setTimeout(() => failed(new Error(`it did not answer initialize within ${ON_DEMAND_START_MS / 1000} seconds`)), ON_DEMAND_START_MS);
+        this.listen(this.child);
+        this.child.writeLine(this.initialize!.line);
+      });
+    } finally {
+      clearTimeout(timer);
+      this.handshake = null;
+    }
+  }
+}
+
 /** How long a stdio child gets to exit on its own after a pipe error, after
  *  SIGTERM, and again after SIGKILL. */
 const STDIO_EXIT_GRACE_MS = 2_000;
@@ -1016,6 +1209,7 @@ type BooleanSetting = {
 const SERVER_CONFIG_BOOLEANS: Record<BooleanSetting, string> = {
   credentialRequired: 'true requires a provider credential on every WebSocket dial without fallback; false or leaving it out keeps legacy behavior',
   inheritEnv: 'true passes the server the host\'s whole environment, and false or leaving it out passes only the allowlisted and LC_* host variables',
+  onDemand: 'true stops the server while nothing uses it and starts it again at the next call, and false or leaving it out keeps it running',
   reconnect: 'true retries in the background when the server can\'t be reached or its connection drops, and false or leaving it out doesn\'t',
   allowHostCommands: 'true lets the server run the host\'s admin commands, such as undo, hide, unstick and quiesce, and false or leaving it out refuses them',
   toolHints: 'true advertises MCPL tool hints (RFC-014) to an MCPL server, so its dynamic tools are announced in the conversation and called through toolsets--act; leaving it out does the same wherever the name toolsets is free; false lists every tool as before and advertises none',
@@ -1069,5 +1263,7 @@ export async function openTransport(config: McplServerConfig, signal?: AbortSign
   if (binding.family !== 'legacy') {
     throw new Error(`MCP server "${config.id}" is configured for modern MCP; the legacy transports can't open it`);
   }
-  return binding.transport === 'websocket' ? WebSocketTransport.open(config, signal) : StdioTransport.spawn(config);
+  if (binding.transport === 'websocket') return WebSocketTransport.open(config, signal);
+  const child = await StdioTransport.spawn(config);
+  return config.onDemand === true ? new OnDemandTransport(config, child) : child;
 }

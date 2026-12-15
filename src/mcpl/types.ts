@@ -261,6 +261,18 @@ export interface McplServerConfig {
   inheritEnv?: boolean;
 
   /**
+   * Run this stdio server only while it's used. It starts at connect, for its
+   * tool list, is stopped after five minutes with nothing to answer, and starts
+   * again at the next call, which waits for it. Default false.
+   *
+   * Set it only for a server that keeps nothing between calls and does nothing
+   * between them: a stop ends its sessions, jobs and listeners. A server that
+   * speaks MCPL, or sends requests or notifications of its own, is kept running
+   * whatever this says. Refused for a network server and for `protocol: 'modern'`.
+   */
+  onDemand?: boolean;
+
+  /**
    * URL for a network server, used instead of `command`. A configuration
    * with both needs `transport` to say which one is used, and is refused
    * without it. Its scheme decides the protocol family:

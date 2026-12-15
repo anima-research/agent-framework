@@ -764,6 +764,9 @@ export function serverConfigProblems(config: McplServerConfig): string[] {
       );
     }
   }
+  if (config.onDemand === true && (binding.transport !== 'stdio' || binding.family === 'modern')) {
+    problems.push(`MCP server "${config.id}": "onDemand" applies only to a legacy stdio (command) server`);
+  }
   const timeout = config.requestTimeoutMs;
   if (binding.family === 'modern') {
     if (timeout !== undefined && !(Number.isInteger(timeout) && timeout >= 1 && timeout <= MAX_TIMER_MS)) {

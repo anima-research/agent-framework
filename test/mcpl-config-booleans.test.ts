@@ -19,6 +19,7 @@ import type { McplHostCapabilities, McplServerConfig } from '../src/mcpl/types.j
 const WHAT_TRUE_DOES = {
   credentialRequired: 'true requires a provider credential on every WebSocket dial without fallback; false or leaving it out keeps legacy behavior',
   inheritEnv: "true passes the server the host's whole environment, and false or leaving it out passes only the allowlisted and LC_* host variables",
+  onDemand: 'true stops the server while nothing uses it and starts it again at the next call, and false or leaving it out keeps it running',
   reconnect: "true retries in the background when the server can't be reached or its connection drops, and false or leaving it out doesn't",
   allowHostCommands: "true lets the server run the host's admin commands, such as undo, hide, unstick and quiesce, and false or leaving it out refuses them",
 };
