@@ -2056,6 +2056,7 @@ function ephemeralRunStopped(name: string, observed?: string): Error {
 }
 
 const CALLS_CUT_OFF = "A round's tool calls were started, but its stream ended before their results came back, so that round isn't in your context; those calls may have taken effect.";
+const CUT_OFF_CALL_RESULT = 'This call was stopped before its result came back, so whether it took effect is unknown. Check before making it again.';
 const SPEECH_STILL_ROUTING = "Some of that turn's plain speech was still being routed when the turn ended, so it may yet be posted; check the channel before sending it again.";
 
 function distinctDestinations(list: readonly ChannelRef[]): ChannelRef[] {
@@ -12908,6 +12909,33 @@ export class AgentFramework {
   }
 
   /**
+   * Store the tool round that stop() or a quiesce's abandon ended: its calls,
+   * the results that came back, and for each other call a result saying its
+   * outcome is unknown. Neither stop writes a note, so without the round the
+   * agent's next turn couldn't tell that it had acted, and could act again.
+   */
+  private storeStoppedRound(agent: Agent, round: ContentBlock[], completed: readonly CompletedToolCall[]): void {
+    const answered = round
+      .filter((b): b is Extract<ContentBlock, { type: 'tool_use' }> => b.type === 'tool_use')
+      .map(({ id, name, input }): CompletedToolCall => completed.find((call) => call.id === id)
+        ?? { id, name, input, result: { success: false, isError: true, error: CUT_OFF_CALL_RESULT }, durationMs: 0 });
+    const { cap, bound } = this.resolveToolResultInlineCap(agent);
+    const share = toolResultShare(cap, bound, answered.length);
+    const results = answered.map(({ id, name, result }) => ({
+      type: 'tool_result' as const,
+      toolUseId: id,
+      toolName: name,
+      content: nonErrorResultText(result.isError ? { error: result.error ?? 'Unknown error' } : result, share.cap, { toolName: name }),
+      isError: result.isError,
+    }));
+    const metadata = this.silentTurnRowMetadata(agent.name);
+    this.pendingAssistantBlocks.delete(agent.name);
+    agent.addAssistantResponse(round, metadata);
+    agent.toolResultGuard.storeResults(results, results, answered, metadata, share.keptCap);
+    agent.toolResultGuard.settleTurnEnded();
+  }
+
+  /**
    * The assistant turn an agent has produced but not yet stored: its tool
    * calls and any text before them, held until every tool result is in so
    * the pair lands adjacently. A host deriving an agent from inside one of
@@ -12923,8 +12951,8 @@ export class AgentFramework {
    * identity, on the context it left: an isolated agent's own namespace, or
    * a derived agent's own branch. Nothing is re-derived and nothing is
    * re-seeded — the agent continues from its last stored message, which is
-   * the end of its last complete round (a round whose tool results never
-   * all arrived was never stored).
+   * the end of its last complete round, or of the round a stop() cut off
+   * (storeStoppedRound). A crash stores nothing of the round it cuts off.
    *
    * Use it for a job that was stopped, failed, or was interrupted by a
    * restart. Configuration is not persisted with an agent, so the caller
@@ -20223,11 +20251,10 @@ export class AgentFramework {
           // The stream's state is what makes the record this stream's: one
           // left under the same key by an earlier stream, such as an earlier
           // agent's of the same name, sits beside a stream still waiting. The
-          // round then isn't resumed, restarted or settled again, and neither
-          // its assistant content (its text, any thinking, its tool_use) nor
-          // its results are stored, since they're stored only below; the
-          // stop's teardown deletes them, as when a stop comes while the
-          // round's tools run. A result that spilled keeps its workspace file,
+          // round then isn't resumed, restarted, settled again or stored here.
+          // As when a stop comes while the round's tools run, the teardown of a
+          // stop() or an abandon stores it (storeStoppedRound), and any other
+          // stop's deletes it. A result that spilled keeps its workspace file,
           // and the images its results carried stay in the agent's image
           // ledger until the ledger evicts them, or until stop() or an
           // ephemeral run's disposal discards the ledger; nothing stored names
@@ -20242,7 +20269,7 @@ export class AgentFramework {
               `[framework] Dropping the tool round of agent '${agent.name}' (callId=${event.callId}): ` +
               `its turn was stopped while the round's results were prepared (status '${after.status}'` +
               `${stopped !== 'state-changed' ? `, stream cancelled: ${stopped}` : ''}), ` +
-              `so the round isn't stored and its stream isn't resumed.`,
+              `so its stream isn't resumed.`,
             );
             this.emitTrace({
               type: 'tool:result_dropped',
@@ -30063,8 +30090,10 @@ export class AgentFramework {
     // so the latest is everything the stream has been billed for so far:
     // the measure of a stream that ends without a final response.
     let latestUsage: DetailedUsage | undefined;
-    // The blocks that this stream's latest round put in pendingAssistantBlocks.
+    // The blocks that this stream's latest round put in pendingAssistantBlocks,
+    // and the results that have come back for its calls.
     let myPendingBlocks: ContentBlock[] | undefined;
+    let myRoundResults: readonly CompletedToolCall[] = [];
     const tokenUsageOf = (usage: DetailedUsage | undefined): InferenceLogEntry['tokenUsage'] => usage
       ? {
           input: usage.inputTokens,
@@ -30566,6 +30595,13 @@ export class AgentFramework {
         this.eventGate?.onInferenceEnded(agent.name);
       }
       if (cancelKind === 'quiesce_abandoned' || cancelKind === 'shutdown') {
+        if (myPendingBlocks !== undefined && this.pendingAssistantBlocks.get(agent.name) === myPendingBlocks) {
+          try {
+            this.storeStoppedRound(agent, myPendingBlocks, myRoundResults);
+          } catch (error) {
+            console.error(`[turn] ${agent.name}: the tool round the stop ended could not be stored: ${describeFailureWithFrames(error)}`);
+          }
+        }
         // An operator's cancel during a quiesce drain, or
         // AgentFramework.stop() with this stream still live. Settle
         // the turn honestly, so an ephemeral run's promise rejects
@@ -30822,7 +30858,7 @@ export class AgentFramework {
             // prefill path. The tool boundary reads it from the agent's state.
             const carriesInjected = (event.context as { supportsInjectedMessages?: boolean }).supportsInjectedMessages;
             if (carriesInjected === false) streamRouting.xmlPathSeen = true;
-            agent.enterWaitingForTools(calls, stream, carriesInjected);
+            myRoundResults = agent.enterWaitingForTools(calls, stream, carriesInjected);
 
             // Speak-while-acting: route THIS round's prose to the locus NOW
             // instead of batching every segment to the end of the turn. Long
