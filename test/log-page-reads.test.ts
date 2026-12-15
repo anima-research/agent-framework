@@ -1,7 +1,7 @@
 /**
  * The inference and process logs grow for a store's whole life, and a page of
  * their newest entries used to parse all of them (#293). An unfiltered page
- * now reads only the entries it returns; what each query answers is the same.
+ * now reads only as far back as it goes; what each query answers is the same.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,8 +14,8 @@ import { MockMembrane } from './helpers/mock-membrane.js';
 
 const INFERENCE_LOG = 'framework/inference-log';
 const PROCESS_LOG = 'framework/process-log';
-/** Past two of the logs' delta snapshots (one per 100 appends). */
-const ENTRIES = 250;
+/** Past the logs' first full snapshot (2,000 appends), so a page ends on either side of it or crosses it. */
+const ENTRIES = 2050;
 
 async function withFramework(run: (framework: AgentFramework) => void): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'log-page-reads-'));
@@ -63,7 +63,7 @@ function wholeReads(framework: AgentFramework, log: string, run: () => void): nu
   return reads;
 }
 
-const PAGES = [{}, { limit: 1 }, { limit: 0 }, { limit: 30, offset: 90 }, { limit: 1000 }, { limit: 10, offset: ENTRIES - 5 }, { limit: 10, offset: ENTRIES + 5 }];
+const PAGES = [{}, { limit: 1 }, { limit: 0 }, { limit: 30, offset: 90 }, { limit: 100 }, { limit: 1000 }, { limit: ENTRIES + 5 }, { limit: 10, offset: ENTRIES - 5 }, { limit: 10, offset: ENTRIES + 5 }];
 
 describe('a page of a log', () => {
   it('holds the newest inferences, their places in the log and its length, without reading the rest', () => withFramework((framework) => {
@@ -82,7 +82,7 @@ describe('a page of a log', () => {
         assert.deepEqual(got.entries.map((e) => e.entry), expected.map(inferenceEntry), JSON.stringify(page));
         assert.deepEqual([got.total, got.hasMore], [ENTRIES, offset + limit < ENTRIES], JSON.stringify(page));
       }
-      for (const i of [0, 99, 100, ENTRIES - 1]) {
+      for (const i of [0, 99, 100, 1999, 2000, ENTRIES - 1]) {
         assert.deepEqual(framework.getInferenceLog(i, false), { sequence: i, entry: inferenceEntry(i) });
       }
       assert.equal(framework.getInferenceLog(ENTRIES), null);
@@ -114,18 +114,18 @@ describe('a page of a log', () => {
     for (let i = 0; i < ENTRIES; i++) framework.getStore().appendToStateJson(PROCESS_LOG, processEntry(i));
     assert.equal(wholeReads(framework, PROCESS_LOG, () => {
       const got = framework.queryProcessLogs({ limit: 3, offset: 1 });
-      assert.deepEqual(got.entries.map((e) => e.sequence), [248, 247, 246]);
+      assert.deepEqual(got.entries.map((e) => e.sequence), [2048, 2047, 2046]);
       assert.deepEqual(got.entries.map((e) => e.summary), [
-        { timestamp: 248, eventType: 'pong', moduleCount: 1, modulesRequestingInference: ['even'], modulesAddingMessages: [], responsesIsBlob: false },
-        { timestamp: 247, eventType: 'pong', moduleCount: 1, modulesRequestingInference: [], modulesAddingMessages: [], responsesIsBlob: false },
-        { timestamp: 246, eventType: 'ping', moduleCount: 1, modulesRequestingInference: [], modulesAddingMessages: [], responsesIsBlob: false },
+        { timestamp: 2048, eventType: 'pong', moduleCount: 1, modulesRequestingInference: ['even'], modulesAddingMessages: [], responsesIsBlob: false },
+        { timestamp: 2047, eventType: 'pong', moduleCount: 1, modulesRequestingInference: [], modulesAddingMessages: [], responsesIsBlob: false },
+        { timestamp: 2046, eventType: 'ping', moduleCount: 1, modulesRequestingInference: [], modulesAddingMessages: [], responsesIsBlob: false },
       ]);
       assert.deepEqual([got.total, got.hasMore], [ENTRIES, true]);
       assert.deepEqual(framework.getProcessLog(7, false), { sequence: 7, entry: processEntry(7) });
     }), 0);
     // Blobbed responses name no module, so a module's filter leaves them out.
     const even = framework.queryProcessLogs({ moduleName: 'even', eventType: 'ping', limit: 2 });
-    assert.deepEqual(even.entries.map((e) => e.sequence), [246, 234]);
+    assert.deepEqual(even.entries.map((e) => e.sequence), [2046, 2034]);
     assert.equal(even.total, Array.from({ length: ENTRIES }, (_, i) => i).filter((i) => i % 6 === 0 && i % 5 !== 0).length);
   }));
 });
