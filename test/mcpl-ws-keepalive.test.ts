@@ -6,15 +6,17 @@ import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { openTransport } from '../src/mcpl/transport.js';
 import { serverConfigProblems } from '../src/mcpl/protocol-family.js';
-import type { McplTransport } from '../src/mcpl/transport.js';
+import type { McplConnectionCloseInfo } from '../src/mcpl/transport.js';
+import type { McplServerConfig } from '../src/mcpl/types.js';
 
 const ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
-/** Accepts one upgrade per connection; answers each ping with a pong when `answer` is on. */
-function rawWsServer(answer: boolean): Promise<{ url: string; pings: () => number; close: () => void }> {
-  let pings = 0;
+const pong = (socket: net.Socket, payload: Buffer) => socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload]));
+
+/** Accepts one upgrade per connection, and hands `onPing` each ping. */
+function rawWsServer(onPing: (socket: net.Socket, payload: Buffer) => void): Promise<{ url: string; close: () => void }> {
   const sockets = new Set<net.Socket>();
-  const server = net.createServer((socket) => {
+  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
     let buffered = Buffer.alloc(0);
     let upgraded = false;
@@ -37,10 +39,7 @@ function rawWsServer(answer: boolean): Promise<{ url: string; pings: () => numbe
         const mask = buffered.subarray(2, 6);
         const payload = Buffer.from(buffered.subarray(6, 6 + length).map((b, i) => b ^ mask[i % 4]));
         buffered = buffered.subarray(6 + length);
-        if (opcode === 0x9) {
-          pings++;
-          if (answer) socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload]));
-        }
+        if (opcode === 0x9) onPing(socket, payload);
       }
     });
     socket.on('close', () => sockets.delete(socket));
@@ -48,73 +47,86 @@ function rawWsServer(answer: boolean): Promise<{ url: string; pings: () => numbe
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
     url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/mcpl`,
-    pings: () => pings,
     close: () => { for (const s of sockets) s.destroy(); server.close(); },
   })));
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const closeOf = (transport: McplTransport) => {
-  let info: { reason?: string } | undefined;
-  transport.once('close', (i: { reason?: string }) => { info = i; });
-  return () => info;
+
+/** Runs `body` on an open link; it reads how the link closed, if it has. */
+async function withLink(
+  onPing: Parameters<typeof rawWsServer>[0],
+  keepalive: McplServerConfig['keepalive'],
+  body: (closed: () => McplConnectionCloseInfo | undefined) => Promise<void>,
+): Promise<void> {
+  const server = await rawWsServer(onPing);
+  const transport = await openTransport({ id: 'editor', url: server.url, keepalive });
+  let info: McplConnectionCloseInfo | undefined;
+  transport.once('close', (i: McplConnectionCloseInfo) => { info = i; });
+  try {
+    await body(() => info);
+  } finally {
+    server.close(); // first: it answers no close frame, which transport.close() would wait 30 s for
+    await transport.close();
+  }
+}
+
+const closing = async (closed: () => McplConnectionCloseInfo | undefined) => {
+  for (let i = 0; i < 40 && closed() === undefined; i++) await sleep(50);
+  return closed();
 };
 
 test('a server that answers its pings stays connected past the dead time', async () => {
-  const server = await rawWsServer(true);
-  const transport = await openTransport({ id: 'editor', url: server.url, keepalive: { pingMs: 50, deadMs: 200 } });
-  const closed = closeOf(transport);
-  try {
+  let pings = 0;
+  await withLink((socket, payload) => { pings++; pong(socket, payload); }, { pingMs: 50, deadMs: 200 }, async (closed) => {
     await sleep(600);
     assert.equal(closed(), undefined);
-    assert.ok(server.pings() >= 5, `pinged ${server.pings()} times`);
-  } finally {
-    await transport.close();
-    server.close();
-  }
+    assert.ok(pings >= 5, `pinged ${pings} times`);
+  });
+});
+
+test('a server heard only by its own pings stays connected', async () => {
+  await withLink((socket) => socket.write(Buffer.from([0x89, 0])), { pingMs: 50, deadMs: 200 }, async (closed) => {
+    await sleep(600);
+    assert.equal(closed(), undefined);
+  });
 });
 
 test('a server that never answers is closed once the dead time of pings in a row has gone unanswered', async () => {
-  const server = await rawWsServer(false);
-  const transport = await openTransport({ id: 'editor', url: server.url, keepalive: { pingMs: 50, deadMs: 200 } });
-  const closed = closeOf(transport);
-  try {
-    for (let i = 0; i < 40 && closed() === undefined; i++) await sleep(50);
-    assert.equal(closed()?.reason, 'no answer to 4 keepalive pings in a row');
-  } finally {
-    await transport.close();
-    server.close();
-  }
+  await withLink(() => {}, { pingMs: 50, deadMs: 200 }, async (closed) => {
+    assert.equal((await closing(closed))?.reason, 'no answer to 4 keepalive pings in a row');
+  });
+});
+
+test("a peer's close code is kept when its socket ends after the dead time", async () => {
+  let ending = false;
+  await withLink((socket) => {
+    if (ending) return;
+    ending = true;
+    socket.write(Buffer.from([0x88, 2, 0x0f, 0xa1])); // close, 4001
+    setTimeout(() => socket.destroy(), 500);
+  }, { pingMs: 50, deadMs: 150 }, async (closed) => {
+    assert.equal((await closing(closed))?.code, 4001);
+  });
 });
 
 test('a host stalled past the dead time keeps a healthy link: the answer waiting in the socket counts', async () => {
-  const server = await rawWsServer(true);
-  const transport = await openTransport({ id: 'editor', url: server.url, keepalive: { pingMs: 50, deadMs: 150 } });
-  const closed = closeOf(transport);
-  try {
+  await withLink(pong, { pingMs: 50, deadMs: 150 }, async (closed) => {
     await sleep(200);
     const until = Date.now() + 500;
     while (Date.now() < until) { /* the event loop is blocked, as by a long sync call or SIGSTOP */ }
     await sleep(300);
     assert.equal(closed(), undefined);
-  } finally {
-    await transport.close();
-    server.close();
-  }
+  });
 });
 
 test('keepalive: false sends no pings', async () => {
-  const server = await rawWsServer(false);
-  const transport = await openTransport({ id: 'editor', url: server.url, keepalive: false });
-  const closed = closeOf(transport);
-  try {
+  let pings = 0;
+  await withLink(() => { pings++; }, false, async (closed) => {
     await sleep(300);
-    assert.equal(server.pings(), 0);
+    assert.equal(pings, 0);
     assert.equal(closed(), undefined);
-  } finally {
-    await transport.close();
-    server.close();
-  }
+  });
 });
 
 test('keepalive is checked with the rest of a server config', () => {
