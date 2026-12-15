@@ -215,6 +215,37 @@ test("a late answer's blocks that aren't text print no line about the system pro
   assert.ok(notShown[0]!.startsWith('[timely]'));
 });
 
+test('a module still running past its budget is not called again for that agent until it answers', async () => {
+  const started: string[] = [];
+  const answer: Array<() => void> = [];
+  const stuck: Module = {
+    ...slowModule('stuck', 0, 20),
+    gatherContext: (agentName) => {
+      started.push(agentName);
+      return new Promise((resolve) => {
+        answer.push(() => resolve([{ namespace: 'stuck', position: 'system' as const, content: [{ type: 'text' as const, text: 'from stuck' }] }]));
+      });
+    },
+  };
+  const registry = makeRegistry([stuck, slowModule('fast', 0)]);
+  const { value: turns, errs } = await loggedErrors(async () => {
+    const got: string[][] = [];
+    for (let turn = 0; turn < 3; turn++) got.push((await registry.gatherContext('one', 1000)).map((i) => i.namespace));
+    await registry.gatherContext('two', 1000);
+    return got;
+  });
+  assert.deepEqual(turns, [['fast'], ['fast'], ['fast']]);
+  assert.deepEqual(started, ['one', 'two'], 'one call for each agent, however many turns pass');
+  assert.equal(errs.filter((e) => e.includes('[stuck]') && e.includes('still running from an earlier turn')).length, 2);
+
+  answer[0]!();
+  await new Promise((r) => setImmediate(r));
+  const next = registry.gatherContext('one', 1000);
+  assert.deepEqual(started, ['one', 'two', 'one'], 'called again once the earlier call has answered');
+  answer[2]!();
+  assert.deepEqual((await next).map((i) => i.namespace), ['stuck', 'fast']);
+});
+
 test("a module whose gatherContext returns a plain array, not a promise, has it taken", async () => {
   const plain: Module = {
     ...slowModule('plain', 0),
