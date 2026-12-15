@@ -317,6 +317,15 @@ export interface McplServerConfig {
   tokenTransport?: 'query' | 'header';
 
   /**
+   * Where a ws(s):// server's dial connects instead of its `url`: a relay on
+   * this machine that forwards the link, so it can outlive this process. The
+   * address dialed is this prefix and then the whole url, percent-encoded,
+   * its query token included. Everything else reads `url`: checks, the
+   * binding identity, reference origins and what is logged. Host-attached.
+   */
+  relay?: string;
+
+  /**
    * Require a provider credential on every WebSocket dial, including reconnect.
    * Only true enables this; false, null and omission preserve optional credentials.
    * Requires tokenTransport 'header', no static token (even empty), and no URL

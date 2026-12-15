@@ -723,6 +723,7 @@ export class WebSocketTransport extends McplTransport {
     // mode: the server's text is recorded with what the dial sent, the token
     // in each form a token is replaced in.
     noteDialSent(config, { url, token: token ?? undefined });
+    const dialed = relayed(config, url);
     // Error strings travel: traces, logs, tool results the model reads. They
     // get the endpoint, never the credential.
     const redacted = redactUrl(config.url);
@@ -739,10 +740,10 @@ export class WebSocketTransport extends McplTransport {
     let ws: WebSocket;
     try {
       ws = headerMode
-        ? new WebSocket(url, { headers: { Authorization: `Bearer ${token}` } })
-        : new WebSocket(url);
+        ? new WebSocket(dialed, { headers: { Authorization: `Bearer ${token}` } })
+        : new WebSocket(dialed);
     } catch (err) {
-      throw new Error(`MCPL server "${config.id}" WebSocket connect failed: ${clientErrorText(err, config, url)} (${redacted})`);
+      throw new Error(`MCPL server "${config.id}" WebSocket connect failed: ${clientErrorText(err, config, dialed)} (${redacted})`);
     }
 
     // A failed dial can emit 'error' MORE THAN ONCE on the raw socket (seen
@@ -781,11 +782,11 @@ export class WebSocketTransport extends McplTransport {
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         ws.removeAllListeners('error'); // the instance re-attaches its own handlers
-        resolve(new WebSocketTransport(ws, config, url));
+        resolve(new WebSocketTransport(ws, config, dialed));
       });
 
       ws.once('error', (err: Error) => {
-        abandon(new Error(`MCPL server "${config.id}" WebSocket connect failed: ${clientErrorText(err, config, url)} (${redacted})`));
+        abandon(new Error(`MCPL server "${config.id}" WebSocket connect failed: ${clientErrorText(err, config, dialed)} (${redacted})`));
       });
     });
   }
@@ -798,7 +799,7 @@ export class WebSocketTransport extends McplTransport {
     const captured: McplServerConfig = {
       id: config.id, url: config.url, tokenTransport: config.tokenTransport,
       credentialRequired: true, token: config.token, accessProvider: config.accessProvider,
-      command: config.command, transport: config.transport, protocol: config.protocol,
+      command: config.command, transport: config.transport, protocol: config.protocol, relay: config.relay,
     };
     const id = captured.id;
     const fail = (reason: 'provider-failed' | 'credential-rejected' | 'engine-unsupported' | 'connection-failed') =>
@@ -829,7 +830,7 @@ export class WebSocketTransport extends McplTransport {
     noteDialSent(config, { url, token });
     let ws: WebSocket;
     try {
-      ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` }, followRedirects });
+      ws = new WebSocket(relayed(captured, url), { headers: { Authorization: `Bearer ${token}` }, followRedirects });
     } catch { throw fail('connection-failed'); }
     const swallowLateErrors = () => { /* settled; retry loop owns recovery */ };
     return new Promise<WebSocketTransport>((resolve, reject) => {
@@ -977,6 +978,11 @@ export function buildWebSocketUrl(config: McplServerConfig, tokenOverride?: stri
   const token = config.tokenTransport === 'header' ? null
     : tokenOverride !== undefined ? tokenOverride : config.token;
   return urlAsDialed(parsed, token).toString();
+}
+
+/** The address to dial for `url`: itself, or the config's `relay` with it. */
+function relayed(config: McplServerConfig, url: string): string {
+  return config.relay === undefined ? url : config.relay + encodeURIComponent(url);
 }
 
 // ---------------------------------------------------------------------------

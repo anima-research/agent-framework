@@ -723,6 +723,36 @@ test("tokenTransport 'header' sends the token as an Authorization header on the 
   }
 });
 
+test('a relay is dialed with the whole url in its path, the credential where the config puts it, and errors name the url alone', async () => {
+  const requests: IncomingMessage[] = [];
+  const wss = startMockMcplWsServer((_ws, req) => requests.push(req));
+  await waitListening(wss);
+  const relay = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/relay/s/`;
+  const url = 'wss://mcpl.example/sock?v=2';
+  try {
+    for (const config of [
+      { id: 's', url, relay, token: 'relay-query-token' },
+      { id: 's', url, relay, token: 'relay-header-token', tokenTransport: 'header' as const },
+      { id: 's', url, relay, tokenTransport: 'header' as const, credentialRequired: true, accessProvider: async () => 'relay-strict-token' },
+    ]) {
+      const connection = await McplServerConnection.connect(config, HOST_CAPS);
+      await connection.close();
+    }
+    assert.deepEqual(requests.map((r) => [decodeURIComponent(r.url!.replace('/relay/s/', '')), r.headers.authorization]), [
+      ['wss://mcpl.example/sock?v=2&token=relay-query-token', undefined],
+      [url, 'Bearer relay-header-token'],
+      [url, 'Bearer relay-strict-token'],
+    ]);
+  } finally {
+    wss.close();
+  }
+  await assert.rejects(openTransport({ id: 's', url, relay: 'ws://127.0.0.1:1/secret/s/', token: 'relay-query-token' }), (err: Error) => {
+    assert.match(err.message, /mcpl\.example/);
+    assert.doesNotMatch(err.message, /secret|relay-query-token/);
+    return true;
+  });
+});
+
 test("tokenTransport 'header' with no credential dials with no Authorization header and no token parameter", async () => {
   // No static token, and a provider that has none for this dial.
   for (const config of [{}, { accessProvider: async () => null }]) {
