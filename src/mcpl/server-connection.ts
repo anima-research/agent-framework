@@ -360,10 +360,6 @@ export class McplRequestError extends Error {
   }
 }
 
-/** The rejections of requests whose connection closed before they were
- *  answered: what resendUnansweredCalls may send again. */
-const closedUnanswered = new WeakSet<Error>();
-
 /**
  * Represents a pending JSON-RPC request awaiting a response.
  */
@@ -789,8 +785,8 @@ export class McplServerConnection extends EventEmitter {
   private redactor: ServerTextRedactor | null = null;
   private hostCapabilities: McplHostCapabilities | null = null;
   private reconnectEnabled = false;
-  /** Tool calls waiting to be sent again (resendUnansweredCalls). */
-  private readonly servingWaiters = new Set<(serving: boolean) => void>();
+  /** Tools the last whole tools/list calls read-only or idempotent. */
+  private repeatableTools = new Set<string>();
   private reconnectIntervalMs = 5000;
   private reconnectMaxIntervalMs = 300_000;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -887,7 +883,6 @@ export class McplServerConnection extends EventEmitter {
     }
     this.controlPlaneReady = true;
     this.dataPlaneReady = true;
-    if (!this.closed) this.settleServingWaiters(true);
     const pending = this.bufferedEvents;
     this.replaceHeld([]);
     // The cap's drops are counted per pause: this flush ends one, so its line
@@ -1895,6 +1890,9 @@ export class McplServerConnection extends EventEmitter {
       first ??= result;
       for (const t of result.tools as McpToolDefinition[]) tools.push(t);
       if (result.nextCursor === undefined || result.nextCursor === null) {
+        this.repeatableTools = new Set(tools
+          .filter(({ annotations }) => annotations?.readOnlyHint === true || annotations?.idempotentHint === true)
+          .map(({ name }) => name));
         // The first page's other fields are kept as they came, so a
         // single-page answer is returned exactly as before.
         const { nextCursor: _done, ...rest } = first as { nextCursor?: unknown };
@@ -1915,7 +1913,10 @@ export class McplServerConnection extends EventEmitter {
 
   /** Send `tools/call` and return the result. Optionally includes
    *  state/checkpoint for stateful tools, and `_meta` (RFC-014 §5.5: the
-   *  instance a call is for rides in `_meta["mcpl/instance"]`). */
+   *  instance a call is for rides in `_meta["mcpl/instance"]`). A repeatable
+   *  tool's call that a drop left unanswered is sent once more after the
+   *  reconnect, unless it's for an instance, which may have ended with the
+   *  connection. */
   sendToolsCall(
     name: string,
     args: Record<string, unknown>,
@@ -1926,38 +1927,20 @@ export class McplServerConnection extends EventEmitter {
     if (stateParams?.state !== undefined) params.state = stateParams.state;
     if (stateParams?.checkpoint !== undefined) params.checkpoint = stateParams.checkpoint;
     if (meta !== undefined) params._meta = meta;
-    const call = this.sendRequest('tools/call', params) as Promise<McpToolCallResult>;
-    if (this.config?.resendUnansweredCalls !== true) return call;
-    return call.catch(async (error: unknown) => {
-      if (!(error instanceof Error) || !closedUnanswered.has(error) || !(await this.servingAgain())) throw error;
+    const send = () => this.sendRequest('tools/call', params) as Promise<McpToolCallResult>;
+    if (meta !== undefined || !this.repeatableTools.has(name)) return send();
+    return send().catch(async (error: unknown) => {
+      // Still open means it timed out: the server may yet be running it.
+      if (!(error instanceof McplRequestError) || error.outcome !== 'no-response' || !this.closed) throw error;
+      const serves = () => !this.closed && this.controlPlaneReady;
+      const giveUpAt = performance.now() + (this.requestTimeoutMs || DEFAULT_REQUEST_TIMEOUT_MS);
+      while (!serves() && this.reconnectEnabled && performance.now() < giveUpAt) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (!serves()) throw error;
       console.error(`MCPL server "${this.id}": tools/call ${logValue(name)} sent again after its connection closed before answering`);
-      return this.sendRequest('tools/call', params) as Promise<McpToolCallResult>;
+      return send();
     });
-  }
-
-  /** Whether the connection serves again (ready() after a reconnect) within
-   *  the request timeout. False at once when it won't reconnect. */
-  private servingAgain(): Promise<boolean> {
-    if (!this.reconnectEnabled) return Promise.resolve(false);
-    return new Promise((resolve) => {
-      const waiter = (serving: boolean) => {
-        clearTimeout(timer);
-        resolve(serving);
-      };
-      const timer = setTimeout(() => {
-        this.servingWaiters.delete(waiter);
-        resolve(false);
-      }, this.requestTimeoutMs > 0 ? this.requestTimeoutMs : DEFAULT_REQUEST_TIMEOUT_MS);
-      this.servingWaiters.add(waiter);
-    });
-  }
-
-  /** Settles servingAgain's waits: true when ready() opens a live
-   *  transport, false when the connection closes for good. */
-  private settleServingWaiters(serving: boolean): void {
-    const waiters = [...this.servingWaiters];
-    this.servingWaiters.clear();
-    for (const waiter of waiters) waiter(serving);
   }
 
   /** RFC-014 §5.2 `toolsets/open` (Host → Server). The server's refusal
@@ -2026,7 +2009,6 @@ export class McplServerConnection extends EventEmitter {
   close(): Promise<void> {
     // Disable reconnect before closing — explicit close means stop retrying
     this.reconnectEnabled = false;
-    this.settleServingWaiters(false);
     this.closedByThisHost = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -2238,7 +2220,6 @@ export class McplServerConnection extends EventEmitter {
       // backoff loop.
       if (error instanceof McplProtocolVersionError) this.reconnectEnabled = false;
       const permanent = unreaped || error instanceof McplProtocolVersionError;
-      if (permanent) this.settleServingWaiters(false);
       const message = unreaped ? `${failure.message}; ${this.unreapedFailure()}` : failure.message;
       const stderrTail = stderrTailOf(failure);
       this.emit('reconnect-failed', { error: message, ...(stderrTail ? { stderrTail } : {}), attempt, ...(permanent ? { permanent: true } : {}) });
@@ -2982,15 +2963,15 @@ export class McplServerConnection extends EventEmitter {
         }
         for (const pending of this.pendingRequests.values()) {
           if (pending.timer) clearTimeout(pending.timer);
-          const unanswered = new McplRequestError(
-            `The connection to the "${this.id}" server closed before it answered, so whether the request took effect is unknown. ` +
-            (this.reconnectEnabled
-              ? 'Check its effect before trying again; this host is reconnecting to it.'
-              : "This host won't reconnect to it on its own. If you need it, ask whoever runs this host."),
-            'no-response',
+          pending.reject(
+            new McplRequestError(
+              `The connection to the "${this.id}" server closed before it answered, so whether the request took effect is unknown. ` +
+              (this.reconnectEnabled
+                ? 'Check its effect before trying again; this host is reconnecting to it.'
+                : "This host won't reconnect to it on its own. If you need it, ask whoever runs this host."),
+              'no-response',
+            ),
           );
-          closedUnanswered.add(unanswered);
-          pending.reject(unanswered);
         }
         this.pendingRequests.clear();
         this.orphanedRequests.clear();

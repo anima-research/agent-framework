@@ -19,7 +19,7 @@ const HOST_CAPS: McplHostCapabilities = { version: '0.4', pushEvents: true, feat
  * frame (as McplServerConnection sends). `onSocket` lets a test grab the raw
  * socket to simulate a mid-session drop, and the upgrade request it came on.
  */
-function startMockMcplWsServer(onSocket?: (ws: WebSocket, req: IncomingMessage) => void) {
+function startMockMcplWsServer(onSocket?: (ws: WebSocket, req: IncomingMessage) => void, annotations?: Record<string, boolean>) {
   const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
   wss.on('connection', (ws, req) => {
     onSocket?.(ws, req);
@@ -38,7 +38,7 @@ function startMockMcplWsServer(onSocket?: (ws: WebSocket, req: IncomingMessage) 
         case 'notifications/initialized':
           break; // notification, no reply
         case 'tools/list':
-          reply({ tools: [{ name: 'echo', description: 'Echo text back', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } }] });
+          reply({ tools: [{ name: 'echo', description: 'Echo text back', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, ...(annotations ? { annotations } : {}) }] });
           break;
         case 'tools/call': {
           const text = String(msg.params?.arguments?.text ?? '');
@@ -917,106 +917,52 @@ test('a frame the host sends over WebSocket carries U+2028 and U+2029 escaped, a
   }
 });
 
-/** A server whose first tools/call drops the socket unanswered; later calls echo. */
-function startDropFirstCallWsServer(calls: string[]) {
+/** One call to a server that drops the socket at its first tools/call and answers later ones: its outcome, and the calls the server saw. */
+async function callAcrossDrop(annotations: Record<string, boolean> | undefined, during?: (conn: McplServerConnection) => Promise<void>) {
+  let calls = 0;
   const wss = startMockMcplWsServer((ws) => {
     ws.on('message', (data) => {
-      const msg = JSON.parse(String(data)) as { method?: string; params?: { arguments?: { text?: string } } };
-      if (msg.method !== 'tools/call') return;
-      calls.push(String(msg.params?.arguments?.text));
-      if (calls.length === 1) ws.terminate();
+      if ((JSON.parse(String(data)) as { method?: string }).method === 'tools/call' && ++calls === 1) ws.terminate();
     });
-  });
-  return wss;
-}
-
-test('resendUnansweredCalls: a call its dropped connection left unanswered is sent again once the host has reconnected', async (t) => {
-  t.mock.method(console, 'error', () => {});
-  const calls: string[] = [];
-  const wss = startDropFirstCallWsServer(calls);
+  }, annotations);
   await waitListening(wss);
   let conn: McplServerConnection | undefined;
   try {
     conn = await McplServerConnection.connect(
-      { id: 'mail', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 50, resendUnansweredCalls: true },
+      { id: 'mail', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: during ? 60_000 : 50 },
       HOST_CAPS,
     );
     // As the framework does: the planes open once the reconnect's grant is settled.
     conn.on('reconnect', () => conn!.ready());
     conn.ready();
-    const result = await withDeadline(conn.sendToolsCall('echo', { text: 'send once' }), 10_000, 'the call to be answered');
-    assert.equal((result.content as Array<{ text?: string }>)[0].text, 'send once');
-    assert.deepEqual(calls, ['send once', 'send once']);
+    await conn.sendToolsList();
+    const call = conn.sendToolsCall('echo', { text: 'hi' }).then((result) => (result.content as Array<{ text?: string }>)[0].text, (error: Error) => error.message);
+    await during?.(conn);
+    return { outcome: await withDeadline(call, 10_000, 'the call to settle'), calls };
   } finally {
     await conn?.close();
     wss.close();
   }
-});
+}
 
-test('without resendUnansweredCalls, a call its dropped connection left unanswered fails as unknown', async (t) => {
+test('a call its dropped connection left unanswered is sent again after the reconnect only where the server says its tool may be repeated', async (t) => {
   t.mock.method(console, 'error', () => {});
-  const calls: string[] = [];
-  const wss = startDropFirstCallWsServer(calls);
-  await waitListening(wss);
-  let conn: McplServerConnection | undefined;
-  try {
-    conn = await McplServerConnection.connect(
-      { id: 'mail', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 50 },
-      HOST_CAPS,
-    );
-    conn.on('reconnect', () => conn!.ready());
-    conn.ready();
-    await assert.rejects(
-      withDeadline(conn.sendToolsCall('echo', { text: 'send once' }), 10_000, 'the call to be rejected'),
-      /closed before it answered, so whether the request took effect is unknown/,
-    );
-    assert.deepEqual(calls, ['send once']);
-  } finally {
-    await conn?.close();
-    wss.close();
+  for (const annotations of [{ readOnlyHint: true }, { idempotentHint: true }]) {
+    assert.deepEqual(await callAcrossDrop(annotations), { outcome: 'hi', calls: 2 });
+  }
+  for (const annotations of [undefined, { readOnlyHint: false, idempotentHint: false }]) {
+    const { outcome, calls } = await callAcrossDrop(annotations);
+    assert.match(String(outcome), /closed before it answered, so whether the request took effect is unknown/);
+    assert.equal(calls, 1);
   }
 });
 
-test('resendUnansweredCalls sends nothing again for a connection that does not reconnect', async (t) => {
+test('a host close ends a repeatable call\'s wait for the reconnect', async (t) => {
   t.mock.method(console, 'error', () => {});
-  const calls: string[] = [];
-  const wss = startDropFirstCallWsServer(calls);
-  await waitListening(wss);
-  let conn: McplServerConnection | undefined;
-  try {
-    conn = await McplServerConnection.connect({ id: 'mail', url: wsUrl(wss), resendUnansweredCalls: true }, HOST_CAPS);
-    conn.ready();
-    await assert.rejects(
-      withDeadline(conn.sendToolsCall('echo', { text: 'send once' }), 10_000, 'the call to be rejected'),
-      /closed before it answered/,
-    );
-    assert.deepEqual(calls, ['send once']);
-  } finally {
-    await conn?.close();
-    wss.close();
-  }
-});
-
-test('resendUnansweredCalls: a host close ends the wait for the reconnect, and the call fails as before', async (t) => {
-  t.mock.method(console, 'error', () => {});
-  const calls: string[] = [];
-  const wss = startDropFirstCallWsServer(calls);
-  await waitListening(wss);
-  let conn: McplServerConnection | undefined;
-  try {
-    conn = await McplServerConnection.connect(
-      // A reconnect that never comes in time: the host's close must end the wait.
-      { id: 'mail', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 60_000, resendUnansweredCalls: true },
-      HOST_CAPS,
-    );
-    conn.ready();
-    const call = conn.sendToolsCall('echo', { text: 'send once' });
-    const closedAfterDrop = new Promise<void>((resolve) => conn!.once('close', () => resolve()));
-    await withDeadline(closedAfterDrop, 10_000, 'the drop');
+  const { outcome, calls } = await callAcrossDrop({ idempotentHint: true }, async (conn) => {
+    await new Promise<void>((resolve) => conn.once('close', () => resolve()));
     await conn.close();
-    await assert.rejects(withDeadline(call, 10_000, 'the call to be rejected'), /closed before it answered/);
-    assert.deepEqual(calls, ['send once']);
-  } finally {
-    wss.close();
-  }
+  });
+  assert.match(String(outcome), /closed before it answered/);
+  assert.equal(calls, 1);
 });

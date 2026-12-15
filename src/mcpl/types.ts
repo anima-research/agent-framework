@@ -444,15 +444,13 @@ export interface McplServerConfig {
    * long, or there was none. A second such young end in a row, and a session
    * that ends before it has answered, count as a failed connect, and follow
    * this setting.
+   *
+   * On a legacy connection, a call of a tool the server lists with
+   * `readOnlyHint` or `idempotentHint` that a drop left unanswered waits for
+   * the reconnect, at most `requestTimeoutMs`, and is sent once more. Any
+   * other call left unanswered fails: whether it took effect is unknown.
    */
   reconnect?: boolean;
-
-  /**
-   * For a legacy server whose tool calls are safe to repeat: a call whose
-   * connection closed unanswered is sent once more after the reconnect
-   * (waiting at most `requestTimeoutMs`). Needs `reconnect`. Default false.
-   */
-  resendUnansweredCalls?: boolean;
 
   /**
    * Base interval between reconnection attempts in milliseconds.
@@ -1483,6 +1481,8 @@ export interface McpToolDefinition {
   name: string;
   description?: string;
   inputSchema: Record<string, unknown>;
+  /** The server's word that a call may be repeated (MCP tool annotations). */
+  annotations?: { readOnlyHint?: boolean; idempotentHint?: boolean };
   /** Server metadata for the tool (e.g. RFC-008 `mcpl/class` hints). */
   _meta?: Record<string, unknown>;
 }
