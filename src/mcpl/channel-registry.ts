@@ -1193,19 +1193,23 @@ interface ChannelRegistryOptions {
   channellessTurn?: (agentName: string) => boolean;
   /**
    * The message the agent's current turn replies to, with its channel and
-   * thread (#1100): the one message that woke the turn, kept on the turn as
-   * its locus is, so a message delivered while the agent answers doesn't
-   * become the one servers are told it replies to (incomingFor). Undefined
-   * where the turn has no such message (a batch's, a timer's, no turn yet)
-   * or has moved to another channel since, and the latest delivered inbound
-   * message stands in, as it always did.
+   * thread (#1100): the one message that woke the turn, or the last one that
+   * re-pinned it since, kept on the turn as its locus is, so a message
+   * delivered while the agent answers doesn't become the one servers are
+   * told it replies to (incomingFor). Undefined where the turn has no such
+   * message (a batch's, a timer's, no turn yet) or has moved to another
+   * channel since, and the latest delivered inbound message stands in, as
+   * it always did. Null where the turn's message came from an endpoint its
+   * server no longer connects to (a restart onto another url or command):
+   * no message is told then, not the latest delivered one.
    */
-  turnIncoming?: (agentName: string) => { channel: ChannelRef; messageId: string; threadId?: string } | undefined;
+  turnIncoming?: (agentName: string) => { channel: ChannelRef; messageId: string; threadId?: string } | null | undefined;
   /**
    * Whether a conversation takes the process-global fallback, the channel of
    * the most recent delivered inbound message: as where its plain speech lands
    * when it has no home and no channel of its own this turn, as its channel
-   * context's `incoming` and default outgoing channel, and as
+   * context's `incoming` where its turn names no message of its own
+   * (incomingFor) and its default outgoing channel, and as
    * `channel_publish`'s target when it names none. False for an ephemeral run
    * (a subagent): its prose is its caller's result, so a channel that only the
    * latest inbound message picked is never its destination, and its plain
@@ -2570,8 +2574,9 @@ export class ChannelRegistry {
    * becomes "the latest inbound" (issue #232 gap 2), and never for a marker
    * (a reaction, reaction removal, edit or deletion, apart from an edit the
    * coalescer delivered as the agent's first view: isMarkerTagged). Read as
-   * the `incoming` reference in the channel context and, under
-   * `speech.locus: 'latest-inbound'`, as the fallback speech locus. The
+   * the fallback for the `incoming` reference in the channel context, where
+   * the agent's turn names no message of its own (incomingFor, #1100), and,
+   * under `speech.locus: 'latest-inbound'`, as the fallback speech locus. The
    * channel is on the server the message came from. A message whose server
    * no longer registers its channel sets nothing, as one the coalescer admits
    * after its server was removed: the removal cleared that server's message,
@@ -2772,10 +2777,12 @@ export class ChannelRegistry {
 
   /**
    * The message servers are told the agent is replying to, with its channel
-   * and thread. For a turn one message woke, that message, while the turn
-   * still speaks in its channel (turnIncoming, #1100): a message delivered
-   * meanwhile, in another thread or channel, doesn't take its place. Where
-   * the turn's message is in a channel no longer registered, none.
+   * and thread. For a turn one message woke, that message, or the last one
+   * that re-pinned the turn since, while the turn still speaks in its
+   * channel (turnIncoming, #1100): a message delivered meanwhile, in another
+   * thread or channel, doesn't take its place. Where the turn's message is
+   * in a channel no longer registered, or came from an endpoint its server
+   * no longer connects to, none.
    * Otherwise the most recent delivered inbound message (noteDelivered) that isn't a reaction, reaction removal, edit or deletion
    * marker, apart from an edit the coalescer delivers on acceptance as the
    * agent's first view. An ephemeral run has none (takesGlobalFallback).
@@ -2793,9 +2800,11 @@ export class ChannelRegistry {
       return undefined;
     }
     // The turn's own message, kept on the turn as its locus is. One whose
-    // channel is gone isn't replaced by the latest inbound message, which
-    // may be anywhere (as removeServer leaves none for a server that's gone).
+    // channel is gone, or whose endpoint is (turnIncoming's null), isn't
+    // replaced by the latest inbound message, which may be anywhere (as
+    // removeServer leaves none for a server that's gone).
     const own = agentName !== undefined ? this.turnIncoming?.(agentName) : undefined;
+    if (own === null) return undefined;
     if (own) {
       if (!this.entryAt(own.channel)) return undefined;
       return {
