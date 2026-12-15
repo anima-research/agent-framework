@@ -75,6 +75,20 @@ test('an idle loop sleeps instead of polling', async () => {
   });
 });
 
+test('a request that waits for its busy agent is not polled for every 10 ms', async () => {
+  await withLoop(async (loop, framework) => {
+    let passes = 0;
+    const pass = loop.processInferenceRequests.bind(framework);
+    loop.processInferenceRequests = async () => { passes++; await pass(); };
+    (framework as unknown as { hasTurn(name: string): boolean }).hasTurn = () => true;
+    loop.start();
+    loop.pendingRequests.push({ ...REQUEST, timestamp: Date.now() });
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(loop.pendingRequests.length, 1, 'premise: the request still waits');
+    assert.ok(passes <= 15, `${passes} passes in a second`);
+  });
+});
+
 test('whatever is added wakes a sleeping loop', async () => {
   await withLoop(async (loop) => {
     const count = countArrivals(loop);

@@ -3242,6 +3242,9 @@ const DEFAULT_MAINTENANCE_INTERVAL_MS = 5000;
 /** The longest an idle run loop sleeps before it looks again, for what is due
  *  by the clock alone (sweepExpiredConversations). */
 const IDLE_LOOK_MS = 1000;
+/** The longest the run loop sleeps while a request waits for its busy agent,
+ *  since what frees an agent queues nothing. */
+const BLOCKED_LOOK_MS = 100;
 /** Bound one pass so a large backlog yields to inference and other agents. */
 const MAINTENANCE_TICKS_PER_PASS = 8;
 /** The teardownTimeoutMs a failed create() gives stop(): how long each of its
@@ -4748,7 +4751,7 @@ export class AgentFramework {
   private errorPolicy: ErrorPolicy;
   private requests!: InferenceRequest[];
   /** Wakes waiting for the scheduler. Adding one, by whatever array method or
-   *  assignment, ends the run loop's sleep (sleepWhileIdle), so no caller has
+   *  assignment, ends the run loop's sleep (sleepUntilWork), so no caller has
    *  to remember to. */
   private get pendingRequests(): InferenceRequest[] {
     return this.requests;
@@ -4767,7 +4770,7 @@ export class AgentFramework {
   private readonly roundTurns = new WeakMap<ContentBlock[], TurnRouting>();
   private running = false;
   private loopPromise: Promise<void> | null = null;
-  /** Ends the run loop's sleep, while it sleeps (sleepWhileIdle). */
+  /** Ends the run loop's sleep, while it sleeps (sleepUntilWork). */
   private wakeLoop: (() => void) | null = null;
   private idleLookMs = IDLE_LOOK_MS;
   /** Quiesce/maintenance mode (issue #122). DELIBERATELY separate from
@@ -20096,12 +20099,12 @@ export class AgentFramework {
     // could make the agent runnable again (the Sol outage, 2026-07-15).
     //
     // No queue event means no foreground progress, so always take the normal
-    // polling backoff, after a sleep when nothing at all is waiting. After an
+    // polling backoff, after a sleep until there is something to do. After an
     // event, retain the low-latency macrotask yield while background work
     // remains. Both paths give Bun/Node a real event-loop turn; neither can
     // recurse forever through already-resolved promises.
     if (!event) {
-      await this.sleepWhileIdle();
+      await this.sleepUntilWork();
       await new Promise((resolve) => setTimeout(resolve, 10));
     } else if (this.pendingRequests.length > 0 || this.activeStreams.size > 0 || (this.activeStartRetries?.size ?? 0) > 0) {
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -20109,18 +20112,19 @@ export class AgentFramework {
   }
 
   /**
-   * Sleep while nothing waits for the loop. The look and the start of the
-   * sleep are one synchronous step: what was added before it is seen by the
-   * look, and what is added after it calls wakeLoop, so nothing falls between.
-   * A request that waits for its busy agent keeps the loop polling, since what
-   * frees the agent adds nothing.
+   * Sleep until something is added for the loop, or its next look is due. The
+   * check and the start of the sleep are one synchronous step: what was added
+   * before it is seen by the check, and what is added after it calls wakeLoop,
+   * so nothing falls between. The requests still queued here are those the
+   * pass put back for a busy agent, or came during it.
    */
-  private async sleepWhileIdle(): Promise<void> {
-    if (!this.running || this.pendingRequests.length > 0 || !this.queue.isEmpty || this.startRetryErrors.length > 0) return;
+  private async sleepUntilWork(): Promise<void> {
+    if (!this.running || !this.queue.isEmpty || this.startRetryErrors.length > 0) return;
+    const lookMs = this.pendingRequests.length > 0 ? BLOCKED_LOOK_MS : this.idleLookMs;
     let look: ReturnType<typeof setTimeout> | undefined;
     await new Promise<void>((resolve) => {
       this.wakeLoop = resolve;
-      look = setTimeout(resolve, this.idleLookMs);
+      look = setTimeout(resolve, lookMs);
     });
     clearTimeout(look);
     this.wakeLoop = null;
