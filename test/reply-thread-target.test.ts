@@ -5,6 +5,10 @@
  *    `incoming`, §14.4), with its thread. That is the message that woke the
  *    turn, kept per turn as its locus is: a message delivered in another
  *    thread while the agent answers doesn't take its place.
+ * 2. `channel_publish` (and a host's `publishForAgent`) may name a thread,
+ *    sent as channels/publish's `threadId`.
+ * 3. A delivered `channel_publish` says where it was posted: channel and,
+ *    where known, thread.
  *
  * Harness: the RFC-006 loopback MCPL server and a mocked model; the event
  * loop is driven explicitly.
@@ -22,6 +26,8 @@ type Registry = {
   buildChannelContext(agentName: string | undefined, serverId: string): { incoming?: Incoming } | undefined;
   incomingFor(agentName?: string): { channel: Ref; messageId: string; threadId?: string } | undefined;
   noteDelivered(channel: Ref, messageId: string, threadId?: string): void;
+  handleChannelToolCall(toolName: string, input: unknown, origin?: unknown): Promise<{ success: boolean; data?: unknown; error?: string }>;
+  publishForAgent(channel: string | Ref, text: string, agentName: string, options?: { threadId?: string }): Promise<{ success: boolean; data?: unknown; error?: string }>;
 };
 type Routing = { answers?: { channel: Ref; messageId?: string }; triggerChannel?: Ref; locus?: Ref };
 const registry = (f: Fixture) => (f.framework as unknown as { channelRegistry: Registry }).channelRegistry;
@@ -91,6 +97,60 @@ describe('a thread-aware reply target (#1100)', () => {
     }
   });
 
+  it('channel_publish sends the thread it names as channels/publish threadId, and the result says where it was posted', async () => {
+    const f = await fixture();
+    try {
+      const { sent, result } = await answeringWhileAnotherThreadArrives(f, { content: 'the reply', threadId: 'T1' });
+      assert.equal(sent.channelId, CHAT);
+      assert.equal(sent.threadId, 'T1', `the request names the thread: ${JSON.stringify(sent)}`);
+      assert.match(result, /\\?"channelId\\?":\\?"discord:g1:chat\\?"/, `the result names the channel: ${result}`);
+      assert.match(result, /\\?"serverId\\?":\\?"editor\\?"/, `and its server: ${result}`);
+      assert.match(result, /\\?"threadId\\?":\\?"T1\\?"/, `and the thread: ${result}`);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('channel_publish naming no thread sends none, and its result names none the server did not', async () => {
+    const f = await fixture();
+    try {
+      const { sent, result } = await answeringWhileAnotherThreadArrives(f, { content: 'the reply' });
+      assert.equal('threadId' in sent, false, `no thread is sent: ${JSON.stringify(sent)}`);
+      assert.match(result, /\\?"channelId\\?":\\?"discord:g1:chat\\?"/, `the result still names the channel: ${result}`);
+      assert.doesNotMatch(result, /threadId/, `and no thread: ${result}`);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('an empty threadId is refused and nothing is sent', async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      const before = f.published.length;
+      const result = await registry(f).handleChannelToolCall('channel_publish', { channelId: CHAT, content: 'x', threadId: '' });
+      assert.equal(result.success, false);
+      assert.match(result.error ?? '', /threadId is empty/);
+      assert.equal(f.published.length, before, 'nothing was sent');
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("a host's publishForAgent names a thread the same way", async () => {
+    const f = await fixture();
+    try {
+      await ready(f);
+      const result = await registry(f).publishForAgent(CHAT, 'host words', 'agent', { threadId: 'T7' });
+      assert.equal(result.success, true, JSON.stringify(result));
+      const sent = f.published.find((p) => JSON.stringify(p.content).includes('host words'))!;
+      assert.equal(sent.threadId, 'T7');
+      assert.deepEqual(result.data, { delivered: true, serverId: 'editor', channelId: CHAT, threadId: 'T7' });
+    } finally {
+      await f.close();
+    }
+  });
+
   it("a turn moved to another channel, or whose message's channel is gone, isn't told its old message", async () => {
     const f = await fixture();
     try {
@@ -124,3 +184,27 @@ describe('a thread-aware reply target (#1100)', () => {
   });
 });
 
+describe("channel_publish's result (#1100), against a server that reports its thread", () => {
+  it("names the thread the server's receipt names, over the one the call named", async () => {
+    const { ChannelRegistry, destinationKey } = await import('../src/mcpl/channel-registry.js');
+    const { CapabilityGrant, ALL_CAPABILITY_PATHS } = await import('../src/mcpl/capability-grant.js');
+    const sent: Array<Record<string, unknown>> = [];
+    const server = {
+      grant: new CapabilityGrant(new Set(ALL_CAPABILITY_PATHS), []),
+      sendChannelsPublish: async (params: Record<string, unknown>) => {
+        sent.push(params);
+        return { delivered: true, messageId: 'posted-1', threadId: 'T9' };
+      },
+    };
+    const reg = new ChannelRegistry(
+      { getServer: () => server } as never, {} as never, () => {}, () => {},
+    );
+    (reg as unknown as { channels: Map<string, unknown> }).channels.set(
+      destinationKey({ serverId: 'chat', channelId: 'room' }),
+      { serverId: 'chat', descriptor: { id: 'room', type: 'chat', label: 'room' }, open: true },
+    );
+    const result = await reg.handleChannelToolCall('channel_publish', { channelId: 'room', content: 'hi', threadId: 'T1' });
+    assert.equal(sent[0]?.threadId, 'T1', 'the call names its thread');
+    assert.deepEqual(result.data, { delivered: true, messageId: 'posted-1', threadId: 'T9', serverId: 'chat', channelId: 'room' });
+  });
+});
