@@ -165,3 +165,14 @@ test('a stop while a startup connect is still under way raises no alert that the
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.deepEqual(traces.filter((event) => event.type === 'ops:alert' || event.type === 'mcpl:server-connect-failed').map((event) => event.type), []);
 });
+
+test('an operator disconnect while a startup connect is still under way raises no alert that the server is down', { timeout: 30_000 }, async (t) => {
+  const slow = await server(t, { initializeDelayMs: 5_000 });
+  const traces: TraceEvent[] = [];
+  const framework = await create(t, [{ id: 'slow', url: slow.url, reconnect: true }], 300, traces);
+  assert.equal(framework.listMcplServers().find((entry) => entry.id === 'slow')?.connecting, true);
+  await framework.disconnectMcplServer('slow');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(traces.filter((event) => event.type === 'ops:alert' || event.type === 'mcpl:server-connect-failed').map((event) => event.type), []);
+  assert.equal(framework.listMcplServers().some((entry) => entry.id === 'slow'), false);
+});

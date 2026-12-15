@@ -5511,6 +5511,9 @@ export class AgentFramework {
   private mcplToolRefreshPendingBounded = false;
   /** Startup connects create() stopped waiting for, still under way (listMcplServers' `connecting`). */
   private mcplStartupConnecting = new Set<string>();
+  /** Ids whose startup connect, still under way, an operator disconnect
+   *  ended: its failure is the disconnect's doing, not the server's. */
+  private mcplStartupDisconnected = new Set<string>();
   /** Late tools/list answers by connection, with the close count asked under; the next refresh reads one. */
   private mcplLateListings?: WeakMap<McplServerConnection | ModernMcpConnection, { closes: number; listing: unknown }>;
   /** Maps tool prefix → serverId for dispatch routing. */
@@ -38380,6 +38383,11 @@ export class AgentFramework {
         console.error(`[mcpl] server "${config.id}": its startup connect ended as the framework stopped`);
         return null;
       }
+      // Nor is one an operator's disconnect ended.
+      if (this.mcplStartupDisconnected?.delete(config.id)) {
+        console.error(`[mcpl] server "${config.id}": its startup connect ended as it was disconnected`);
+        return null;
+      }
       // Fail-open: log and continue with remaining servers
       const err = error instanceof Error ? error : new Error(String(error));
       const message = redactServerText(err.message, config);
@@ -38448,6 +38456,7 @@ export class AgentFramework {
       entry.done.then((connection) => {
         entry.settled = true;
         this.mcplStartupConnecting.delete(config.id);
+        this.mcplStartupDisconnected?.delete(config.id);
         if (entry.late) this.openLateStartupConnect(config, connection);
       }, (error: unknown) => {
         entry.settled = true;
@@ -40453,6 +40462,10 @@ export class AgentFramework {
       throw new Error('MCPL subsystem is not initialized');
     }
     const registry = this.mcplServerRegistry;
+    // A startup connect still under way that this ends fails as the
+    // disconnect's doing, with no alert (initializeMcpl's failed()).
+    // (A framework assembled field by field, as unit tests do, has neither set.)
+    if (this.mcplStartupConnecting?.has(id)) (this.mcplStartupDisconnected ??= new Set()).add(id);
     const hold = this.holdMcpServerId(id, 'disconnect');
     try {
       // Channel entries go first: removing them cancels the server's queued
