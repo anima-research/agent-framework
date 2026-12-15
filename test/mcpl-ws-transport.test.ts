@@ -947,8 +947,8 @@ async function callAcrossDrop(annotations: Record<string, boolean> | undefined, 
 
 test('a call its dropped connection left unanswered is sent again after the reconnect only where the server says its tool may be repeated', async (t) => {
   t.mock.method(console, 'error', () => {});
-  for (const annotations of [{ readOnlyHint: true }, { idempotentHint: true }]) {
-    assert.deepEqual(await callAcrossDrop(annotations), { outcome: 'hi', calls: 2 });
+  for (const hint of ['readOnlyHint', 'idempotentHint']) {
+    assert.deepEqual(await callAcrossDrop({ [hint]: true }), { outcome: 'hi', calls: 2 });
   }
   for (const annotations of [undefined, { readOnlyHint: false, idempotentHint: false }]) {
     const { outcome, calls } = await callAcrossDrop(annotations);
