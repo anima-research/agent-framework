@@ -300,7 +300,8 @@ export interface ToolCall {
    * A call a code_execution script made: the script's id, and the id of the
    * code_execution call that started it. Only the script bridge sets it.
    * `id` is unique within one run of the process; `runCallId` is the call's
-   * id as dispatched (not RFC-007's `toolCallId`) and can repeat across turns.
+   * id as dispatched (not RFC-007's `toolCallId`) and can repeat across turns,
+   * so a durable key needs more, such as the agent and the process's start.
    */
   script?: { id: string; runCallId?: string };
   /**
