@@ -16623,76 +16623,53 @@ export class AgentFramework {
     }
   }
 
-  queryInferenceLogs(query?: InferenceLogQuery): InferenceLogQueryResult {
-    const limit = query?.limit ?? 50;
+  /**
+   * A page of an append log, newest first, each entry with its index in the
+   * log. Without `keep` it reads only the newest offset + limit entries. A
+   * filtered page's total counts every match, so it reads the whole log.
+   */
+  private pageLog<E, S>(
+    stateId: string,
+    query: { limit?: number; offset?: number } | undefined,
+    summarize: (entry: E) => S,
+    keep: ((entry: E, summary: S) => boolean) | null,
+  ): { entries: Array<{ sequence: number; entry: E; summary: S }>; total: number; hasMore: boolean } {
     const offset = query?.offset ?? 0;
+    const end = offset + (query?.limit ?? 50);
+    let total = keep ? 0 : this.store.getStateLen(stateId) ?? 0;
+    const read: unknown = keep
+      ? this.store.getStateJson(stateId)
+      : JSON.parse(this.store.getStateTail(stateId, Math.max(0, Math.min(total, Math.ceil(end))))?.toString('utf8') ?? '[]');
+    const data = Array.isArray(read) ? (read as E[]) : [];
+    const first = keep ? 0 : total - data.length;
+    let rows = data.map((entry, i) => ({ sequence: first + i, entry, summary: summarize(entry) }));
+    if (keep) {
+      rows = rows.filter((row) => keep(row.entry, row.summary));
+      total = rows.length;
+    }
+    return { entries: rows.reverse().slice(offset, end), total, hasMore: end < total };
+  }
+
+  queryInferenceLogs(query?: InferenceLogQuery): InferenceLogQueryResult {
+    const { agentName, errorsOnly } = query ?? {};
     const pattern = query?.pattern ? new RegExp(query.pattern, 'i') : null;
-
-    // Get all entries from the append log
-    const allEntries: InferenceLogEntryWithId[] = [];
-    const stateInfo = this.store.listStates().find((s) => s.id === INFERENCE_LOG_ID);
-
-    if (stateInfo) {
-      // Query the append log - get raw data
-      const data = this.store.getStateJson(INFERENCE_LOG_ID);
-      if (Array.isArray(data)) {
-        for (let i = 0; i < data.length; i++) {
-          const entry = data[i] as InferenceLogEntry;
-
-          // Build summary (without resolving blobs)
-          const requestIsBlob = !!(entry.request && typeof entry.request === 'object' && 'blobId' in entry.request);
-          const responseIsBlob = !!(entry.response && typeof entry.response === 'object' && 'blobId' in entry.response);
-
-          const summary: InferenceLogSummary = {
-            timestamp: entry.timestamp,
-            agentName: entry.agentName,
-            requestId: entry.requestId,
-            success: entry.success,
-            error: entry.error,
-            errorWords: entry.errorWords,
-            durationMs: entry.durationMs,
-            tokenUsage: entry.tokenUsage,
-            stopReason: entry.stopReason,
-            requestIsBlob,
-            responseIsBlob,
-          };
-
-          allEntries.push({ sequence: i, entry, summary });
-        }
-      }
-    }
-
-    // Filter entries
-    let filtered = allEntries;
-
-    if (query?.agentName) {
-      filtered = filtered.filter((e) => e.entry.agentName === query.agentName);
-    }
-
-    if (query?.errorsOnly) {
-      filtered = filtered.filter((e) => !e.entry.success);
-    }
-
-    if (pattern) {
-      filtered = filtered.filter((e) => {
-        // Search in summary fields only (not blob content)
-        const content = JSON.stringify(e.summary);
-        return pattern.test(content);
-      });
-    }
-
-    // Reverse to get most recent first
-    filtered = filtered.reverse();
-
-    // Paginate
-    const total = filtered.length;
-    const paged = filtered.slice(offset, offset + limit);
-
-    return {
-      entries: paged,
-      total,
-      hasMore: offset + limit < total,
-    };
+    return this.pageLog<InferenceLogEntry, InferenceLogSummary>(INFERENCE_LOG_ID, query, (entry) => ({
+      timestamp: entry.timestamp,
+      agentName: entry.agentName,
+      requestId: entry.requestId,
+      success: entry.success,
+      error: entry.error,
+      errorWords: entry.errorWords,
+      durationMs: entry.durationMs,
+      tokenUsage: entry.tokenUsage,
+      stopReason: entry.stopReason,
+      requestIsBlob: !!(entry.request && typeof entry.request === 'object' && 'blobId' in entry.request),
+      responseIsBlob: !!(entry.response && typeof entry.response === 'object' && 'blobId' in entry.response),
+    }), agentName || errorsOnly || pattern
+      // The pattern searches the summary only, not blob content.
+      ? (entry, summary) => (!agentName || entry.agentName === agentName) && (!errorsOnly || !entry.success)
+        && (!pattern || pattern.test(JSON.stringify(summary)))
+      : null);
   }
 
   /**
@@ -16700,10 +16677,8 @@ export class AgentFramework {
    * Resolves blob references to full content.
    */
   getInferenceLog(sequence: number, resolveBlobs = true): InferenceLogEntryWithId | null {
-    const data = this.store.getStateJson(INFERENCE_LOG_ID);
-    if (Array.isArray(data) && sequence >= 0 && sequence < data.length) {
-      const entry = data[sequence] as InferenceLogEntry;
-
+    const entry = this.store.getStateItemJson(INFERENCE_LOG_ID, sequence) as InferenceLogEntry | null;
+    if (entry) {
       if (resolveBlobs) {
         // Resolve blob references
         const resolved = { ...entry };
@@ -16754,91 +16729,25 @@ export class AgentFramework {
    * Returns entries with summary info (doesn't resolve blobs).
    */
   queryProcessLogs(query?: ProcessLogQuery): ProcessLogQueryResult {
-    const limit = query?.limit ?? 50;
-    const offset = query?.offset ?? 0;
+    const { eventType, moduleName } = query ?? {};
     const pattern = query?.pattern ? new RegExp(query.pattern, 'i') : null;
-
-    const allEntries: ProcessLogEntryWithId[] = [];
-    const stateInfo = this.store.listStates().find((s) => s.id === PROCESS_LOG_ID);
-
-    if (stateInfo) {
-      const data = this.store.getStateJson(PROCESS_LOG_ID);
-      if (Array.isArray(data)) {
-        for (let i = 0; i < data.length; i++) {
-          const entry = data[i] as ProcessLogEntry;
-
-          // Build summary
-          const responsesIsBlob = !!(
-            entry.responses &&
-            typeof entry.responses === 'object' &&
-            'blobId' in entry.responses
-          );
-
-          // Extract summary info from responses if not a blob
-          let moduleCount = 0;
-          const modulesRequestingInference: string[] = [];
-          const modulesAddingMessages: string[] = [];
-
-          if (!responsesIsBlob && Array.isArray(entry.responses)) {
-            moduleCount = entry.responses.length;
-            for (const { moduleName, response } of entry.responses) {
-              if (response.requestInference) {
-                modulesRequestingInference.push(moduleName);
-              }
-              if (response.addMessages?.length) {
-                modulesAddingMessages.push(moduleName);
-              }
-            }
-          }
-
-          const summary: ProcessLogSummary = {
-            timestamp: entry.timestamp,
-            eventType: entry.processEvent.type,
-            moduleCount,
-            modulesRequestingInference,
-            modulesAddingMessages,
-            responsesIsBlob,
-          };
-
-          allEntries.push({ sequence: i, entry, summary });
-        }
-      }
-    }
-
-    // Filter entries
-    let filtered = allEntries;
-
-    if (query?.eventType) {
-      filtered = filtered.filter((e) => e.entry.processEvent.type === query.eventType);
-    }
-
-    if (query?.moduleName) {
-      filtered = filtered.filter((e) => {
-        if (e.summary?.responsesIsBlob) return false;
-        const responses = e.entry.responses as ModuleProcessResponse[];
-        return responses.some((r) => r.moduleName === query.moduleName);
-      });
-    }
-
-    if (pattern) {
-      filtered = filtered.filter((e) => {
-        const content = JSON.stringify(e.summary);
-        return pattern.test(content);
-      });
-    }
-
-    // Reverse to get most recent first
-    filtered = filtered.reverse();
-
-    // Paginate
-    const total = filtered.length;
-    const paged = filtered.slice(offset, offset + limit);
-
-    return {
-      entries: paged,
-      total,
-      hasMore: offset + limit < total,
-    };
+    return this.pageLog<ProcessLogEntry, ProcessLogSummary>(PROCESS_LOG_ID, query, (entry) => {
+      const responsesIsBlob = !!(entry.responses && typeof entry.responses === 'object' && 'blobId' in entry.responses);
+      const responses = Array.isArray(entry.responses) ? entry.responses as ModuleProcessResponse[] : [];
+      return {
+        timestamp: entry.timestamp,
+        eventType: entry.processEvent.type,
+        moduleCount: responses.length,
+        modulesRequestingInference: responses.filter((r) => r.response.requestInference).map((r) => r.moduleName),
+        modulesAddingMessages: responses.filter((r) => r.response.addMessages?.length).map((r) => r.moduleName),
+        responsesIsBlob,
+      };
+    }, eventType || moduleName || pattern
+      ? (entry, summary) => (!eventType || entry.processEvent.type === eventType)
+        && (!moduleName || (!summary.responsesIsBlob
+          && (entry.responses as ModuleProcessResponse[]).some((r) => r.moduleName === moduleName)))
+        && (!pattern || pattern.test(JSON.stringify(summary)))
+      : null);
   }
 
   /**
@@ -16846,10 +16755,8 @@ export class AgentFramework {
    * Resolves blob references to full content.
    */
   getProcessLog(sequence: number, resolveBlobs = true): ProcessLogEntryWithId | null {
-    const data = this.store.getStateJson(PROCESS_LOG_ID);
-    if (Array.isArray(data) && sequence >= 0 && sequence < data.length) {
-      const entry = data[sequence] as ProcessLogEntry;
-
+    const entry = this.store.getStateItemJson(PROCESS_LOG_ID, sequence) as ProcessLogEntry | null;
+    if (entry) {
       if (resolveBlobs && entry.responses && typeof entry.responses === 'object' && 'blobId' in entry.responses) {
         const resolved = { ...entry };
         const blob = this.store.getBlob((entry.responses as { blobId: string }).blobId);
