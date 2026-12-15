@@ -426,7 +426,7 @@ describe('a turn refused for budget while compression is pending waits idle, and
     });
   });
 
-  it('runs an ephemeral run\'s compression in its refused start and compiles again, so a run compression makes fit runs', async () => {
+  async function refusedRun(set: (c: Compression) => void, check: (c: Compression, t: Awaited<ReturnType<typeof resident>>, settled: string) => void, during?: (c: Compression, agent: { cancelStream(reason?: string): void }) => Promise<void>) {
     await withCompression({ fitAt: Infinity, refuseFrom: Infinity }, async (c) => {
       const t = await resident({ maintenanceIntervalMs: 0, replies: ['Hi', 'worker answered'] });
       try {
@@ -434,39 +434,50 @@ describe('a turn refused for budget while compression is pending waits idle, and
         assert.ok(await pollUntil(() => t.stored().includes('Hi')));
         const worker = await t.framework.deriveAgent({ name: 'worker-1', from: 'prime', mode: 'copy' });
         c.refuseFrom = c.compiles + 1;
-        c.fitAt = c.ticks + 3;
-        c.readyAt = c.ticks + 3;
-        let settled: string | undefined;
-        await t.framework.runEphemeralToCompletion(worker.agent, worker.contextManager)
-          .then(() => { settled = 'resolved'; }, (error: Error) => { settled = `rejected: ${error.message}`; });
-        assert.equal(settled, 'resolved');
-        assert.equal(c.ticks, c.fitAt, 'compressed until it fit, and no further');
-        assert.ok(c.refusals >= 1, 'premise: its start was refused');
-        assert.deepEqual(t.of('inference:exhausted').filter((e) => e.agentName === 'worker-1'), []);
-        assert.deepEqual(t.of('inference:held'), [], 'no budget hold: the start compressed itself');
+        set(c);
+        const run = t.framework.runEphemeralToCompletion(worker.agent, worker.contextManager)
+          .then(() => 'resolved', (error: Error) => `rejected: ${error.message}`);
+        await during?.(c, worker.agent);
+        check(c, t, await run);
+        assert.deepEqual(t.of('inference:held'), [], 'an ephemeral run never waits in a hold');
       } finally {
         await t.close();
       }
     });
+  }
+
+  it('compresses in an ephemeral run\'s refused start, waiting out a compression already in flight, until it fits', async () => {
+    await refusedRun((c) => {
+      c.fitAt = c.readyAt = c.ticks + 3;
+      // Until the one in flight lands, a tick returns at once and does nothing.
+      let inFlight = true;
+      c.onRefusal = () => {
+        if (inFlight) c.refusing = false;
+        if (c.refusals === 1) setTimeout(() => { inFlight = false; c.ticks++; c.progress++; }, 300);
+      };
+    }, (c, t, settled) => {
+      assert.equal(settled, 'resolved');
+      assert.equal(c.ticks, c.fitAt, 'compressed until it fit, and no further');
+      assert.equal(c.refusals, 2, 'compiled again only once compression had moved');
+      assert.deepEqual(t.of('inference:exhausted').filter((e) => e.agentName === 'worker-1'), []);
+    });
   });
 
-  it('leaves an ephemeral run refused while compression never makes it fit to its error policy, as before', async () => {
-    await withCompression({ fitAt: Infinity, refuseFrom: Infinity }, async (c) => {
-      const t = await resident({ maintenanceIntervalMs: 0, replies: ['Hi'] });
-      try {
-        t.send('hello');
-        assert.ok(await pollUntil(() => t.stored().includes('Hi')));
-        const worker = await t.framework.deriveAgent({ name: 'worker-1', from: 'prime', mode: 'copy' });
-        c.refuseFrom = c.compiles + 1;
-        let settled: string | undefined;
-        await t.framework.runEphemeralToCompletion(worker.agent, worker.contextManager)
-          .then(() => { settled = 'resolved'; }, (error: Error) => { settled = `rejected: ${error.message}`; });
-        assert.ok(settled, 'the run settled');
-        assert.deepEqual(t.of('inference:held'), [], 'no wait for compression');
-        assert.ok(t.of('inference:exhausted').some((e) => e.agentName === 'worker-1'), 'its error policy ran out');
-      } finally {
-        await t.close();
-      }
+  it('leaves an ephemeral run that compression does not make fit to its error policy', async () => {
+    await refusedRun((c) => { c.readyAt = c.ticks + 2; }, (c, t, settled) => {
+      assert.match(settled, /^rejected/);
+      assert.ok(c.ticks >= c.readyAt, 'compressed all there was');
+      assert.ok(t.of('inference:exhausted').some((e) => e.agentName === 'worker-1'), 'its error policy ran out');
+    });
+  });
+
+  it('a stop ends an ephemeral run that is compressing in its refused start', async () => {
+    await refusedRun(() => {}, (_c, t) => {
+      assert.ok(t.of('inference:aborted').some((e) => e.agentName === 'worker-1'));
+    }, async (c, agent) => {
+      const from = c.ticks;
+      assert.ok(await pollUntil(() => c.ticks > from), 'premise: it is compressing');
+      agent.cancelStream('test');
     });
   });
 

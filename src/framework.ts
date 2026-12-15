@@ -3251,9 +3251,6 @@ const MAINTENANCE_TICKS_PER_PASS = 8;
  *  startup's delivery. */
 const FAILED_CREATE_TEARDOWN_TIMEOUT_MS = 30_000;
 const ABANDON_GRACE_MS = 10_000;
-/** How many times an ephemeral run's refused start compresses and compiles again, and the ticks it runs each time. */
-const EPHEMERAL_START_COMPRESSION_ROUNDS = 16;
-const EPHEMERAL_START_TICKS_PER_ROUND = 4;
 
 const testAbandonGraces = new WeakMap<AgentFramework, number>();
 
@@ -8118,32 +8115,31 @@ export class AgentFramework {
   }
 
   /**
-   * An ephemeral run has no budget hold, so a start refused for its budget
-   * while compression is pending runs a few compression ticks and compiles
-   * again, up to EPHEMERAL_START_COMPRESSION_ROUNDS times; otherwise the
-   * refusal goes to the error policy.
+   * An ephemeral run never waits in a budget hold: a start of its refused for
+   * budget compresses here, and compiles again each time compression moved.
+   * The refusal stands once nothing is pending. The run's own watchdogs bound
+   * a compression that stays pending and doesn't move.
    */
-  private async compressingEphemeralStart<T>(agent: Agent, start: () => Promise<T>): Promise<T> {
-    for (let round = 1; ; round++) {
+  private async compressingEphemeralStart<T>(agent: Agent, checkWindow: CheckWindow, start: () => Promise<T>): Promise<T> {
+    for (;;) {
+      const before = this.compressionProgressOf(agent);
       try {
         return await start();
       } catch (error) {
         if (!this.ephemeralRuns.has(agent.name) || !(error instanceof Error)) throw error;
         const { errorType } = this.classifyInferenceError(error);
-        if (errorType !== 'over_budget' && errorType !== 'context_refusal') throw error;
-        if (round > EPHEMERAL_START_COMPRESSION_ROUNDS) throw error;
+        if ((errorType !== 'over_budget' && errorType !== 'context_refusal') || !this.compressionPending(agent)) throw error;
+        console.error(`[ephemeral-start] ${agent.name}: compile refused (${errorType}), compressing before it compiles again`);
         const cm = agent.getContextManager();
         // A chunk carrying tool blocks (a fork's copied history) waits for these.
         cm.setToolDefinitions(this.compressionToolsForAgent(agent.name));
-        let ticks = 0;
-        while (ticks < EPHEMERAL_START_TICKS_PER_ROUND && this.compressionPending(agent)
-          && !this.providerAdmissionClosed && !this.surgeryHold && this.agents.get(agent.name) === agent) {
+        while (this.compressionPending(agent) && this.compressionProgressOf(agent) === before) {
+          if (this.providerAdmissionClosed || this.agents.get(agent.name) !== agent || checkWindow.abandoned || agent.stopAwaitsCheck) throw error;
           await cm.tick();
-          ticks++;
-          this.touchEphemeralRun(agent.name);
+          // A tick returns at once while another compression is in flight, or the lane is paused.
+          await new Promise((resolve) => setTimeout(resolve, 250));
         }
-        if (ticks === 0) throw error;
-        console.error(`[ephemeral-start] ${agent.name}: compile refused (${errorType}); ran ${ticks} compression tick(s), compiling again (round ${round} of ${EPHEMERAL_START_COMPRESSION_ROUNDS})`);
+        this.touchEphemeralRun(agent.name);
       }
     }
   }
@@ -29692,7 +29688,7 @@ export class AgentFramework {
         noteRequestSent,
         noteThinkingDropped,
         carriedBodies,
-      } = await this.compressingEphemeralStart(agent, () => agent.startStreamWithInjections(tools, injections, undefined, compressionTools, {
+      } = await this.compressingEphemeralStart(agent, checkWindow, () => agent.startStreamWithInjections(tools, injections, undefined, compressionTools, {
         silentHeartbeat: trigger?.silentHeartbeat,
         // This turn's retries are the framework's (errorPolicy below), not
         // membrane's inside each attempt.

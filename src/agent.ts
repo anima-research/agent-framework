@@ -2743,6 +2743,11 @@ export class Agent {
     this._state = { status: 'idle' };
   }
 
+  /** Whether takeStopWithoutStream() has a stop to collect. */
+  get stopAwaitsCheck(): boolean {
+    return this._stopWithoutStream !== undefined;
+  }
+
   /** Collect (and clear) the cancelStream() made while this agent held no
    *  stream, if one was made since the last collection. */
   takeStopWithoutStream(): { reason?: string } | undefined {
