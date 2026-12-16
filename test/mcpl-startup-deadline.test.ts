@@ -11,6 +11,7 @@ import { AgentFramework } from '../src/framework.js';
 import type { ChannelRegistry } from '../src/mcpl/channel-registry.js';
 import type { McplServerConfig } from '../src/mcpl/types.js';
 import type { FrameworkConfig, TraceEvent } from '../src/types/index.js';
+import type { TuneOutCoordinator } from '../src/tune-out/coordinator.js';
 import { MockMembrane } from './helpers/mock-membrane.js';
 
 /** A legacy MCPL server over WebSocket that lists one tool, `ping`. Its
@@ -200,15 +201,20 @@ test('a late server\'s channels are registered once it connects', { timeout: 30_
   await waitFor('its channel', () => channels(framework).listChannelsRaw().some((entry) => entry.descriptor.id === 'chat'));
 });
 
-test('a timed tune-out on a channel whose server is not connected yet ends at its time', { timeout: 60_000 }, async (t) => {
+test('at a start, a tune-out on a server still connecting counts and a timed one ends at its time; one on a removed server does not count', { timeout: 60_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'mcpl-startup-tune-out-'));
   const reader: Partial<FrameworkConfig> = { subconscious: { enabled: true, reader: 'persistent', systemPrompt: 'Read.' } };
   const quick = await server(t);
   const first = await create(t, [{ id: 'slow', url: quick.url }], undefined, undefined, reader, dir);
-  channels(first).enterTuneOut('slow', 'chat', { epochId: 'e1', cadenceSeconds: 1800, backlogCap: 200, maxWakes: 5, startedAtSequence: 0, expiresAtMs: Date.now() + 5_000 }, 'agent-tool');
+  const params = { cadenceSeconds: 1800, backlogCap: 200, maxWakes: 5, startedAtSequence: 0 };
+  channels(first).enterTuneOut('removed', 'old', { ...params, epochId: 'on-removed' }, 'agent-tool');
+  channels(first).enterTuneOut('slow', 'other', { ...params, epochId: 'open-ended' }, 'agent-tool');
+  channels(first).enterTuneOut('slow', 'chat', { ...params, epochId: 'timed', expiresAtMs: Date.now() + 5_000 }, 'agent-tool');
   await first.stop();
   const dead = await server(t, { initializeDelayMs: Infinity });
   const second = await create(t, [{ id: 'slow', url: dead.url }], 300, undefined, reader, dir);
+  const { tuneOutCoordinator } = second as unknown as { tuneOutCoordinator: TuneOutCoordinator };
+  assert.deepEqual(tuneOutCoordinator.activeEpochIds().filter((id) => id !== 'timed'), ['open-ended']);
   await waitFor('the end of the tune-out', () => channels(second).getTuneOutState('slow', 'chat') === null);
   assert.equal(second.listMcplServers()[0]?.connecting, true, 'premise: its server never connected');
 });

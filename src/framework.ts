@@ -42626,6 +42626,7 @@ export class AgentFramework {
                 this.deliverFromReader(reader, content, metadata),
             }
           : {}),
+        serverConfigured: (serverId) => this.mcplServerConfigs.has(serverId),
         primaryName: () => this.primaryAgentName,
         getStoredMessages: () => {
           const primary = this.primaryAgentName

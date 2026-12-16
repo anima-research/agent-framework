@@ -910,6 +910,8 @@ export interface TuneOutFrameworkHooks {
    * write was kept in memory; nothing for mail, which the registry keeps.
    */
   deliverFromReader?: (reader: string, content: ContentBlock[], metadata: Record<string, unknown>) => string | void;
+  /** Whether the host still has the server, connected or not. Left out, every server counts as one it has. */
+  serverConfigured?: (serverId: string) => boolean;
   /** The primary resident's registry name. */
   primaryName: () => string | null;
   /**
@@ -1497,9 +1499,11 @@ export class TuneOutCoordinator {
     return this.activeStarts().map((e) => e.epochId);
   }
 
-  /** The tune-outs active now, a channel's and the all-except hold, with where each started in the record. */
+  /** The tune-outs active now, a channel's and the all-except hold, with where each started in the record.
+   *  One on a removed server isn't counted: with no end time, it would hold the window start back for good. */
   private activeStarts(): Array<{ epochId: string; sequence: number }> {
-    const starts = this.tuneOutsOnRecord().map(({ params }) => ({ epochId: params.epochId, sequence: params.startedAtSequence }));
+    const starts = this.tuneOutsOnRecord().filter(({ serverId }) => this.hooks.serverConfigured?.(serverId) ?? true)
+      .map(({ params }) => ({ epochId: params.epochId, sequence: params.startedAtSequence }));
     const scope = this.getAllExcept();
     if (scope) starts.push({ epochId: scope.params.epochId, sequence: scope.params.startedAtSequence });
     return starts;
