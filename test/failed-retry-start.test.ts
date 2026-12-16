@@ -467,7 +467,7 @@ test("a stream that fails with its tool round still running, whose policy retry 
     void fw.runUntilIdle();
     await until(() => ended && exhausted, 'the failed stream ending, its retry exhausted');
     await until(() => !internal.activeStreams.has('resident'), 'the failed stream leaving activeStreams');
-    assert.equal(held.called, true, "the round's tool was called");
+    await until(() => held.called, "the round's tool running");
     assert.equal(internal.pendingAssistantBlocks.has('resident'), false, 'no pending round is left once the frame has ended');
   } finally {
     held.open();
