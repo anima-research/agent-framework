@@ -5470,6 +5470,8 @@ export class AgentFramework {
   /** Per live stream that can be noted, its rows so far after the compiled messages (noteRoundSent). */
   private readonly streamRequestNotes = new WeakMap<YieldingStream, StreamRequestNotes>();
   private readonly streamCarried = new WeakMap<YieldingStream, Set<MessageId>>();
+  /** Streams cancelled because their round's tool results could not be handed on: their turns end as failed. */
+  private readonly lostResults = new WeakSet<YieldingStream>();
   /** Per pending round's blocks (pendingAssistantBlocks' value), what membrane held as that round's reply
    *  (`roundContent`, its results left out); null where the round has no `roundContent` (XML or fallback). Keyed by
    *  the blocks themselves, so it goes wherever they go. */
@@ -20087,6 +20089,13 @@ export class AgentFramework {
       try {
         await this.handleProcessEvent(event);
       } catch (error) {
+        // A stream still waiting for its round's results, which won't come
+        // now, holds the agent's turn: end it, as a failure.
+        const state = event.type === 'tool-result' ? this.agents.get(event.agentName)?.state : undefined;
+        if (state?.status === 'ready' && state.stream?.isWaitingForTools) {
+          this.lostResults.add(state.stream);
+          state.stream.cancel();
+        }
         if (!inbound || !(error instanceof StoreDiskFullError)) throw error;
         this.keepForDisk(event, error, waited !== undefined);
       } finally {
@@ -20341,11 +20350,6 @@ export class AgentFramework {
           }
           const replySent = pendingBlocks ? this.pendingRoundSent.get(pendingBlocks) : undefined;
           const flushedTurn = pendingBlocks ? this.roundTurns?.get(pendingBlocks) : undefined;
-          if (flushedTurn) {
-            flushedTurn.roundsRan = true;
-            if (flushedTurn.unflushedRounds) flushedTurn.unflushedRounds--;
-            this.endStatedWaitRun(agent.name);
-          }
           if (flushedTurn && replySent === null && !flushedTurn.privateEnd && !flushedTurn.silent
             && pendingBlocks!.some((b) => b.type === 'text' && (b as { text?: string }).text?.trim())) {
             // A private round's words aren't speech left unposted, but the
@@ -20358,6 +20362,12 @@ export class AgentFramework {
             this.toMembraneToolResult(tc.id, tc.result, maxChars, spilled.get(tc.id), tc.name)
           );
           const resultsId = agent.toolResultGuard.storeResults(toolResultContent, membraneResults, currentState.toolResults, turnRowMetadata, keptCap);
+          // Only now: had the results been refused, the turn's end must say its calls may have run.
+          if (flushedTurn) {
+            flushedTurn.roundsRan = true;
+            if (flushedTurn.unflushedRounds) flushedTurn.unflushedRounds--;
+            this.endStatedWaitRun(agent.name);
+          }
           // Storing the reply and the results presents them, and their
           // presentation runs its listeners synchronously (presentOwn): one
           // may have stopped the turn, as the check above asks of the build.
@@ -32348,7 +32358,7 @@ export class AgentFramework {
             const cuts = isDeadlineExpiry(err) ? this.deadlineCuts.get(agent.name) ?? 0 : undefined;
             // The earlier failures the policy counts, which the wait's nextTry follows.
             const policyAttempt = cuts ?? attempt;
-            const action: ErrorAction = statedWait === 'fail' || (isRearmed(trigger) && (!gotPartway(streamRouting) || (isDeadlineExpiry(err) && !asTransient)))
+            const action: ErrorAction = statedWait === 'fail' || this.lostResults.has(stream) || (isRearmed(trigger) && (!gotPartway(streamRouting) || (isDeadlineExpiry(err) && !asTransient)))
               ? { retry: false } : this.errorPolicy.onInferenceError(err, agent.name, policyAttempt);
             if (action.retry && cuts !== undefined) this.deadlineCuts.set(agent.name, cuts + 1);
             else this.deadlineCuts.delete(agent.name);
@@ -32452,7 +32462,7 @@ export class AgentFramework {
                 return;
               }
             }
-            const reason = event.reason ?? 'unknown';
+            const reason = this.lostResults.has(stream) ? 'its tool results could not be saved' : event.reason ?? 'unknown';
             // Membrane (>= 0.5.81) reports reason 'user' exactly when the
             // request's signal was aborted, i.e. someone called cancel():
             // the host's Stop button, an admin abort, a subagent reclaim.
@@ -32508,13 +32518,19 @@ export class AgentFramework {
                 // inference log so future investigations can attribute the
                 // terminal cause without relying on live in-memory reducer
                 // state.
-                logStream({
-                  success: false,
-                  error: terminal,
-                  errorWords: terminal,
-                  request: compiledRequest ?? { note: 'streaming request aborted' },
-                  durationMs,
-                });
+                // The disk that lost a round's results can refuse this write too:
+                // that is said, and doesn't fail the ended turn a second time.
+                try {
+                  logStream({
+                    success: false,
+                    error: terminal,
+                    errorWords: terminal,
+                    request: compiledRequest ?? { note: 'streaming request aborted' },
+                    durationMs,
+                  });
+                } catch (error) {
+                  console.error(`[usage] agent=${agent.name} could not record a failed stream's inference-log entry: ${describeFailureWithFrames(error)}`);
+                }
                 if (this.agents.get(agent.name) === agent && agent.streamId === myStreamId) this.eventGate?.onInferenceEnded(agent.name);
               }
             }
