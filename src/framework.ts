@@ -30113,9 +30113,6 @@ export class AgentFramework {
     };
     // A turn that ended successfully: with its final response (natural
     // completion), or without one, when a tool result with endTurn ended it.
-    // Membrane's `raw` carries the last request it sent, which holds the
-    // compiled one and every round after it: the entry's request is that one,
-    // and its response leaves it out, so the context is stored once.
     const completeTurn = (usage: DetailedUsage | undefined, durationMs: number, response?: NormalizedResponse): void => {
       // The trace, the session totals and the log entry all say the same.
       const used = usage ?? latestUsage;
@@ -30130,6 +30127,7 @@ export class AgentFramework {
       logStream(response
         ? {
             success: true,
+            // `raw.request` is the last request sent: the compiled one and every round since.
             request: response.raw?.request ?? compiledRequest ?? { note: 'streaming request' },
             response: response.raw ? { ...response.raw, request: undefined } : { note: 'streaming response' },
             durationMs,

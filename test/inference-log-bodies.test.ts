@@ -14,7 +14,7 @@ function blobsHolding(storePath: string, text: string): number {
     .filter((path) => statSync(path).isFile() && readFileSync(path).includes(text)).length;
 }
 
-it("a finished turn's log entry stores the context once: the last request sent, and the reply without it", async () => {
+it('a finished turn stores its context once in the inference log', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'af-inference-log-bodies-'));
   const storePath = join(dir, 'store.chronicle');
   const membrane = new MockMembrane();
@@ -23,8 +23,6 @@ it("a finished turn's log entry stores the context once: the last request sent, 
   });
   try {
     const context = 'the-context '.repeat(2_000);
-    // What membrane returns beside a reply: the last request it sent, which
-    // holds the compiled context and the rounds after it.
     const sent = { model: 'test-model', messages: [{ role: 'user', content: context }, { role: 'user', content: 'a later round' }] };
     const reply = { id: 'msg-1', stop_reason: 'end_turn' };
     membrane.pushResponse(Object.assign(createMockResponse([{ type: 'text', text: 'Done.' }]), {
