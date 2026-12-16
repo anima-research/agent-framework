@@ -642,6 +642,10 @@ export function setStdioLineBoundForTests(maxChars: number | undefined): void {
 /** Timeout for the WebSocket to reach OPEN before we give up (ms). */
 const WS_OPEN_TIMEOUT_MS = 15_000;
 
+/** McplServerConfig.keepalive's defaults (ms). */
+export const DEFAULT_WS_PING_MS = 15_000;
+export const DEFAULT_WS_DEAD_MS = 45_000;
+
 /** `work`, or `signal`'s reason once it aborts, whichever comes first. The
  *  listener comes off the signal when `work` settles, so a long-lived signal,
  *  such as a reconnect loop's, doesn't gather one per dial. */
@@ -674,7 +678,34 @@ export class WebSocketTransport extends McplTransport {
     // The client's text can quote the url as dialed (Bun's does): reported
     // masked, as a new error with no cause (clientErrorText).
     this.ws.on('error', (err: Error) => this.reportError(new Error(clientErrorText(err, config, dialed))));
+
+    // Counted in unanswered pings, not time since last heard: after this
+    // process was stalled, the answer may still wait in the socket's buffer.
+    const pingMs = (config.keepalive || undefined)?.pingMs ?? DEFAULT_WS_PING_MS;
+    const deadMs = (config.keepalive || undefined)?.deadMs ?? DEFAULT_WS_DEAD_MS;
+    let unanswered = 0;
+    const heard = (): void => { unanswered = 0; };
+    this.ws.on('pong', heard);
+    this.ws.on('ping', heard);
+    this.ws.on('message', heard);
+    const keepalive = config.keepalive === false ? undefined : setInterval(() => {
+      if (this.closed) { clearInterval(keepalive); return; }
+      // A closing socket is ws's own close timer's to end, with the peer's code.
+      if (this.ws.readyState !== WebSocket.OPEN) return;
+      // Two at least: a stall right after a ping leaves its answer unread.
+      if (unanswered >= 2 && unanswered * pingMs >= deadMs) {
+        clearInterval(keepalive);
+        this.markClosed({ code: 1006, reason: `no answer to ${unanswered} keepalive pings in a row` });
+        this.ws.terminate();
+        return;
+      }
+      unanswered++;
+      this.ws.ping();
+    }, pingMs);
+    keepalive?.unref();
+
     this.ws.on('close', (code: number, reason: Buffer) => {
+      if (keepalive) clearInterval(keepalive);
       const text = reason?.toString('utf8');
       this.markClosed(text ? { code, reason: text, reasonFromPeer: true } : { code, reason: 'websocket closed' });
     });
@@ -799,6 +830,7 @@ export class WebSocketTransport extends McplTransport {
       id: config.id, url: config.url, tokenTransport: config.tokenTransport,
       credentialRequired: true, token: config.token, accessProvider: config.accessProvider,
       command: config.command, transport: config.transport, protocol: config.protocol,
+      keepalive: config.keepalive,
     };
     const id = captured.id;
     const fail = (reason: 'provider-failed' | 'credential-rejected' | 'engine-unsupported' | 'connection-failed') =>

@@ -493,6 +493,15 @@ export interface McplServerConfig {
   requestTimeoutMs?: number;
 
   /**
+   * A ws(s):// server's keepalive: ping every `pingMs` (default 15000) and
+   * close once `deadMs` (default 45000) of pings in a row, and at least two,
+   * go unanswered. A ping or a complete message from the server counts as an
+   * answer. Raise `deadMs` for a server that can be too busy to answer, or
+   * whose messages take that long to arrive; `false` turns it off.
+   */
+  keepalive?: false | { pingMs?: number; deadMs?: number };
+
+  /**
    * Optional callback to filter which incoming channel messages should trigger
    * agent inference. Receives the text content and message metadata.
    * Return true to trigger inference, false to silently accept the message.
