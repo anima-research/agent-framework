@@ -24,7 +24,9 @@
  * naming the agent whose context it is and its source's namespace, so a
  * reader can tell it from conversation, and so another agent reading the
  * same slot leaves it out (AgentFramework's view filters). All three are
- * keys only the host writes.
+ * keys only the host writes. Where the injection names the record it was
+ * made from (`metadata.source`, InjectionSource), the mark keeps that too,
+ * and the same-content skip compares it with the content.
  */
 
 import type { ContextInjection } from '@animalabs/context-manager';
@@ -39,11 +41,51 @@ export const STORED_INJECTION_KEY = 'contextInjection';
 export const STORED_INJECTION_KIND = 'context-injection';
 
 /**
+ * What a stored injection was made from, as its source named it: an id, and
+ * optionally which revision of it. The source gives it in the injection's
+ * `metadata.source` (ContextInjection.metadata), and the row keeps it in its
+ * mark, so a reader can find the rows a given record was placed as without
+ * matching their text. The framework reads nothing else from it.
+ */
+export interface InjectionSource {
+  id: string;
+  revision?: string;
+}
+
+/** The longest `source.id`, in UTF-16 code units, a mark keeps. */
+export const INJECTION_SOURCE_ID_MAX = 256;
+/** The longest `source.revision`, in UTF-16 code units, a mark keeps. */
+export const INJECTION_SOURCE_REVISION_MAX = 128;
+
+/**
+ * The source reference an injection's metadata names, bounded as a mark
+ * keeps it, or undefined for none. `metadata.source` counts only as an
+ * object with a non-empty string `id` of at most INJECTION_SOURCE_ID_MAX
+ * code units; anything else is no source. Its `revision` is kept only as a
+ * non-empty string of at most INJECTION_SOURCE_REVISION_MAX; one that isn't
+ * is left out and the id kept. Nothing is truncated: a cut id could name
+ * another record, so an oversized value is dropped whole, without a log, as
+ * the source's own data, which the framework doesn't police. Other keys of
+ * `source`, and the rest of `metadata`, aren't kept.
+ */
+export function injectionSourceOf(metadata: unknown): InjectionSource | undefined {
+  const source = (metadata as Record<string, unknown> | null | undefined)?.source;
+  if (source === null || typeof source !== 'object' || Array.isArray(source)) return undefined;
+  const { id, revision } = source as Record<string, unknown>;
+  if (typeof id !== 'string' || id.length === 0 || id.length > INJECTION_SOURCE_ID_MAX) return undefined;
+  return typeof revision === 'string' && revision.length > 0 && revision.length <= INJECTION_SOURCE_REVISION_MAX
+    ? { id, revision }
+    : { id };
+}
+
+/**
  * The mark: whose context the row is, its source's namespace, a hash of the
- * content its source gave at that start (the unit), in its stored form
- * (unitHash), and which of the unit's `parts` injections the row holds
- * (`part`, from 0). Every row of one injection, a sharded one's too, carries
- * the same `part`.
+ * content its source gave at that start (the unit), in its stored form,
+ * with each part's source reference where any part has one (unitHash), and
+ * which of the unit's `parts` injections the row holds (`part`, from 0).
+ * Every row of one injection, a sharded one's too, carries the same `part`,
+ * and the same `source`: the reference that injection's metadata gave
+ * (injectionSourceOf), absent where it gave none.
  */
 export interface StoredInjectionMark {
   agent: string;
@@ -51,6 +93,7 @@ export interface StoredInjectionMark {
   contentHash: string;
   part: number;
   parts: number;
+  source?: InjectionSource;
 }
 
 /** The participant `compile()` gives an injection it places, which a stored
@@ -65,16 +108,18 @@ export function injectionParticipant(namespace: string): string {
  * views use. Undefined for a row with no mark, and for one whose mark isn't
  * whole (a string `agent`, `namespace` and `contentHash`, and integer
  * `part` and `parts` with 0 <= part < parts): no view of the framework's
- * treats such a row as a stored injection, so neither should a host's.
+ * treats such a row as a stored injection, so neither should a host's. Its
+ * `source`, where the row has one, is read by injectionSourceOf's rule; one
+ * that doesn't meet it is left out, and the mark is whole all the same.
  */
 export function storedInjectionMarkOf(metadata: unknown): StoredInjectionMark | undefined {
   const mark = (metadata as Record<string, unknown> | undefined)?.[STORED_INJECTION_KEY];
   if (mark === null || typeof mark !== 'object') return undefined;
   const { agent, namespace, contentHash, part, parts } = mark as Record<string, unknown>;
-  return typeof agent === 'string' && typeof namespace === 'string' && typeof contentHash === 'string'
-    && Number.isInteger(part) && Number.isInteger(parts) && (part as number) >= 0 && (part as number) < (parts as number)
-    ? { agent, namespace, contentHash, part: part as number, parts: parts as number }
-    : undefined;
+  if (!(typeof agent === 'string' && typeof namespace === 'string' && typeof contentHash === 'string'
+    && Number.isInteger(part) && Number.isInteger(parts) && (part as number) >= 0 && (part as number) < (parts as number))) return undefined;
+  const source = injectionSourceOf(mark);
+  return { agent, namespace, contentHash, part: part as number, parts: parts as number, ...(source ? { source } : {}) };
 }
 
 /** Whether a row is another agent's stored injection, which `agentName`'s
@@ -121,18 +166,29 @@ export function hasRenderedContent(content: ContextInjection['content']): boolea
 /** One injection as its row would store it: its namespace as text (as
  *  compile() writes it into the participant's name, so one that isn't a
  *  string, an MCPL server's number or none, is read so), that participant,
- *  and its content in the stored form (injectionsAsStored), as the compile
- *  would have taken it. The store's write would mend the content the same
- *  way; the namespace, which the mark carries too, it wouldn't. */
-export function asStoredRow(injection: ContextInjection): { namespace: string; participant: string; content: ContextInjection['content'] } {
+ *  its content in the stored form (injectionsAsStored), as the compile
+ *  would have taken it, and the source reference its metadata names
+ *  (injectionSourceOf), where it names one. The store's write would mend
+ *  the content the same way; the namespace, which the mark carries too, it
+ *  wouldn't. */
+export function asStoredRow(injection: ContextInjection): {
+  namespace: string; participant: string; content: ContextInjection['content']; source?: InjectionSource;
+} {
   const [stored] = injectionsAsStored([injection])!;
   const namespace = `${stored!.namespace}`;
-  return { namespace, participant: injectionParticipant(namespace), content: stored!.content };
+  const source = injectionSourceOf(injection.metadata);
+  return { namespace, participant: injectionParticipant(namespace), content: stored!.content, ...(source ? { source } : {}) };
 }
 
-/** The hash of a unit's content in its stored form, which the same-content
- *  skip compares: the mark's, from the gather that stored the unit, with
- *  this gather's. */
-export function unitHash(rows: ReadonlyArray<{ content: ContextInjection['content'] }>): string {
-  return stableHash(rows.map((r) => r.content));
+/** The hash of a unit in its stored form, which the same-content skip
+ *  compares: the mark's, from the gather that stored the unit, with this
+ *  gather's. Its content alone where no part names a source, as before
+ *  sources were kept, so a unit stored then still matches; where any part
+ *  names one, each part's content with its source (null for none), so the
+ *  same text from another record or another revision is a change and is
+ *  stored again. */
+export function unitHash(rows: ReadonlyArray<{ content: ContextInjection['content']; source?: InjectionSource }>): string {
+  return rows.some((r) => r.source)
+    ? stableHash({ sourced: rows.map((r) => ({ content: r.content, source: r.source ?? null })) })
+    : stableHash(rows.map((r) => r.content));
 }

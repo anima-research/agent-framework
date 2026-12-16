@@ -26695,7 +26695,8 @@ export class AgentFramework {
    * leaves for `compile()`. Each source's stored kind (isStoredKind), by
    * namespace, is one unit. A unit is skipped, neither stored nor placed,
    * when the copy the agent will read as that namespace's current one has
-   * every part of it with the same content: the newest copy this agent
+   * every part of it with the same content, and the same source reference
+   * where a part names one (unitHash): the newest copy this agent
    * stored since its last request compiled to send, where a start stored one
    * and its compile then didn't record, as when it threw
    * (Agent.unsentInjection), and otherwise the
@@ -26745,7 +26746,9 @@ export class AgentFramework {
       // is stored again rather than left older than it.
       const newest = agent.unsentInjection(namespace) ?? agent.renderedInjection(namespace);
       if (newest?.whole && newest.contentHash === contentHash) continue;
-      unit.forEach((row, part) => marks.set(row.at, { agent: agent.name, namespace, contentHash, part, parts: unit.length }));
+      unit.forEach((row, part) => marks.set(row.at, {
+        agent: agent.name, namespace, contentHash, part, parts: unit.length, ...(row.source ? { source: row.source } : {}),
+      }));
     }
     return {
       rows: asRows.filter((row) => marks.has(row.at))
