@@ -37112,11 +37112,15 @@ export class AgentFramework {
    *  store (the primary's, or the first agent's when none is primary), or
    *  the named agent's, which must be registered: an unknown name, or the
    *  empty one, throws, naming the registered ones, as a write's does. The
-   *  rows come in store order, each marked `held` where it isn't in that
-   *  agent's window (#291: stored and not yet presented to it, or taken out
-   *  of it as an undone turn's), and the count is the store's. Where the
-   *  framework keeps a module's changes in memory, the rows show them, and
-   *  the count leaves out the rows that a kept removal takes. */
+   *  rows come in store order, or newest first with `reverse`, at most
+   *  `limit` of them, each marked `held` where it isn't in that agent's
+   *  window (#291: stored and not yet presented to it, or taken out of it as
+   *  an undone turn's), and the count is every match's. Where the framework
+   *  keeps a module's changes in memory, the rows show them, and the count
+   *  leaves out the rows that a kept removal takes: the store is queried
+   *  without `limit` and `reverse` then, and they apply after the removals,
+   *  so a removed row never takes a place in the page (filter, overlay,
+   *  count, reverse, limit). */
   private queryMessages(filter: MessageQuery, opts?: { forAgent?: string }): { messages: ModuleMessage[]; totalCount: number } {
     // A name given is a name: it doesn't fall back to the primary, as
     // deliveryAgent's would for the empty one, which is refused, as a
@@ -37128,11 +37132,16 @@ export class AgentFramework {
       return { messages: [], totalCount: 0 };
     }
     const cm = agent.getContextManager();
-    const stored = cm.queryMessages(filter);
     const held = this.heldMutationsFor(agent);
-    if (!held) return { ...stored, messages: stored.messages.map((row) => asModuleRow(row, cm)) };
-    const rows = stored.messages.flatMap((row) => this.heldView(row, held) ?? []);
-    return { ...stored, messages: rows.map((row) => asModuleRow(row, cm)), totalCount: stored.totalCount - (stored.messages.length - rows.length) };
+    if (!held) {
+      const stored = cm.queryMessages(filter);
+      return { ...stored, messages: stored.messages.map((row) => asModuleRow(row, cm)) };
+    }
+    const { limit, reverse, ...match } = filter;
+    const rows = cm.queryMessages(match).messages.flatMap((row) => this.heldView(row, held) ?? []);
+    const ordered = reverse ? rows.reverse() : rows;
+    const page = limit !== undefined && limit < ordered.length ? ordered.slice(0, limit) : ordered;
+    return { messages: page.map((row) => asModuleRow(row, cm)), totalCount: rows.length };
   }
 
   /** A module's window lookup (ModuleContext.windowStatusOf, #291): where

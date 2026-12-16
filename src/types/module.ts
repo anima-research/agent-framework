@@ -25,6 +25,11 @@ export interface MessageQuery {
    *  field (such as 'external.channelId'), its value compared by strict
    *  equality */
   metadata?: Record<string, unknown>;
+  /** At most this many rows, cut after `reverse`; `totalCount` still counts
+   *  every match. Absent: every match. */
+  limit?: number;
+  /** Newest first instead of store order (oldest first). */
+  reverse?: boolean;
 }
 
 /**
@@ -553,7 +558,8 @@ export interface ModuleContext {
    * While edits and removals wait in memory (editMessage), the rows show
    * them where they would reach the store that the query reads, as
    * getMessage does, with an edit's content as given. The count leaves out
-   * the rows that a removal takes.
+   * the rows that a removal takes, and `reverse` and `limit` apply after
+   * them, so a removed row never takes a place in the page.
    */
   queryMessages(filter: MessageQuery, opts?: { forAgent?: string }): MessageQueryResult;
 
