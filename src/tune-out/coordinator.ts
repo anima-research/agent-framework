@@ -910,7 +910,7 @@ export interface TuneOutFrameworkHooks {
    * write was kept in memory; nothing for mail, which the registry keeps.
    */
   deliverFromReader?: (reader: string, content: ContentBlock[], metadata: Record<string, unknown>) => string | void;
-  /** Whether the host still has the server, connected or not. Left out, every server counts as one it has. */
+  /** Whether the server is configured, connected or not; a removed one or a closed tab isn't. Left out, every server counts. */
   serverConfigured?: (serverId: string) => boolean;
   /** The primary resident's registry name. */
   primaryName: () => string | null;
