@@ -1,7 +1,3 @@
-- The event loop sleeps until something is queued. It used to look for work
-  every 10 ms, 100 times a second for each host. It now looks once a second
-  when nothing is queued, and 10 times a second while a request waits for its
-  busy agent, which can start that request's turn up to a tenth of a second
-  later than before. What is queued still wakes it at once.
-- `ApiServer` polls its store subscriptions only while a client has one. It
-  polled every 50 ms from `start()` on.
+- An idle event loop waits for the next event and otherwise looks 10 times a
+  second, not 100. A request made outside an event can start up to 0.1 s later.
+  `ProcessQueueImpl.pop()`, which nothing called, is replaced by `waitForPush()`.

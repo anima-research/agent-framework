@@ -6,11 +6,8 @@ import type { ProcessEvent, ProcessQueue } from './types/index.js';
  */
 export class ProcessQueueImpl implements ProcessQueue {
   private queue: ProcessEvent[] = [];
-  private waiters: Array<(event: ProcessEvent) => void> = [];
   private closed = false;
-
-  /** @param onPush Called after each push, once the event is in the queue. */
-  constructor(private readonly onPush?: () => void) {}
+  private wake?: () => void;
 
   /**
    * Push a process event to the queue.
@@ -20,11 +17,7 @@ export class ProcessQueueImpl implements ProcessQueue {
       throw new Error('Queue is closed');
     }
 
-    // If someone is waiting, deliver immediately
-    const waiter = this.waiters.shift();
-    if (waiter) {
-      waiter(event);
-    } else if (event.type === 'external-message') {
+    if (event.type === 'external-message') {
       // User input stays ahead of queued internal work, but joins the end of
       // the external-message lane so rapid messages retain arrival order.
       const firstInternal = this.queue.findIndex((queued) => queued.type !== 'external-message');
@@ -36,28 +29,20 @@ export class ProcessQueueImpl implements ProcessQueue {
     } else {
       this.queue.push(event);
     }
-    this.onPush?.();
+    this.wake?.();
   }
 
   /**
-   * Pop the next process event from the queue.
-   * Returns immediately if an event is available, otherwise waits.
+   * Resolves at the next push or close, at once if an event is queued or the
+   * queue is closed, and after `ms` at the latest. One caller at a time.
    */
-  async pop(): Promise<ProcessEvent> {
-    if (this.closed) {
-      throw new Error('Queue is closed');
-    }
-
-    // If there's an event waiting, return it
-    const event = this.queue.shift();
-    if (event) {
-      return event;
-    }
-
-    // Otherwise, wait for one
-    return new Promise((resolve) => {
-      this.waiters.push(resolve);
+  async waitForPush(ms: number): Promise<void> {
+    if (this.queue.length > 0 || this.closed) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      this.wake = () => { clearTimeout(timer); resolve(); };
     });
+    this.wake = undefined;
   }
 
   /**
@@ -97,14 +82,11 @@ export class ProcessQueueImpl implements ProcessQueue {
   }
 
   /**
-   * Close the queue.
-   * Rejects any pending waiters.
+   * Close the queue. Ends a wait for a push.
    */
   close(): void {
     this.closed = true;
-    // Reject pending waiters by not resolving them
-    // In a real implementation, we might want to reject with an error
-    this.waiters = [];
+    this.wake?.();
   }
 
   /**
