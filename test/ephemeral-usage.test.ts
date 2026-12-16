@@ -54,8 +54,8 @@ async function frameworkOn(storePath: string, membrane: MockMembrane, agents: Ag
 
 /** One ephemeral agent run to the end of one inference, with the mock's one
  *  answer queued for it (a stream takes every answer queued). */
-async function runEphemeral(framework: AgentFramework, membrane: MockMembrane, name: string): Promise<void> {
-  const created = await framework.createEphemeralAgent({ name, model: 'test-model', systemPrompt: 'Do the task.' });
+async function runEphemeral(framework: AgentFramework, membrane: MockMembrane, name: string, config: Partial<AgentConfig> = {}): Promise<void> {
+  const created = await framework.createEphemeralAgent({ name, model: 'test-model', systemPrompt: 'Do the task.', ...config });
   created.contextManager.addMessage('user', [{ type: 'text', text: 'Run once.' }]);
   membrane.pushResponse(createMockResponse([{ type: 'text', text: 'done' }]));
   await framework.runEphemeralToCompletion(created.agent, created.contextManager);
@@ -64,6 +64,30 @@ async function runEphemeral(framework: AgentFramework, membrane: MockMembrane, n
 
 const storedUsage = (framework: AgentFramework): StoredUsage =>
   (framework.getStore().getStateJson('framework/state') as { usage: StoredUsage }).usage;
+
+it('subagents leave no prose mode in framework/state, and a restart drops those an earlier release left', async (t) => {
+  const storePath = tempStore(t);
+  const membrane = new MockMembrane();
+  const stored = (framework: AgentFramework) => framework.getStore().getStateJson('framework/state') as Record<string, unknown>;
+  let framework = await frameworkOn(storePath, membrane);
+  try {
+    await runEphemeral(framework, membrane, 'spawn-a-1', { proseRouting: 'disabled' });
+    assert.equal(stored(framework).proseRoutingPrimed, undefined);
+    framework.getStore().setStateJson('framework/state', {
+      ...stored(framework),
+      proseRoutingPrimed: { 'spawn-old-1': 'disabled', 'spawn-old-2': 'explicit', resident: 'disabled' },
+    });
+  } finally {
+    await framework.stop();
+  }
+  framework = await frameworkOn(storePath, membrane);
+  try {
+    // A primer was shown for "explicit", and a resident may yet change its mode.
+    assert.deepEqual(stored(framework).proseRoutingPrimed, { 'spawn-old-2': 'explicit', resident: 'disabled' });
+  } finally {
+    await framework.stop();
+  }
+});
 
 describe('ephemeral agents share one usage entry', () => {
   it('however many run, the stored record holds one entry for them, so it stays the size it was, and a resident keeps its own', async (t) => {

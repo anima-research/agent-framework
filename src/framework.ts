@@ -12139,6 +12139,15 @@ export class AgentFramework {
     const states = new Set(this.store.listStates().map((state) => state.id));
     const persistent = (name: string): boolean => configured.includes(name) ||
       states.has(`agents/${name}/context`) || states.has(`conversations/${name}/context`);
+    // Earlier releases kept a prose mode for every ephemeral agent that ran in
+    // disabled mode (maybePrimeProseMode), and each write here stores them all.
+    const primed = (data as Record<string, unknown>).proseRoutingPrimed;
+    if (isPlainRecord(primed)) {
+      const kept = Object.entries(primed).filter(([name, mode]) => mode !== 'disabled' || persistent(name));
+      if (kept.length < Object.keys(primed).length) {
+        this.store.setStateJson(FRAMEWORK_STATE_ID, { ...data, proseRoutingPrimed: Object.fromEntries(kept) });
+      }
+    }
     this.usageTracker = new UsageTracker({
       emitTrace: (e: UsageUpdatedEvent) => this.emitTrace({ ...e }),
       restored: usage as PersistedUsageState,
@@ -28476,6 +28485,9 @@ export class AgentFramework {
       // never explicit needs no entry and no primer — and skipping the write
       // keeps framework/state from growing a record per agent (scaling gate).
       if (mode === 'locus' && stored === undefined) return;
+      // Nor does an ephemeral agent in disabled mode, which has no primer:
+      // each runs under a new name, so its entry would only stay.
+      if (mode === 'disabled' && stored === undefined && this.ephemeralAgents.has(agent)) return;
       if (mode === 'locus') delete primed[agent.name];
       else primed[agent.name] = mode;
       state.proseRoutingPrimed = primed;
