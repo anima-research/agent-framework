@@ -1737,6 +1737,8 @@ interface TurnRouting {
   silent?: true;
   liveSpeech?: true;
   speechRouting?: number;
+  /** A post of the turn's plain speech didn't land, so its skip_reply answers nothing. */
+  postFailed?: true;
   /**
    * Explicit mode: the turn's latest envelope was `>>skip_reply`, so it
    * ended on a deliberate skip and autoContinue leaves it paused. (Hybrid
@@ -20632,11 +20634,13 @@ export class AgentFramework {
           } else if (shouldEndTurn) {
             // A skip_reply that ended the turn answers what it had read in the
             // turn's channel. A legacy-mode mark isn't noted: a due clock row
-            // moved to the store's head would cover what the model never saw.
+            // moved to the store's head would cover what the model never saw. Nor
+            // is a turn whose own answer failed to post, or is still on its way:
+            // a failed post wakes nobody, so the message's wake has to stay.
             const declinedIn = this.turnRouting.get(agent.name);
             const declinedAt = declinedIn?.locus ?? declinedIn?.triggerChannel;
             const declinedThrough = agent.getAnsweredWatermark();
-            if (declinedAt && coversByOrdinal(declinedThrough)
+            if (declinedAt && !declinedIn?.postFailed && !declinedIn?.speechRouting && coversByOrdinal(declinedThrough)
               && currentState.toolResults.some((tc) => bareToolName(tc.name) === 'skip_reply' && tc.result.endTurn)) {
               agent.noteDeclined(destinationKey(declinedAt), declinedThrough);
             }
@@ -25390,12 +25394,15 @@ export class AgentFramework {
     });
   }
 
-  /** Record a successful plain-prose delivery for this turn's receipt. */
+  /** Record a plain-prose delivery for this turn's receipt, or that it didn't land. */
   private recordProseDelivery(
     routing: TurnRouting,
     outcome: { delivered: boolean; serverId: string; channelId: string } | null | undefined,
   ): void {
-    if (!outcome?.delivered) return;
+    if (!outcome?.delivered) {
+      routing.postFailed = true;
+      return;
+    }
     routing.deliveries.push({ serverId: outcome.serverId, channelId: outcome.channelId });
   }
 

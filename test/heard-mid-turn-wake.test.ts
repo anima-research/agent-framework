@@ -464,6 +464,40 @@ describe('a wake for a write heard mid-turn', () => {
     await framework.stop();
   });
 
+  // The agent answered in plain text, so the skip_reply after it declines nothing if that answer never landed.
+  for (const when of ['before', 'after'] as const) {
+    it(`a message the turn heard and answered keeps its wake when the post fails ${when} a skip_reply ends the turn`, async () => {
+      const streams = scheduleTurns(membrane, [
+        heardThen(
+          createMockResponse([text('on it'), call('c2', 'hold--wait')], 'tool_use'),
+          createMockResponse([call('k1', 'skip_reply', {})], 'tool_use'),
+        ),
+        [createMockResponse([text('now, about room')])],
+      ]);
+      const framework = await createFramework();
+      let ended!: () => void;
+      const turnEnded = new Promise<void>((resolve) => { ended = resolve; });
+      framework.onTrace((event) => { if (event.type === 'inference:turn_ended') ended(); });
+      const speech: Parameters<typeof stubChannelRegistry>[2] = {
+        holdSpeech: async (t) => {
+          if (t === 'on it' && when === 'after') await turnEnded;
+          speech!.speech = t === 'on it' ? 'undelivered' : 'delivered';
+        },
+      };
+      const posted = stubChannelRegistry(framework, ROOM, speech);
+      module.during = () => framework.pushEvent(channelMessage(ROOM, 'm-mid', 'also this'));
+
+      framework.pushEvent(go());
+      await framework.runUntilIdle();
+
+      assert.ok(heardIn(streams[0]).includes('also this'), 'the turn heard the message at its tool boundary');
+      assert.equal(membrane.calls.length, 2, 'its wake started the turn: nobody had been answered');
+      assert.deepEqual(drops, []);
+      assert.deepEqual(posted, [['checking', ROOM], ['now, about room', ROOM]]);
+      await framework.stop();
+    });
+  }
+
   // A due clock row moved to the store's head would put a legacy-mode mark past what the model saw (R1-4).
   it('a skip_reply whose answered mark is a legacy-mode one answers nothing: the wake stays', async () => {
     scheduleTurns(membrane, [
