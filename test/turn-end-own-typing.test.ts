@@ -26,6 +26,7 @@ type Internals = {
   turnRouting: Map<string, { typing?: ChannelRef }>;
   openLogical: Map<string, unknown>;
   recordTurnCheckpoint(agentName: string): unknown;
+  budgetWaitEnded(agent: unknown, trigger: unknown): boolean;
   noticeHeadMoves(agent: unknown): void;
 };
 
@@ -384,16 +385,18 @@ test("a continuation the inference policy drops ends its turn, which stops its o
 test("a handed-on turn whose continuation's start throws before its request is built stops its own channel, and the turn ends", async (t) => {
   const w = await world(t);
   w.framework.channels!.startTyping(bGeneral);
-  const record = w.i.recordTurnCheckpoint.bind(w.i);
-  let checkpoints = 0;
-  w.i.recordTurnCheckpoint = (name: string) => {
-    if (++checkpoints === 2) throw new Error('zz checkpoint write failed');
-    return record(name);
+  // The continuation records no checkpoint (#1013), so its start fails at the
+  // budget wait's end, a step each start takes before the turn's routing.
+  const budgetWaitEnded = w.i.budgetWaitEnded.bind(w.i);
+  let starts = 0;
+  w.i.budgetWaitEnded = (agent, trigger) => {
+    if (++starts === 2) throw new Error('zz start failed');
+    return budgetWaitEnded(agent, trigger);
   };
   w.membrane.next('scout', restarts());
   w.wake('scout', aGeneral);
   await until('the restart', () => w.traces.some((e) => e.type === 'inference:stream_restarted'));
-  await until('the turn to end', () => checkpoints >= 2 && w.turnEnded('scout'));
+  await until('the turn to end', () => starts >= 2 && w.turnEnded('scout'));
   await afterTeardown();
   assert.equal(w.stopsAt(aGeneral), 1, w.typing.join(', '));
   assert.equal(w.stopsAt(bGeneral), 0, w.typing.join(', '));
