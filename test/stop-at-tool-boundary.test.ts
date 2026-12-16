@@ -24,6 +24,7 @@ import {
   type ProviderAdapter,
   type ProviderRequest,
   type ProviderResponse,
+  type StreamEvent,
   type YieldingStream,
   type YieldingStreamOptions,
 } from '@animalabs/membrane';
@@ -441,12 +442,30 @@ class SendAndHangModule extends OversizedResultModule {
   }
 }
 
+/** The stream as XML tool mode gives it: no `roundContent`, so the round's words wait for the turn's end to be posted. */
+function inXmlMode(mock: MockMembrane, roundPreamble: string): void {
+  const native = mock.streamYielding.bind(mock);
+  mock.streamYielding = (request) => {
+    const stream = native(request);
+    const events = stream[Symbol.asyncIterator].bind(stream);
+    stream[Symbol.asyncIterator] = async function* () {
+      for await (const event of { [Symbol.asyncIterator]: events }) {
+        yield event.type !== 'tool-calls' ? event
+          : { ...event, context: { ...event.context, roundContent: undefined, roundPreamble } } as unknown as StreamEvent;
+      }
+    };
+    return stream;
+  };
+}
+
 describe("a host stopped while a round's tools run", () => {
-  it("shows the agent, after the restart, the call that finished and the one whose outcome is unknown", async () => {
+  /** Stops a host while `hang` runs beside a finished `send`, and returns the next request after a restart on its store. */
+  async function requestAfterRestart(xmlWords?: string): Promise<NormalizedRequest> {
     const tempDir = mkdtempSync(join(tmpdir(), 'stop-mid-round-'));
     const start = async (message: string, response: ContentBlock[]): Promise<{ framework: AgentFramework; mock: MockMembrane }> => {
       const mock = new MockMembrane();
       mock.pushResponse(createMockResponse(response, response.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn'));
+      if (xmlWords) inXmlMode(mock, xmlWords);
       const framework = await AgentFramework.create({
         storePath: join(tempDir, 'store'),
         membrane: mock.asMembrane(),
@@ -470,15 +489,25 @@ describe("a host stopped while a round's tools run", () => {
 
       const after = await start('did you send it?', [{ type: 'text', text: 'I did.' }]);
       await waitFor('the next request', () => after.mock.calls.length > 0);
-      const results = after.mock.calls[0].messages.flatMap((m) => m.content).filter((b) => b.type === 'tool_result');
-      assert.deepEqual(results.map((b) => [b.toolUseId, b.content]), [
-        ['call_send', 'sent'],
-        ['call_hang', 'This call was stopped before its result came back, so whether it took effect is unknown. Check before making it again.'],
-      ]);
       await within('stop() to finish', after.framework.stop());
+      return after.mock.calls[0];
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  }
+
+  it("shows the agent, after the restart, the call that finished and the one whose outcome is unknown", async () => {
+    const results = (await requestAfterRestart()).messages.flatMap((m) => m.content).filter((b) => b.type === 'tool_result');
+    assert.deepEqual(results.map((b) => [b.toolUseId, b.content]), [
+      ['call_send', 'sent'],
+      ['call_hang', 'This call was stopped before its result came back, so whether it took effect is unknown. Check before making it again.'],
+    ]);
+  });
+
+  it('says that the words beside the calls were not posted, in XML tool mode', async () => {
+    const request = JSON.stringify((await requestAfterRestart('Sending it now.')).messages);
+    assert.match(request, /Sending it now\./);
+    assert.match(request, /Nothing you wrote before your tool calls .* was posted/);
   });
 });
 

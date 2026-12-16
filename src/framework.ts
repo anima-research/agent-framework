@@ -12931,8 +12931,21 @@ export class AgentFramework {
     const metadata = this.silentTurnRowMetadata(agent.name);
     this.pendingAssistantBlocks.delete(agent.name);
     agent.addAssistantResponse(round, metadata);
+    const turn = this.roundTurns.get(round);
+    if (turn) this.markUnpostedSpeech(round, turn);
     agent.toolResultGuard.storeResults(results, results, answered, metadata, share.keptCap);
     agent.toolResultGuard.settleTurnEnded();
+  }
+
+  /** Mark the turn of a stored round whose words were never posted (XML or fallback mode), for nameUnpostedSpeech. */
+  private markUnpostedSpeech(round: ContentBlock[], turn: TurnRouting): void {
+    if (this.pendingRoundSent.get(round) !== null || turn.privateEnd || turn.silent
+      || !round.some((b) => b.type === 'text' && b.text?.trim())) return;
+    // A private round's words aren't speech left unposted, but the
+    // notice covers the turn's rounds, so it names them as private
+    // when another round's words were left unposted (#640 R2-1).
+    if (this.privateRoundBlocks.has(round)) turn.privateSpeechKept = true;
+    else turn.unpostedSpeech = true;
   }
 
   /**
@@ -20295,14 +20308,7 @@ export class AgentFramework {
             flushedTurn.roundsRan = true;
             if (flushedTurn.unflushedRounds) flushedTurn.unflushedRounds--;
             this.endStatedWaitRun(agent.name);
-          }
-          if (flushedTurn && replySent === null && !flushedTurn.privateEnd && !flushedTurn.silent
-            && pendingBlocks!.some((b) => b.type === 'text' && (b as { text?: string }).text?.trim())) {
-            // A private round's words aren't speech left unposted, but the
-            // notice covers the turn's rounds, so it names them as private
-            // when another round's words were left unposted (#640 R2-1).
-            if (this.privateRoundBlocks.has(pendingBlocks!)) flushedTurn.privateSpeechKept = true;
-            else flushedTurn.unpostedSpeech = true;
+            this.markUnpostedSpeech(pendingBlocks!, flushedTurn);
           }
           const membraneResults = currentState.toolResults.map(tc =>
             this.toMembraneToolResult(tc.id, tc.result, maxChars, spilled.get(tc.id), tc.name)
