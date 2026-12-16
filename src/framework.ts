@@ -5012,6 +5012,10 @@ export class AgentFramework {
   /** N consecutive failed inferences ⇒ the agent is treated as hard-down and
    *  escalated loudly to stderr. */
   private readonly inferenceFailureEscalationThreshold = 3;
+  /** An agent's latest failures in a row of one kind, and the pause its wakes
+   *  wait out after several (noteInferenceExhausted). In memory only, as it's
+   *  the framework's guess and not the provider's word: a restart ends it. */
+  private equalFailures: Map<string, { kind: string; count: number; pause?: ProviderWait }> = new Map();
   /** Per-(agent,kind) timestamp of the last ops webhook post. Throttles
    *  opsAlert() so a persistent failure re-posts once per cooldown window
    *  instead of on every occurrence. */
@@ -8760,6 +8764,11 @@ export class AgentFramework {
     // names every model, the same as omitting it, everywhere below.
     if (model === EVERY_MODEL) model = undefined;
     const released = this.providerWaits?.release(agentName, model, by) ?? [];
+    const pause = this.equalFailures?.get(agentName)?.pause;
+    if (pause && pause.until! > Date.now() && (model === undefined || model === pause.model)) {
+      this.equalFailures.delete(agentName);
+      released.push({ wait: pause, release: 'in-process override' });
+    }
     const run = this.statedWaitRuns?.get(agentName);
     if (run && released.some(({ wait }) => wait.model === run.model)) run.heldUntil = Math.min(run.heldUntil, Date.now());
     for (const { wait, release } of released) {
@@ -13813,8 +13822,15 @@ export class AgentFramework {
     this.releaseAgentRuntime(agent, this.channelOfHome(record.homeChannel), undefined, record.lifetime.kind === 'persistent');
   }
 
+  /** A start a person asks for waits out no pause after equal failures, and the count begins again. */
+  private endFailurePause(agentName: string): void {
+    this.equalFailures?.delete(agentName);
+    if (this.providerAccelerationCooldowns?.get(agentName)?.waitModel !== undefined) this.releaseProviderAccelerationCooldown(agentName);
+  }
+
   private forgetFailureAccounting(name: string): void {
     this.consecutiveInferenceFailures.delete(name);
+    this.equalFailures.delete(name);
     this.exhaustionRewinds.delete(name);
     this.refusalStreak.delete(name);
     this.refusalRewinds.delete(name);
@@ -15973,6 +15989,7 @@ export class AgentFramework {
     const agentStatus = this.hasTurn(name) && agent.state.status === 'idle'
       ? 'idle+turn-alive'
       : agent.state.status;
+    this.endFailurePause(name);
     this.pendingRequests.push({
       agentName: name,
       reason: requestedBy ? `admin-nudge (${requestedBy})` : 'admin-nudge',
@@ -16276,6 +16293,7 @@ export class AgentFramework {
         channelId: params.channelId ?? '',
       });
       this.refusalRewinds.set(agentName, 0);
+      this.endFailurePause(agentName);
       const answered = this.answeredTurns.get(agent);
       this.pendingRequests.push(this.rewindRetry(agentName, 'unstick', answered, answered ?? this.turnRouting.get(agentName)));
       console.error(
@@ -23757,7 +23775,8 @@ export class AgentFramework {
       // recorded before a restart, holds the turn until it passes. An
       // ephemeral run records nothing, its name being single-use, so no wait,
       // known or unreadable, binds it (as at the last boundary).
-      const providerWait = this.providerWaits?.active(agentName, agent.model);
+      const pause = this.equalFailures?.get(agentName)?.pause;
+      const providerWait = this.providerWaits?.active(agentName, agent.model) ?? (pause?.model === agent.model ? pause : undefined);
       if (providerWait && !this.ephemeralRuns.has(agentName) && this.holdForProviderWait(agent, providerWait, requests)) continue;
 
       // Skip if agent is busy (inferring, streaming, or waiting for tools) —
@@ -37239,6 +37258,7 @@ export class AgentFramework {
       const name = event.agentName as string | undefined;
       if (name && this.consecutiveInferenceFailures.get(name)) {
         this.consecutiveInferenceFailures.set(name, 0);
+        this.equalFailures?.delete(name);
       }
       if (name && this.exhaustionRewinds.get(name)) {
         this.exhaustionRewinds.set(name, 0);
@@ -37779,6 +37799,11 @@ export class AgentFramework {
       excerpt === wholeReason ? {} : { reasonChars: wholeReason.length };
     const streak = (this.consecutiveInferenceFailures.get(agentName) ?? 0) + 1;
     this.consecutiveInferenceFailures.set(agentName, streak);
+    const kind = `${errorType} ${httpStatus} ${providerErrorCode}`;
+    const last = this.equalFailures?.get(agentName);
+    const equal: { kind: string; count: number; pause?: ProviderWait } = { kind, count: last?.kind === kind ? last.count + 1 : 1 };
+    // Only for an agent whose wakes can be held: a subagent would leave its entry behind.
+    if (this.registry?.ownsProviderScheduling(agentName)) this.equalFailures?.set(agentName, equal);
     // A failed turn between two refused ones ends the run of refused turns
     // (noteRefusedTurn). Optional, as forcedRewind is below: tests call this
     // on a framework they assembled field by field.
@@ -37932,6 +37957,20 @@ export class AgentFramework {
       void retryable;
       if (agent && shedMayHelp(errorType, httpStatus)) {
         this.quarantinePoisonedHistory(agent, wholeReason, carried);
+      } else if (agent && retryable === false && errorType !== 'context_length' && errorType !== 'safety'
+        && equal.count >= this.inferenceFailureEscalationThreshold) {
+        // (5) The same final refusal again and again (a spent balance, a
+        // revoked token): each wake would send one more request into it. So
+        // the wakes are held as in a stated wait and start one turn once it's
+        // over; it doubles at each further failure. Not for a context_length,
+        // which compression can cure at any moment, nor for a safety refusal,
+        // which the next message may not meet.
+        const pauseMs = Math.min(PROVIDER_ACCELERATION_MAX_COOLDOWN_MS,
+          Math.max(1_000, this.providerAccelerationDefaultCooldownMs) * 2 ** (equal.count - this.inferenceFailureEscalationThreshold));
+        const now = Date.now();
+        equal.pause = { agent: agentName, model: agent.model, until: now + pauseMs, setAt: now,
+          reason: `${equal.count} equal failures in a row, the last: ${safeSlice(withoutControls(reason), 0, 300)}` };
+        console.error(`[provider-wait] agent=${agentName} model=${agent.model} holds its next wakes for ${pauseMs}ms after ${equal.count} equal failures in a row`);
       }
     }
   }
