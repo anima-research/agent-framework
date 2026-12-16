@@ -1466,6 +1466,11 @@ function waitAlertsOnItsOwn(wait: ProviderWait): boolean {
   return wait.until === null || wait.until - wait.setAt > PROVIDER_WAIT_ALERT_MS;
 }
 
+/** The refusal of a call to a model a provider wait holds (refuseHeldProviderModel): no call was made, so nothing failed. */
+function isProviderDeferral(error: unknown): error is Error {
+  return error instanceof Error && (error as { providerAdmission?: unknown }).providerAdmission === 'deferred';
+}
+
 function isTransientFailure(error: Error): boolean {
   if (!isMembraneError(error) || error.retryable !== true) return false;
   if (isDeadlineExpiry(error)) return false;
@@ -4784,6 +4789,8 @@ export class AgentFramework {
    *  it was alerted, until its maintenance goes without one
    *  (reportMaintenanceFailure). */
   private maintenanceFailureReported = new Map<string, { text: string; at: number }>();
+  /** Each agent whose memory work met a provider wait: since when, and when that ended (reportMaintenanceWait). */
+  private maintenanceWaits = new Map<string, { since: number; endedAt?: number }>();
   /** Run records whose failure repeated one already reported, and whose report was suppressed. */
   private maintenanceRepeats = new WeakSet<ContextMaintenanceAgentRun>();
   private readonly withdrawnPlacements = new WeakSet<WritePlacement>();
@@ -7541,6 +7548,7 @@ export class AgentFramework {
     return this.membraneAdmitting((run, model) => this.withAuxiliaryAdmission(agentName, run, model));
   }
   private managerCallLanded(agentName: string): void {
+    this.endMaintenanceWait(agentName);
     const hold = this.budgetHolds?.get(agentName);
     if (!hold) return;
     hold.managerCalls++;
@@ -8432,7 +8440,8 @@ export class AgentFramework {
         } else if (record) {
           record.ticks = ticks;
           record.finishedAt = Date.now();
-          this.reportMaintenanceFailure(agentName, record, err instanceof Error ? String(err.message) : failureDescription(err));
+          if (isProviderDeferral(err)) this.reportMaintenanceWait(agentName, record, err);
+          else this.reportMaintenanceFailure(agentName, record, err instanceof Error ? String(err.message) : failureDescription(err));
         } else {
           console.error(`${tag} drain kick failed for ${agentName} after ${ticks} ticks: ${describeFailureWithFrames(err)}`);
         }
@@ -8919,8 +8928,8 @@ export class AgentFramework {
         console.error(`[tool-result-guard] agent=${name} storage retry failed during maintenance:`, error);
       }
     }
-    for (const name of this.maintenanceFailureReported.keys()) {
-      if (!this.agents.has(name)) this.maintenanceFailureReported.delete(name);
+    for (const reported of [this.maintenanceFailureReported, this.maintenanceWaits]) {
+      for (const name of reported.keys()) if (!this.agents.has(name)) reported.delete(name);
     }
     type Queued = { agent: Agent; record: ContextMaintenanceAgentRun }
       & ({ failed: true } | { failed: false; cm: ContextManager });
@@ -8961,6 +8970,7 @@ export class AgentFramework {
       }
       if ('ready' in state && state.ready) {
         this.maintenanceFailureReported.delete(agent.name);
+        this.endMaintenanceWait(agent.name);
         return [];
       }
       const progress = this.contextProgress(cm);
@@ -9015,6 +9025,8 @@ export class AgentFramework {
           if (error instanceof MaintenanceWithdrawnError) {
             withdrawn = true;
             console.error(`[context-maintenance] agent=${agent.name} stopped: ${error.message}`);
+          } else if (isProviderDeferral(error)) {
+            this.reportMaintenanceWait(agent.name, record, error);
           } else {
             this.reportMaintenanceFailure(
               agent.name,
@@ -9102,6 +9114,39 @@ export class AgentFramework {
         },
       },
     );
+  }
+
+  /**
+   * An agent's memory work met a provider wait: no call was made, so it isn't
+   * a failure. It's alerted when it starts and when it ends
+   * (endMaintenanceWait), and not in between: each renewal of the wait has its
+   * own times and words, and passes that make no call come between refusals,
+   * so neither tells a new wait from the same one. Nor does a failure end it:
+   * whoever heard of the wait hears of its end. A wait met within
+   * opsAlert's cooldown of the last one's end is alerted only if it's still
+   * met once that has passed, so short waits that come and go stay quiet.
+   */
+  private reportMaintenanceWait(agentName: string, record: ContextMaintenanceAgentRun, refusal: Error): void {
+    record.error = boundFailureText(refusal.message);
+    const wait = this.maintenanceWaits.get(agentName);
+    const now = Date.now();
+    if (wait && (wait.endedAt === undefined || now - wait.endedAt < this.opsAlertCooldownMs)) {
+      this.maintenanceRepeats.add(record);
+      return;
+    }
+    this.maintenanceWaits.set(agentName, { since: now });
+    console.error(`[context-maintenance] agent=${agentName} waits for the provider:`, record.error);
+    this.opsAlert('context-maintenance-held', agentName, `memory work waits, nothing failed: ${refusal.message}`);
+  }
+
+  /** The agent's memory work got a call through, or has none left: a wait it had met is over. */
+  private endMaintenanceWait(agentName: string): void {
+    const wait = this.maintenanceWaits?.get(agentName);
+    if (!wait || wait.endedAt !== undefined) return;
+    wait.endedAt = Date.now();
+    const words = `memory work no longer waits for the provider, after ${describeWait(wait.endedAt - wait.since)}`;
+    console.error(`[context-maintenance] agent=${agentName} ${words}`);
+    this.opsAlert('context-maintenance-held-clear', agentName, words);
   }
 
   /**
@@ -37439,7 +37484,8 @@ export class AgentFramework {
   /**
    * Ops alert — the one escalation path for "a human should hear about this":
    * (1) durable failures.log record (unless the caller already wrote one, or
-   *     the alert keeps none, as a budget hold's open and clear don't),
+   *     the alert keeps none, as a budget hold's open and clear don't, or it
+   *     repeats a downed server's: serverDownAlerts),
    * (2) an `ops:alert` trace so authorized observers get it on the wire,
    * (3) if CONNECTOME_OPS_WEBHOOK is set, a Discord post throttled to one per
    *     (agent, kind) per cooldown window — a persistent failure re-posts
@@ -37582,6 +37628,28 @@ export class AgentFramework {
         unplaced: unplaced.length,
         reasons: [...new Set(unexpected.map((drop) => drop.entry.reason))],
       } });
+  }
+
+  /**
+   * A downed server's alerts. Every one is an ops:alert trace, but
+   * failures.log gets the first, each change of error, one per cooldown while
+   * the outage lasts, one that no attempt will follow, and the server's
+   * return: a record for every attempt would bury the file's others.
+   */
+  private serverDownAlerts(serverId: string, what: string) {
+    let last: { error: string; at: number } | undefined;
+    return {
+      down: (error: string, attempt: number, permanent: boolean): void => {
+        const now = Date.now();
+        const repeat = !permanent && last?.error === error && now - last.at < this.opsAlertCooldownMs;
+        if (!repeat) last = { error, at: now };
+        this.opsAlert('mcpl-down', serverId, `${what} unreachable (attempt ${attempt}): ${error}`, { skipLog: repeat });
+      },
+      back: (attempt: number): void => {
+        if (last) this.logFailure({ agent: serverId, kind: 'mcpl-down-clear', reason: `${what} reconnected (attempt ${attempt})` });
+        last = undefined;
+      },
+    };
   }
 
   private opsAlert(
@@ -40963,6 +41031,7 @@ export class AgentFramework {
    */
   private wireMcplEvents(connection: McplServerConnection, config: McplServerConfig): void {
     const recorded = serverTextRedactor(config);
+    const alerts = this.serverDownAlerts(connection.id, 'MCPL server');
     type Responder = InboundResponder;
 
     // Every inbound handler, request or notification, is contained
@@ -41251,6 +41320,7 @@ export class AgentFramework {
           serverId: connection.id,
           attempts: info?.attempts ?? 0,
         });
+        alerts.back(info?.attempts ?? 0);
         // Mirror the module:removed emitted on 'close' so module-lifecycle
         // consumers see the server come back, not just vanish.
         this.emitTrace({ type: 'module:added', moduleName: `mcpl:${connection.id}` });
@@ -41290,14 +41360,10 @@ export class AgentFramework {
       // Throttled per (serverId, kind), so a long outage re-posts every
       // ~15 min.
       if (params.permanent || params.attempt >= 5) {
-        this.opsAlert(
-          'mcpl-down',
-          connection.id,
-          // The failure, redacted, and not the server's stderr
-          // (params.stderrTail): the webhook posts outside the process, and a
-          // server's stderr is its own text.
-          `MCPL server unreachable (attempt ${params.attempt}): ${recorded(params.error)}`,
-        );
+        // The failure, redacted, and not the server's stderr
+        // (params.stderrTail): the webhook posts outside the process, and a
+        // server's stderr is its own text.
+        alerts.down(recorded(params.error), params.attempt, params.permanent === true);
       }
       // Halted for good: its tools leave the agents' list, since it won't
       // serve again on its own.
@@ -41434,6 +41500,7 @@ export class AgentFramework {
    */
   private wireModernEvents(connection: ModernMcpConnection, config: McplServerConfig): void {
     const recorded = serverTextRedactor(config);
+    const alerts = this.serverDownAlerts(connection.id, 'MCP server');
     connection.on('stderr', (params: { line: string }) => {
       this.emitTrace({ type: 'mcpl:server-stderr', serverId: connection.id, line: recorded(params.line) });
     });
@@ -41442,6 +41509,7 @@ export class AgentFramework {
     });
     connection.on('reconnect', (info?: { attempts?: number }) => {
       this.emitTrace({ type: 'mcpl:server-reconnected', serverId: connection.id, attempts: info?.attempts ?? 0 });
+      alerts.back(info?.attempts ?? 0);
       this.emitTrace({ type: 'module:added', moduleName: `mcpl:${connection.id}` });
       this.handleToolsListChanged(connection.id);
     });
@@ -41459,7 +41527,7 @@ export class AgentFramework {
       // server's tools leave the agents' list: it won't serve again on its
       // own.
       if (params.permanent || params.attempt >= 5) {
-        this.opsAlert('mcpl-down', connection.id, `MCP server unreachable (attempt ${params.attempt}): ${recorded(params.error)}`);
+        alerts.down(recorded(params.error), params.attempt, params.permanent === true);
       }
       if (params.permanent) this.handleToolsListChanged(connection.id);
     };

@@ -1114,7 +1114,9 @@ export type TraceEvent =
        *  A kind ending in `-clear` ends the alert of the kind before it:
        *  'context-refusal-clear' is raised when a budget hold whose wait
        *  raised 'context-refusal' ends with its turn stopped or removed, so
-       *  the waiting start doesn't run. */
+       *  the waiting start doesn't run, and 'context-maintenance-held-clear'
+       *  when an agent's memory work is past the provider wait that raised
+       *  'context-maintenance-held'. */
       kind: string;
       /** Agent name, or a server/component id for non-agent alerts (e.g. mcpl-down). */
       agentName: string;
@@ -1122,7 +1124,8 @@ export type TraceEvent =
       message: string;
       /** Kind-specific structured payload (mirrors the failures.log record,
        *  where the alert writes one: a budget hold's 'context-refusal' and its
-       *  clear write none), bounded field by field as that record is. */
+       *  clear write none, nor does a downed server's repeat), bounded field
+       *  by field as that record is. */
       data?: Record<string, unknown>;
     })
 
