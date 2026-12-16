@@ -4,9 +4,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
-import { openTransport } from '../src/mcpl/transport.js';
+import { openTransport, type TransportCloseInfo } from '../src/mcpl/transport.js';
 import { serverConfigProblems } from '../src/mcpl/protocol-family.js';
-import type { McplConnectionCloseInfo } from '../src/mcpl/transport.js';
 import type { McplServerConfig } from '../src/mcpl/types.js';
 
 const ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -57,12 +56,12 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function withLink(
   onPing: Parameters<typeof rawWsServer>[0],
   keepalive: McplServerConfig['keepalive'],
-  body: (closed: () => McplConnectionCloseInfo | undefined) => Promise<void>,
+  body: (closed: () => TransportCloseInfo | undefined) => Promise<void>,
 ): Promise<void> {
   const server = await rawWsServer(onPing);
   const transport = await openTransport({ id: 'editor', url: server.url, keepalive });
-  let info: McplConnectionCloseInfo | undefined;
-  transport.once('close', (i: McplConnectionCloseInfo) => { info = i; });
+  let info: TransportCloseInfo | undefined;
+  transport.once('close', (i: TransportCloseInfo) => { info = i; });
   try {
     await body(() => info);
   } finally {
@@ -71,7 +70,7 @@ async function withLink(
   }
 }
 
-const closing = async (closed: () => McplConnectionCloseInfo | undefined) => {
+const closing = async (closed: () => TransportCloseInfo | undefined) => {
   for (let i = 0; i < 40 && closed() === undefined; i++) await sleep(50);
   return closed();
 };
