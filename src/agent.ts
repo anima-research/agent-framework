@@ -570,12 +570,9 @@ export class Agent {
     this.contextManager = contextManager;
     this.membrane = membrane;
     this.compressionSystemPrompt = config.compressionSystemPrompt === true;
-    if (config.compressionSystemPrompt === true && !this.compressorPrompt.replaceSystemPrompt) {
-      console.warn(`[agent] ${this.name}: compressionSystemPrompt does nothing: its context manager has no replaceSystemPrompt (a context-manager release after 0.30)`);
-    }
     // For compressions before the first request. A derived manager starts with its parent's prompt, which false takes off.
     if (typeof config.compressionSystemPrompt === 'boolean') {
-      this.compressorPrompt.replaceSystemPrompt?.(config.compressionSystemPrompt ? this.systemPrompt : undefined);
+      this.serveCompressor(config.compressionSystemPrompt ? this.systemPrompt : undefined);
     }
     const hot = this.getHotContextSettings();
     this.configuredTailTokens = hot?.tailTokens;
@@ -1923,6 +1920,9 @@ export class Agent {
     injections?: ContextInjection[],
     opts?: { kvUnifiedImmutablePrefixHash?: string; dryRun?: boolean } & BindingCompileOptions,
   ): Promise<CompileResult> {
+    if (this.compressionSystemPrompt && !opts?.dryRun) {
+      this.serveCompressor(this.buildSystemPrompt((injections ?? []).filter((i) => i.position === 'system').flatMap((i) => i.content)));
+    }
     // A dry run is a compile that will never be sent. The context manager
     // persists no fold resolutions for it and queues none of the compression
     // or merge work its fold plan calls for, and, with the thinking binding
@@ -2039,11 +2039,9 @@ export class Agent {
     // been retried; one whose store still fails is compiled as the bare
     // notice.
     let unguardedResults: ReturnType<Agent['buildToolResultMessages']> | undefined;
-    const prospectiveSystemInjections = (injections ?? [])
+    const binding = this.bindingCompileOptions(tools, (injections ?? [])
       .filter((injection) => injection.position === 'system')
-      .flatMap((injection) => injection.content);
-    const binding = this.bindingCompileOptions(tools, prospectiveSystemInjections);
-    this.serveCompressionSystemPrompt(prospectiveSystemInjections);
+      .flatMap((injection) => injection.content));
     const assemble = async (): Promise<NormalizedRequest> => {
       const compiled = await this.toolResultGuard.afterAnnotations(
         () => this.compileWithInjections(budget, injections, binding.thinkingBinding ? binding : undefined));
@@ -2224,8 +2222,6 @@ export class Agent {
         })
       : undefined;
     const binding = this.bindingCompileOptions(availableTools, prospectiveSystemInjections);
-    // A preview's injections are hypothetical: they don't reach the compressor.
-    if (!options.dryRun) this.serveCompressionSystemPrompt(prospectiveSystemInjections);
     const compiledResult = await this.compileWithInjections(
       budget,
       injections,
@@ -2833,14 +2829,11 @@ export class Agent {
     this.ownRowSink?.(ids);
   }
 
-  /** The context manager's hook for its compressor's system prompt; older context-manager versions don't have it. */
-  private get compressorPrompt(): { replaceSystemPrompt?: (text: string | undefined) => void } {
-    return this.contextManager as unknown as { replaceSystemPrompt?: (text: string | undefined) => void };
-  }
-
-  /** Serve the compressor the prompt a request with these injections carries (AgentConfig.compressionSystemPrompt). */
-  private serveCompressionSystemPrompt(systemInjections: ContentBlock[]): void {
-    if (this.compressionSystemPrompt) this.compressorPrompt.replaceSystemPrompt?.(this.buildSystemPrompt(systemInjections));
+  /** Serve the compressor this system prompt. A context-manager without `replaceSystemPrompt` can take one but not clear it. */
+  private serveCompressor(prompt: string | undefined): void {
+    const manager = this.contextManager as ContextManager & { replaceSystemPrompt?: ContextManager['setSystemPrompt'] };
+    if (manager.replaceSystemPrompt) manager.replaceSystemPrompt(prompt);
+    else manager.setSystemPrompt(prompt);
   }
 
   /**

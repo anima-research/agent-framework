@@ -1,22 +1,26 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Agent } from '../src/agent.js';
 import type { AgentConfig } from '../src/types/agent.js';
-import type { ContextManager } from '@animalabs/context-manager';
-import type { Membrane } from '@animalabs/membrane';
+import { AutobiographicalStrategy, ContextManager } from '@animalabs/context-manager';
+import type { Membrane, NormalizedRequest } from '@animalabs/membrane';
+import { createMockResponse } from './helpers/mock-membrane.js';
 
 type Injection = { position: string; content: Array<{ type: 'text'; text: string }> };
 
 /** A manager whose compile renders the system injections it is given, and
  *  that records each prompt served to its compressor. */
-function manager(withReplace = true) {
+function manager() {
   const served: Array<string | undefined> = [];
   const cm = {
     compile: async (_budget: unknown, injections?: Injection[]) => ({
       messages: [],
       systemInjections: (injections ?? []).filter((i) => i.position === 'system').flatMap((i) => i.content),
     }),
-    ...(withReplace ? { replaceSystemPrompt: (text: string | undefined) => { served.push(text); } } : {}),
+    replaceSystemPrompt: (text: string | undefined) => { served.push(text); },
   };
   return { cm: cm as unknown as ContextManager, served };
 }
@@ -44,7 +48,8 @@ describe('compressionSystemPrompt', () => {
     const { cm, served } = manager();
     const wren = agent(cm, { compressionSystemPrompt: true });
     assert.deepEqual(served, ['You are Wren.']);
-    const request = await wren.buildActivationRequest([], [system('Today is Monday.') as never]);
+    const forTheWindow = { ...system('Seen in the window.'), position: 'beforeUser' };
+    const request = await wren.buildActivationRequest([], [system('Today is Monday.') as never, forTheWindow as never]);
     assert.equal(served.at(-1), 'You are Wren.\nToday is Monday.');
     assert.equal(request.system, served.at(-1));
   });
@@ -60,13 +65,27 @@ describe('compressionSystemPrompt', () => {
     assert.equal(served.at(-1), 'You are Wren.');
   });
 
-  it('with a manager that has no replaceSystemPrompt, does nothing but warn', async (t) => {
-    const warned: string[] = [];
-    t.mock.method(console, 'warn', (...args: unknown[]) => { warned.push(args.map(String).join(' ')); });
-    const { cm } = manager(false);
-    const wren = agent(cm, { compressionSystemPrompt: true });
-    await wren.buildActivationRequest([], [system('Today is Monday.') as never]);
-    assert.equal(warned.length, 1);
-    assert.match(warned[0], /wren: compressionSystemPrompt does nothing: its context manager has no replaceSystemPrompt/);
+  it("the installed context-manager's compression carries the latest request's prompt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'compression-system-prompt-'));
+    const sent: NormalizedRequest[] = [];
+    const membrane = { complete: async (request: NormalizedRequest) => {
+      sent.push(request);
+      return createMockResponse([{ type: 'text', text: 'They talked.' }]);
+    } } as unknown as Membrane;
+    const cm = await ContextManager.open({
+      path: join(dir, 'store.chronicle'), membrane,
+      strategy: new AutobiographicalStrategy({ compressionModel: 'mock', targetChunkTokens: 80, headWindowTokens: 0, recentWindowTokens: 0 }),
+    });
+    try {
+      await agent(cm, { compressionSystemPrompt: true }).buildActivationRequest([], [system('Today is Monday.') as never]);
+      for (let i = 0; i < 12; i++) cm.addMessage(i % 2 ? 'wren' : 'user', [{ type: 'text', text: `Turn ${i} of a long talk. `.repeat(12) }]);
+      await cm.compile();
+      while (!cm.isReady()) await cm.tick();
+      assert.ok(sent.length > 0, 'something was compressed');
+      assert.deepEqual([...new Set(sent.map((request) => request.system))], ['You are Wren.\nToday is Monday.']);
+    } finally {
+      await cm.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
