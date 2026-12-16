@@ -58,7 +58,7 @@ afterEach(() => {
 const answer = () => createMockResponse([{ type: 'text', text: 'continued' }]);
 const refused = () => ({
   ...createMockResponse([{ type: 'text', text: 'discard-this-partial-output' }], 'refusal'),
-  raw: { request: {}, response: { stop_details: { category: 'test-category' } } },
+  raw: { request: { model: 'as-sent' }, response: { stop_details: { category: 'test-category' } } },
 }) as NormalizedResponse;
 const calls = (...ids: string[]) => createMockResponse(ids.map((id) => ({
   type: 'tool_use', id, name: 'test--read', input: {},
@@ -1517,8 +1517,8 @@ test("an abandoned guarded round with no usage sample counts and notes its respo
     const withheld = h.framework.queryInferenceLogs({ agentName: 'assistant' }).entries.map((e) => e.entry)
       .find((e) => e.stopReason === 'refusal');
     assert.deepEqual(withheld?.tokenUsage, { input: 10, output: 5 }, "the withheld stream's entry carries the response's usage");
-    assert.deepEqual((withheld?.response as NormalizedResponse).raw, { response: refused().raw.response },
-      'its response leaves out the request membrane returns beside the reply');
+    assert.deepEqual(withheld?.request, refused().raw.request, 'its request is the one the provider refused');
+    assert.deepEqual((withheld?.response as NormalizedResponse).raw, { response: refused().raw.response }, 'and its response leaves it out');
   } finally { await h.framework.stop(); }
 });
 

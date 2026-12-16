@@ -546,8 +546,8 @@ interface InferenceLogEntry {
   timestamp: number;
   agentName: string;
   requestId: string;
-  request: NormalizedRequest;   // or blobId if large
-  response: NormalizedResponse; // or blobId if large
+  request: unknown;   // the last request sent, else the compiled one; blobId if large
+  response: unknown;  // the provider's reply; blobId if large
   durationMs: number;
   tokenUsage: { input: number, output: number };
 }
