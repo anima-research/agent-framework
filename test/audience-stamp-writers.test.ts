@@ -440,6 +440,7 @@ const OWN_ROW_WRITERS: Record<string, { count: number; when: 'turn' | 'end' | 'u
   'framework.ts AgentFramework.announceLocusIfChanged': { count: 1, when: 'turn', what: "a start's routing notice" },
   'framework.ts AgentFramework.maybePrimeProseMode': { count: 1, when: 'turn', what: "a start's prose-mode primer" },
   'framework.ts AgentFramework.noticeUnnoticedDrafts': { count: 1, when: 'turn', what: "a start's drafts notice" },
+  'framework.ts AgentFramework.tellOfStoppedTurn': { count: 1, when: 'turn', what: "a start's line that a stop cut the last turn off" },
   'framework.ts AgentFramework.noticeHeadMoves': { count: 1, when: 'turn', what: "a start's workspace head-move notice" },
   'framework.ts AgentFramework.writeAutoContinueNotice': { count: 1, when: 'turn', what: "a continuation's [continue] row, at its start" },
   'framework.ts AgentFramework.placeBatchLine': { count: 1, when: 'turn', what: "a batched wake's line, at its start" },
