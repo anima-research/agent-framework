@@ -16625,28 +16625,24 @@ export class AgentFramework {
 
   /**
    * A page of an append log, newest first, each entry with its index in the
-   * log. Without `keep` it reads only the newest offset + limit entries. A
-   * filtered page's total counts every match, so it reads the whole log.
+   * log. Without `keep` it reads only the log's tail. A filtered page's total
+   * counts every match, so it reads the whole log.
    */
   private pageLog<E, S>(
     stateId: string,
     query: { limit?: number; offset?: number } | undefined,
     summarize: (entry: E) => S,
-    keep: ((entry: E, summary: S) => boolean) | null,
+    keep?: (entry: E, summary: S) => boolean,
   ): { entries: Array<{ sequence: number; entry: E; summary: S }>; total: number; hasMore: boolean } {
     const offset = query?.offset ?? 0;
     const end = offset + (query?.limit ?? 50);
-    let total = keep ? 0 : this.store.getStateLen(stateId) ?? 0;
-    const read: unknown = keep
+    const length = this.store.getStateLen(stateId) ?? 0;
+    const read: E[] = (keep
       ? this.store.getStateJson(stateId)
-      : JSON.parse(this.store.getStateTail(stateId, Math.max(0, Math.min(total, Math.ceil(end))))?.toString('utf8') ?? '[]');
-    const data = Array.isArray(read) ? (read as E[]) : [];
-    const first = keep ? 0 : total - data.length;
-    let rows = data.map((entry, i) => ({ sequence: first + i, entry, summary: summarize(entry) }));
-    if (keep) {
-      rows = rows.filter((row) => keep(row.entry, row.summary));
-      total = rows.length;
-    }
+      : JSON.parse(this.store.getStateTail(stateId, Math.min(length, end))?.toString() ?? '[]')) ?? [];
+    let rows = read.map((entry, i) => ({ sequence: length - read.length + i, entry, summary: summarize(entry) }));
+    if (keep) rows = rows.filter((row) => keep(row.entry, row.summary));
+    const total = keep ? rows.length : length;
     return { entries: rows.reverse().slice(offset, end), total, hasMore: end < total };
   }
 
@@ -16669,7 +16665,7 @@ export class AgentFramework {
       // The pattern searches the summary only, not blob content.
       ? (entry, summary) => (!agentName || entry.agentName === agentName) && (!errorsOnly || !entry.success)
         && (!pattern || pattern.test(JSON.stringify(summary)))
-      : null);
+      : undefined);
   }
 
   /**
@@ -16747,7 +16743,7 @@ export class AgentFramework {
         && (!moduleName || (!summary.responsesIsBlob
           && (entry.responses as ModuleProcessResponse[]).some((r) => r.moduleName === moduleName)))
         && (!pattern || pattern.test(JSON.stringify(summary)))
-      : null);
+      : undefined);
   }
 
   /**

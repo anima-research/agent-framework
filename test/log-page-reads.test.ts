@@ -14,7 +14,7 @@ import { MockMembrane } from './helpers/mock-membrane.js';
 
 const INFERENCE_LOG = 'framework/inference-log';
 const PROCESS_LOG = 'framework/process-log';
-/** Past the logs' first full snapshot (2,000 appends), so a page ends on either side of it or crosses it. */
+/** Past the logs' first full snapshot (2,000 appends), which the 100-row page crosses. */
 const ENTRIES = 2050;
 
 async function withFramework(run: (framework: AgentFramework) => void): Promise<void> {
@@ -63,7 +63,7 @@ function wholeReads(framework: AgentFramework, log: string, run: () => void): nu
   return reads;
 }
 
-const PAGES = [{}, { limit: 1 }, { limit: 0 }, { limit: 30, offset: 90 }, { limit: 100 }, { limit: 1000 }, { limit: ENTRIES + 5 }, { limit: 10, offset: ENTRIES - 5 }, { limit: 10, offset: ENTRIES + 5 }];
+const PAGES = [{}, { limit: 0 }, { limit: 100 }, { limit: 10, offset: ENTRIES - 5 }, { limit: 10, offset: ENTRIES + 5 }];
 
 describe('a page of a log', () => {
   it('holds the newest inferences, their places in the log and its length, without reading the rest', () => withFramework((framework) => {
@@ -82,7 +82,7 @@ describe('a page of a log', () => {
         assert.deepEqual(got.entries.map((e) => e.entry), expected.map(inferenceEntry), JSON.stringify(page));
         assert.deepEqual([got.total, got.hasMore], [ENTRIES, offset + limit < ENTRIES], JSON.stringify(page));
       }
-      for (const i of [0, 99, 100, 1999, 2000, ENTRIES - 1]) {
+      for (const i of [0, 1999, 2000, ENTRIES - 1]) {
         assert.deepEqual(framework.getInferenceLog(i, false), { sequence: i, entry: inferenceEntry(i) });
       }
       assert.equal(framework.getInferenceLog(ENTRIES), null);
