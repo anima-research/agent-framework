@@ -464,6 +464,27 @@ describe('a wake for a write heard mid-turn', () => {
     await framework.stop();
   });
 
+  // A due clock row moved to the store's head would put a legacy-mode mark past what the model saw (R1-4).
+  it('a skip_reply whose answered mark is a legacy-mode one answers nothing: the wake stays', async () => {
+    scheduleTurns(membrane, [
+      heardThen(createMockResponse([call('k1', 'skip_reply', {})], 'tool_use')),
+      [createMockResponse([text('now, about room')])],
+    ]);
+    const framework = await createFramework();
+    stubChannelRegistry(framework, ROOM);
+    const agent = framework.getAgent('assistant')!;
+    const answered = agent.getAnsweredWatermark.bind(agent);
+    agent.getAnsweredWatermark = () => { const mark = answered(); return mark && legacyMarkFrom(mark, 0); };
+    module.during = () => framework.pushEvent({ ...channelMessage(ROOM, 'm-mid', 'a word in room'), tags: undefined } as unknown as ProcessEvent);
+
+    framework.pushEvent(go());
+    await framework.runUntilIdle();
+
+    assert.equal(membrane.calls.length, 2, 'its wake started the turn');
+    assert.deepEqual(drops, []);
+    await framework.stop();
+  });
+
   // Declining the turn's own conversation answers nothing heard elsewhere (R1-1).
   for (const [how, ending] of [
     ['ends with skip_reply', [call('k1', 'skip_reply', {})]],
