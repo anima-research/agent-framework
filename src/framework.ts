@@ -20138,15 +20138,18 @@ export class AgentFramework {
       try {
         await this.handleProcessEvent(event);
       } catch (error) {
-        // A stream still waiting for its round's results, which won't come
-        // now, holds the agent's turn: end it, as a failure.
-        const state = event.type === 'tool-result' ? this.agents.get(event.agentName)?.state : undefined;
-        if (state?.status === 'ready' && state.stream?.isWaitingForTools) {
-          this.lostResults.add(state.stream);
-          state.stream.cancel();
+        if (inbound && error instanceof StoreDiskFullError) {
+          this.keepForDisk(event, error, waited !== undefined);
+        } else {
+          // A stream still waiting for its round's results, which won't come
+          // now, holds the agent's turn: end it, as a failure.
+          const state = event.type === 'tool-result' ? this.agents.get(event.agentName)?.state : undefined;
+          if (state?.status === 'ready' && state.stream?.isWaitingForTools) {
+            this.lostResults.add(state.stream);
+            state.stream.cancel();
+          }
+          throw error;
         }
-        if (!inbound || !(error instanceof StoreDiskFullError)) throw error;
-        this.keepForDisk(event, error, waited !== undefined);
       } finally {
         if (waited && this.waitingForDisk.length === 0) this.tellDiskHasRoom();
       }
