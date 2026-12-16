@@ -1454,7 +1454,8 @@ export class Agent {
    * draft resend, or a send tool whose channel the framework records), on
    * the branch it was taken on. A wake that carries a channel, unless it's
    * marked ambient (InferenceRequest.ambient), keeps its turn unless the
-   * agent spoke there after reading the row the wake is for. It
+   * agent spoke there after reading the row the wake is for, or ended a turn
+   * that would have spoken there by skip_reply (declinedThrough). It
    * lives as long as this Agent: an agent made again starts it empty, and
    * such a wake then stays.
    */
@@ -1481,16 +1482,34 @@ export class Agent {
     return !!noted && covers(noted, cm, row) === 'covered';
   }
 
+  /** Per destination key, the answered watermark of the newest turn there that
+   *  the agent ended with skip_reply; read like publishedThrough. */
+  private declinedThrough = new Map<string, ReadMark>();
+
+  /** A turn whose speech went to `destination` ended by skip_reply, having read through `readThrough`. */
+  noteDeclined(destination: string, readThrough: ReadMark | null): void {
+    if (!readThrough) return;
+    const noted = this.declinedThrough.get(destination);
+    if (noted && markAtOrAfter(noted, readThrough) === true) return;
+    this.declinedThrough.set(destination, readThrough);
+  }
+
+  /** Whether a turn whose speech went to `destination` ended by skip_reply having read `row`. */
+  declinedAfterReading(destination: string, row: MarkedRow, cm: MarkCm): boolean {
+    const noted = this.declinedThrough.get(destination);
+    return !!noted && covers(noted, cm, row) === 'covered';
+  }
+
   /**
    * Every read mark this agent holds: its consumed, shown and answered
-   * watermarks and the mark noted for each destination it published into,
-   * each mark once (two of them are often the one mark). A redo on the
+   * watermarks and the mark noted for each destination it published into
+   * or declined in (skip_reply), each mark once (two of them are often the one mark). A redo on the
    * window (AgentFramework.redo) reads which of them covered the rows it
    * puts back, and gives those marks again (replaceReadMarks).
    */
   heldReadMarks(): ReadMark[] {
     const held = new Set<ReadMark>();
-    for (const mark of [this.consumedWatermark, this.shownWatermark, this.answeredWatermark, ...this.publishedThrough.values()]) {
+    for (const mark of [this.consumedWatermark, this.shownWatermark, this.answeredWatermark, ...this.publishedThrough.values(), ...this.declinedThrough.values()]) {
       if (mark) held.add(mark);
     }
     return [...held];
@@ -1513,9 +1532,11 @@ export class Agent {
     }
     this.shownWatermark = swap(this.shownWatermark);
     this.answeredWatermark = swap(this.answeredWatermark);
-    for (const [destination, mark] of this.publishedThrough) {
-      const next = replacements.get(mark);
-      if (next) this.publishedThrough.set(destination, next);
+    for (const marks of [this.publishedThrough, this.declinedThrough]) {
+      for (const [destination, mark] of marks) {
+        const next = replacements.get(mark);
+        if (next) marks.set(destination, next);
+      }
     }
   }
 

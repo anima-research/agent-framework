@@ -757,7 +757,9 @@ export interface InferenceRequest {
    *  request's consumed watermark covers it, in the agent's window once its
    *  context presents rows) and, for a wake that carries a channel and isn't
    *  marked `ambient`, the agent has since published into that channel
-   *  having read it, or once the row is not on its store's current branch,
+   *  having read it, or ended a turn whose speech went to that channel by
+   *  calling `skip_reply` having read it, or once the row is not on its
+   *  store's current branch,
    *  the wake starts no turn. A row stored and not yet presented to the
    *  agent keeps its wake. */
   readsRow?: string;
