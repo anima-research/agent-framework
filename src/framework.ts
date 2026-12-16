@@ -5832,7 +5832,7 @@ export class AgentFramework {
         routerGenerations = (store.getStateJson(CONVERSATION_ROUTER_STATE_ID) as
           { generations?: Record<string, number> } | null)?.generations;
       } catch (error) {
-        throw new Error(
+        throw new FrameworkStartRefusal(
           `the conversation router's generation counters (${CONVERSATION_ROUTER_STATE_ID}) could not be read: ${thrownText(error)}`,
           { cause: error },
         );
@@ -10224,7 +10224,10 @@ export class AgentFramework {
       ? (guards as Record<string, unknown>)[agent.name]
       : undefined;
     if (enabled !== undefined && typeof enabled !== 'boolean') {
-      throw new Error(`Invalid persisted tool_result_guard for ${agent.name}: expected a boolean`);
+      throw new FrameworkStartRefusal(
+        `Invalid persisted tool_result_guard for ${agent.name}: expected a boolean. The framework doesn't start on it, ` +
+          `since the next guard change would store over it. It's unchanged, and starting again won't help until it's repaired.`,
+      );
     }
     agent.toolResultGuard.setOverride(enabled);
     const guard = agent.toolResultGuard;
@@ -12211,13 +12214,15 @@ export class AgentFramework {
       overrides.sameRoundThinkTextPolicy !== 'public' &&
       overrides.sameRoundThinkTextPolicy !== 'private'
     ) {
-      throw new Error(
-        `Invalid persisted sameRoundThinkTextPolicy for agent "${agentName}": ${JSON.stringify(overrides.sameRoundThinkTextPolicy)}`,
+      throw new FrameworkStartRefusal(
+        `Invalid persisted sameRoundThinkTextPolicy for agent "${agentName}": ${JSON.stringify(overrides.sameRoundThinkTextPolicy)}. ` +
+          `The framework doesn't start on it, since the next settings change would store over it. It's unchanged, and starting again won't help until it's repaired.`,
       );
     }
     if (overrides.sendSilencing !== undefined && typeof overrides.sendSilencing !== 'boolean') {
-      throw new Error(
-        `Invalid persisted sendSilencing for agent "${agentName}": ${JSON.stringify(overrides.sendSilencing)}`,
+      throw new FrameworkStartRefusal(
+        `Invalid persisted sendSilencing for agent "${agentName}": ${JSON.stringify(overrides.sendSilencing)}. ` +
+          `The framework doesn't start on it, since the next settings change would store over it. It's unchanged, and starting again won't help until it's repaired.`,
       );
     }
     if (
@@ -12225,8 +12230,9 @@ export class AgentFramework {
       overrides.sameRoundSkipReplyTextPolicy !== 'private' &&
       overrides.sameRoundSkipReplyTextPolicy !== 'ask'
     ) {
-      throw new Error(
-        `Invalid persisted sameRoundSkipReplyTextPolicy for agent "${agentName}": ${JSON.stringify(overrides.sameRoundSkipReplyTextPolicy)}`,
+      throw new FrameworkStartRefusal(
+        `Invalid persisted sameRoundSkipReplyTextPolicy for agent "${agentName}": ${JSON.stringify(overrides.sameRoundSkipReplyTextPolicy)}. ` +
+          `The framework doesn't start on it, since the next settings change would store over it. It's unchanged, and starting again won't help until it's repaired.`,
       );
     }
     return overrides;
@@ -14157,7 +14163,9 @@ export class AgentFramework {
         absent = snapshot === null;
       }
     } catch (error) {
-      throw refuse(snapshotFrom, "can't be read", error);
+      // The read's own error is in the sentence, as the other refusals carry it: without a stack it is the only
+      // place an operator sees why (an empty file, a directory, no permission) (#1109 R1-1 on the host).
+      throw refuse(snapshotFrom, `can't be read: ${thrownText(error)}`, error);
     }
     if (!absent && (snapshot === null || typeof snapshot !== 'object' || (snapshot as { version?: unknown }).version !== 1)) {
       const read = snapshot === null ? 'null' : `version ${JSON.stringify((snapshot as { version?: unknown }).version)}`;
@@ -14185,7 +14193,7 @@ export class AgentFramework {
         ended = tail ? JSON.parse(tail.toString('utf8')) : [];
       }
     } catch (error) {
-      throw refuse(endedFrom, "has an ended log that can't be read", error);
+      throw refuse(endedFrom, `has an ended log that can't be read: ${thrownText(error)}`, error);
     }
     if (!Array.isArray(ended)) throw refuse(endedFrom, 'has an ended log that reads as something other than a list of records');
     this.endedRecovery = (ended as AgentRecord[]).slice(-AGENT_REGISTRY_ENDED_RELOAD);

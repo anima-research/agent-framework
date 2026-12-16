@@ -935,7 +935,8 @@ test("an agent registry file that can't be read, or isn't a version-1 registry, 
   JsStore.openOrCreate({ path: storePath }).close();
   mkdirSync(join(storePath, 'recovery'), { recursive: true });
   writeFileSync(file, '');
-  await rejectsBuild(() => AgentFramework.create(config(storePath)), /^the agent registry \(.*dendrite-registry\.json\) can't be read\. The framework doesn't start without it/);
+  // The read's own error is in the sentence: without a stack it is the only place the operator sees why.
+  await rejectsBuild(() => AgentFramework.create(config(storePath)), /^the agent registry \(.*dendrite-registry\.json\) can't be read: [^.]*JSON[^.]*\. The framework doesn't start without it/);
   assert.equal(readFileSync(file, 'utf8'), '');
   writeFileSync(file, '[]');
   await rejectsBuild(() => AgentFramework.create(config(storePath)), /^the agent registry \(.*dendrite-registry\.json\) .*The framework doesn't start without it/);
