@@ -7,7 +7,7 @@ import { presentAuthor } from './author-presentation.js';
 import { constants as bufferConstants } from 'node:buffer';
 import { dirname, join } from 'node:path';
 import { EXPIRY_REASON, REFERENCE_LIMITS, claimedExpiry, classifyBlock, isReferenceExpired, referenceBlockForScript, referenceRegistry, sanitizeLabel, type RegistryJournal, type ResultClaims, type ScriptLine, type ServerAddress } from './mcpl/references.js';
-import { ReferenceFetcher, DEFAULT_FETCH_MAX_BYTES } from './mcpl/reference-fetcher.js';
+import { ReferenceFetcher, DEFAULT_FETCH_MAX_BYTES, settledBy } from './mcpl/reference-fetcher.js';
 import {
   appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync,
   writeFileSync,
@@ -38422,10 +38422,10 @@ export class AgentFramework {
         this.mcplStartupConnecting.delete(config.id);
       }
     };
-    const deadline = Date.now() + startupWaitMs;
+    const deadline = performance.now() + startupWaitMs;
     let waiting = true;
     // Tracked, so a stop() waits until a connect it ended has reaped its launch.
-    await AgentFramework.settledBy(deadline, Promise.all(serverConfigs.map((config) => this.trackOperatorOperation('mcpl:connect', async () => {
+    await settledBy(Promise.all(serverConfigs.map((config) => this.trackOperatorOperation('mcpl:connect', async () => {
       try {
         const connection = await connect(config);
         if (!waiting && connection) this.openLateStartupConnect(connection);
@@ -38434,7 +38434,7 @@ export class AgentFramework {
         const message = redactServerText(error instanceof Error ? error.message : String(error), config);
         if (!this.stopHasBegun()) this.opsAlert('mcpl-down', config.id, `MCPL server's startup connect failed after startup: ${message}`);
       }
-    }))));
+    }))), deadline);
     waiting = false;
     if (this.mcplStartupConnecting.size > 0) {
       console.error(`[mcpl] startup goes on without ${[...this.mcplStartupConnecting].map((id) => `"${id}"`).join(', ')}, still connecting after ${startupWaitMs} ms; each is opened when its connect is done`);
@@ -38451,19 +38451,7 @@ export class AgentFramework {
     }
 
     // Discover tools from all connected servers
-    await this.refreshMcplTools({ answerBy: Math.max(deadline, Date.now() + MCPL_LIST_WAIT_MS) });
-  }
-
-  /** Whether `work` settled by `deadline` (ms since the epoch), rethrowing a rejection that came by then. */
-  private static async settledBy(deadline: number, work: Promise<unknown>): Promise<boolean> {
-    if (deadline === Infinity) return work.then(() => true);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const out = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); });
-    try {
-      return await Promise.race([work.then(() => true as const), out]);
-    } finally {
-      clearTimeout(timer);
-    }
+    await this.refreshMcplTools({ answerBy: Math.max(deadline, performance.now() + MCPL_LIST_WAIT_MS) });
   }
 
   /** A server's tools/list answer. A bounded listing's request is kept until its answer is read or a
@@ -38479,20 +38467,19 @@ export class AgentFramework {
     (this.mcplAskedListings ??= new Map()).set(id, asked);
     const current = () => this.mcplAskedListings?.get(id) === asked;
     const forget = () => { if (current()) this.mcplAskedListings?.delete(id); };
-    let late = false;
-    answer.catch((error) => {
-      if (late && current() && !this.stopHasBegun()) {
+    if (await settledBy(answer.then(() => true, () => true), answerBy)) {
+      forget();
+      return answer;
+    }
+    answer.then(() => {
+      if (current() && !this.stopHasBegun()) this.handleToolsListChanged(id, { bounded: true });
+    }, (error) => {
+      if (current() && !this.stopHasBegun()) {
         const message = redactServerText(error instanceof Error ? error.message : String(error), this.mcplServerConfigs.get(id) ?? {});
         console.error(`[mcpl] server "${id}": its late tools/list failed, so its tools stay as they were: ${message}`);
       }
       forget();
     });
-    if (await AgentFramework.settledBy(answerBy, answer)) {
-      forget();
-      return answer;
-    }
-    late = true;
-    answer.then(() => { if (current() && !this.stopHasBegun()) this.handleToolsListChanged(id, { bounded: true }); }, () => { /* reported above */ });
     throw new Error('no answer yet; its tools are listed when it answers');
   }
 
@@ -42002,7 +41989,7 @@ export class AgentFramework {
     const oldToolNames = new Set(this.mcplTools.map(t => t.name));
     const recorded = this.everyServerRedactor();
 
-    this.refreshMcplTools(opts.bounded ? { answerBy: Date.now() + MCPL_LIST_WAIT_MS } : {})
+    this.refreshMcplTools(opts.bounded ? { answerBy: performance.now() + MCPL_LIST_WAIT_MS } : {})
       .then(() => {
         this.emitMcplToolDiff(oldToolNames, serverId);
       })
