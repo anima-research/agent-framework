@@ -9,8 +9,8 @@ import { dirname, join } from 'node:path';
 import { EXPIRY_REASON, REFERENCE_LIMITS, claimedExpiry, classifyBlock, isReferenceExpired, referenceBlockForScript, referenceRegistry, sanitizeLabel, type RegistryJournal, type ResultClaims, type ScriptLine, type ServerAddress } from './mcpl/references.js';
 import { ReferenceFetcher, DEFAULT_FETCH_MAX_BYTES } from './mcpl/reference-fetcher.js';
 import {
-  appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync,
-  writeFileSync,
+  appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statfsSync,
+  unlinkSync, writeFileSync,
 } from 'node:fs';
 import { JsStore } from '@animalabs/chronicle';
 import type { Membrane, ContentBlock, NormalizedRequest, NormalizedResponse, YieldingStream, DetailedUsage, ToolParameter, ToolResult as MembraneToolResult, ToolResultContentBlock, StreamEvent } from '@animalabs/membrane';
@@ -4509,6 +4509,20 @@ function refusesUntilReinitialized(error: unknown): boolean {
   return error instanceof Error && /^ContextManager\.(addMessage|editMessage|removeMessages?) requires successful strategy initialization\b/.test(error.message);
 }
 
+/** A write that a full disk refused: none of it is stored. */
+class StoreDiskFullError extends Error {}
+
+/** What a write that stored nothing is answered with: `error`, as a StoreDiskFullError where the disk was full. */
+function nothingStored(error: unknown): unknown {
+  return error instanceof Error && /No space left on device|ENOSPC/.test(error.message)
+    ? new StoreDiskFullError(error.message, { cause: error })
+    : error;
+}
+
+/** The free space at which a store that ran out of disk is written again. */
+const DISK_ROOM_BYTES = 10 * 1024 * 1024;
+const DISK_ROOM_CHECK_MS = 5_000;
+
 /**
  * What of a write is stored though context-manager's addMessage threw, as
  * the error it threw says (addMessage's three answers), with the throw
@@ -4743,6 +4757,10 @@ export class AgentFramework {
   private inferencePolicy: InferencePolicy;
   private errorPolicy: ErrorPolicy;
   private pendingRequests: InferenceRequest[] = [];
+  private storePath: string | undefined;
+  /** Inbound messages and events in arrival order, from the first one a full disk refused (waitForDisk). */
+  private readonly waitingForDisk: ProcessEvent[] = [];
+  private diskRoomTimer: ReturnType<typeof setInterval> | undefined;
   private readonly exhaustedTurns = new Map<string, { roundsRan: boolean; callsCutOff: boolean; liveSpeech: boolean; deliveries: ChannelRef[]; speechRouting: boolean }>();
   private readonly roundTurns = new WeakMap<ContentBlock[], TurnRouting>();
   private running = false;
@@ -6380,6 +6398,7 @@ export class AgentFramework {
     // The host's own toolsets (host-presentation.ts): the built-in "settings"
     // and each MCPL server's tab, per agent, kept beside the store.
     framework.hostPresentation = framework.makeHostPresentation(config.storePath);
+    framework.storePath = config.storePath;
 
     // Initialize MCPL subsystems if configured
     // Configuration has now declared its agents, host mode is restored and an
@@ -6974,6 +6993,11 @@ export class AgentFramework {
     await waitFor(this.maintenanceRunning() ? [{ label: 'maintenance', promise: this.settleMaintenancePass() }] : []);
 
     await waitFor(withLeftovers('loop', this.loopPromise ? [{ label: 'event loop', promise: this.loopPromise }] : []), 'loop');
+
+    clearInterval(this.diskRoomTimer);
+    if (this.waitingForDisk.length > 0) {
+      console.error(`[store] this stop loses the ${this.waitingForDisk.length} inbound message(s) that waited for the full disk`);
+    }
 
     // Once the waits above have settled, nothing drives an ephemeral run: no
     // turn starts after stop() begins, every stream it found was cancelled
@@ -20052,8 +20076,16 @@ export class AgentFramework {
     // Try to get next process event (with timeout to check running flag)
     const event = this.queue.tryPop();
 
-    if (event) {
-      await this.handleProcessEvent(event);
+    const inbound = event?.type === 'mcpl:channel-incoming' || event?.type === 'mcpl:push-event';
+    if (event && inbound && this.waitingForDisk.length > 0) {
+      this.waitingForDisk.push(event);
+    } else if (event) {
+      try {
+        await this.handleProcessEvent(event);
+      } catch (error) {
+        if (!inbound || !(error instanceof StoreDiskFullError)) throw error;
+        this.waitForDisk(event, error);
+      }
     }
 
     // Close idle conversation forks (no-op unless conversations configured)
@@ -20078,6 +20110,33 @@ export class AgentFramework {
       await new Promise((resolve) => setTimeout(resolve, 10));
     } else if (this.pendingRequests.length > 0 || this.activeStreams.size > 0 || (this.activeStartRetries?.size ?? 0) > 0) {
       await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  /**
+   * Keep an inbound event the full disk refused, and those that come after it,
+   * until the disk has room, then deliver them. Their servers were told they
+   * were accepted, so none sends them again.
+   */
+  private waitForDisk(event: ProcessEvent, error: StoreDiskFullError): void {
+    this.waitingForDisk.push(event);
+    console.error(`[store] the disk is full, so inbound messages wait in memory until it has room: ${error.message}`);
+    this.diskRoomTimer = setInterval(() => {
+      if (this.queue.isClosed || !this.diskHasRoom()) return;
+      clearInterval(this.diskRoomTimer);
+      console.error(`[store] the disk has room again: delivering the ${this.waitingForDisk.length} inbound message(s) that waited`);
+      for (const waiting of this.waitingForDisk.splice(0)) this.queue.push(waiting);
+    }, DISK_ROOM_CHECK_MS);
+    this.diskRoomTimer.unref?.();
+  }
+
+  /** Whether the store's disk has room again; true where that can't be read, so that a write finds out. */
+  private diskHasRoom(): boolean {
+    try {
+      const { bavail, bsize } = statfsSync(this.storePath!);
+      return bavail * bsize >= DISK_ROOM_BYTES;
+    } catch {
+      return true;
     }
   }
 
@@ -26255,7 +26314,7 @@ export class AgentFramework {
       } catch (error) {
         const thrown = landedThoughThrown(error, target.name);
         if (!thrown) {
-          if (!refusesUntilReinitialized(error)) throw error;
+          if (!refusesUntilReinitialized(error)) throw nothingStored(error);
           this.keepForRecovery(target.name, kept(), error);
           placeKept();
           return '' as MessageId;
@@ -35904,7 +35963,7 @@ export class AgentFramework {
           // write until a re-initialization succeeds, so this one waits for it
           // (above). An imported write stays queued for the next boot, as any
           // the importer can't store.
-          if (opts?.imported || !refusesUntilReinitialized(error)) throw error;
+          if (opts?.imported || !refusesUntilReinitialized(error)) throw nothingStored(error);
           this.keepForRecovery(agent.name, kept(), error);
           placeKept();
           return '' as MessageId;
