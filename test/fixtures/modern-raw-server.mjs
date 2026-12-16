@@ -24,6 +24,7 @@
 //   server-info-later    the second launch gives version 2, and later launches give no serverInfo
 //   server-info-text     the name holds a line break, and the version quotes $API_TOKEN
 //   hang-tools-list      tools/list is never answered
+//   slow-tools-list      tools/list is answered after a second
 // Tools: op (outputSchema {value: integer}, answers with a string: invalid
 // structured content), plain (text), separators (text holding U+2028 and
 // U+2029), err (a JSON-RPC error), touch (announces
@@ -51,6 +52,7 @@ if (flags.has('ignore-sigterm')) process.on('SIGTERM', () => note({ event: 'sigt
 
 const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
 const result = (id, body) => send({ jsonrpc: '2.0', id, result: { resultType: 'complete', ...body } });
+const listed = flags.has('slow-tools-list') ? (...args) => setTimeout(() => result(...args), 1_000) : result;
 const error = (id, code, message, data) => send({ jsonrpc: '2.0', id, error: { code, message, ...(data === undefined ? {} : { data }) } });
 const SUB = 'io.modelcontextprotocol/subscriptionId';
 
@@ -130,7 +132,7 @@ lines.on('line', (line) => {
     case 'tools/list':
       if (flags.has('hang-tools-list')) return;
       // 2026-07-28 list results carry cache hints.
-      return result(m.id, {
+      return listed(m.id, {
         ttlMs: 60000,
         cacheScope: 'private',
         tools: [

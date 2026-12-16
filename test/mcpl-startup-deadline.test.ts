@@ -134,12 +134,13 @@ test('a server, legacy or modern, that never answers its first tools/list holds 
   const framework = await create(t, [
     { id: 'mute', url: mute.url, reconnect: true },
     { id: 'mute-modern', command: process.execPath, args: [RAW_MODERN, 'hang-tools-list', join(dir, 'mute.jsonl')], protocol: 'modern' },
-    { id: 'quick-modern', command: process.execPath, args: [RAW_MODERN, '', join(dir, 'quick.jsonl')], protocol: 'modern' },
+    // Its answer takes a second, so it is in time only if it was asked along with the others.
+    { id: 'slow-modern', command: process.execPath, args: [RAW_MODERN, 'slow-tools-list', join(dir, 'slow.jsonl')], protocol: 'modern' },
     { id: 'quick', url: quick.url, reconnect: true },
   ], 2_000);
   // The listing gets a few seconds past the connects, never a server's own request timeout.
   assert.ok(Date.now() - began < 15_000, `create() waited ${Date.now() - began} ms`);
-  assert.deepEqual([...new Set(toolNames(framework).map((name) => name.split('--')[1]))].sort(), ['quick', 'quick-modern']);
+  assert.deepEqual([...new Set(toolNames(framework).map((name) => name.split('--')[1]))].sort(), ['quick', 'slow-modern']);
 });
 
 test('a server that answers its first tools/list late has its tools offered when it answers, beside one that never does', { timeout: 40_000 }, async (t) => {
