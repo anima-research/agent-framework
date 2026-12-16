@@ -387,9 +387,11 @@ export function defaultReaderFraming(ctx: ReaderFramingContext): ContentBlock[] 
   };
   for (const message of ctx.backlog) {
     if (inExternalBlock(message.metadata)) {
-      // As stored, so an image of it stays inside its block too.
-      flush();
-      appendAll(content, message.content);
+      // In its own order, so an image of it stays inside its block too.
+      for (const block of message.content) {
+        if (block.type === 'text') lines.push(block.text);
+        else { flush(); content.push(block); }
+      }
       continue;
     }
     const author = (message.metadata as { author?: { name?: string } } | undefined)?.author?.name ?? message.participant;

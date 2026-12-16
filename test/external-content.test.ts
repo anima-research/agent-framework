@@ -88,13 +88,21 @@ function assertHeldInBlock(framework: Awaited<ReturnType<typeof fixture>>['frame
   assert.match(framed, /^<<external src=/m);
 }
 
-test('a tune-out reader gets a marked message as stored, its image in its place inside the block', () => {
+test('a tune-out reader gets a marked message in its own order, its image inside the block, and each message on a line of its own', () => {
   const image = { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'aGk=' } } as ContentBlock;
-  const content = new ExternalContent({ sources: ['chat'] }).mark({ serverId: 'chat', where: '#general' }, [...T('look at'), image, ...T('and answer')]);
-  assert.equal(content.length, 5, 'premise: it is marked');
-  const backlog = [{ participant: 'user', content, metadata: { externalContent: true } }];
+  const marked = (body: ContentBlock[]) => marker().mark({ serverId: 'chat', where: '#general' }, body);
+  const [first, second] = [marked([...T('look at'), image, ...T('and answer')]), marked(T('two'))];
+  assert.equal(first.length, 5, 'premise: it is marked');
+  const backlog = [
+    ...[first, second].map((content) => ({ participant: 'user', content, metadata: { externalContent: true } })),
+    { participant: 'user', content: T('hello'), metadata: { author: { name: 'alice' } } },
+  ];
   const framed = defaultReaderFraming({ channelId: 'chat', epochId: 'epoch', trigger: 'wake', notice: '', voice: '', dispositions: null, backlog } as never);
-  assert.deepEqual(framed.slice(-5), content);
+  assert.deepEqual(framed.slice(1), [
+    ...T(`\n[Held in chat since your last look: 3 messages]\n${all(first.slice(0, 2))}`),
+    image,
+    ...T(`${all(first.slice(3))}\n${all(second)}\nalice: hello`),
+  ]);
 });
 
 test('through the framework: a push from a source is stored marked', async (t) => {
