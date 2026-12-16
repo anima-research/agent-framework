@@ -20086,10 +20086,11 @@ export class AgentFramework {
     } else if (event) {
       try {
         await this.handleProcessEvent(event);
-        if (waited && this.waitingForDisk.length === 0) this.tellDiskHasRoom();
       } catch (error) {
         if (!inbound || !(error instanceof StoreDiskFullError)) throw error;
         this.keepForDisk(event, error, waited !== undefined);
+      } finally {
+        if (waited && this.waitingForDisk.length === 0) this.tellDiskHasRoom();
       }
     }
 
@@ -20133,7 +20134,7 @@ export class AgentFramework {
   }
 
   private tellDiskHasRoom(): void {
-    const message = 'the disk has room again, and the inbound messages that waited for it are delivered';
+    const message = 'the disk has room again, and no inbound message waits for it any more';
     console.error(`[store] ${message}`);
     this.opsAlert('store-disk-full-clear', 'framework', message, { skipLog: true });
   }
