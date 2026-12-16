@@ -6313,6 +6313,7 @@ export class AgentFramework {
         timeZone: framework.timeZone,
         ...(opts.defaults ? { defaults: opts.defaults } : {}),
         ...(opts.importFrom ? { importFrom: opts.importFrom } : {}),
+        ...(opts.tickInput ? { tickInput: opts.tickInput } : {}),
         deliver: (wake) => framework.deliverHeartbeat(wake),
       });
     }
