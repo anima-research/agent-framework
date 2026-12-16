@@ -646,6 +646,44 @@ state's size, after a write that failed, after a branch move, at a clean
 stop, and at a start that finds changes since. Audit lines are
 `mcpl:coalescing` trace events.
 
+#### External content marking
+
+`FrameworkConfig.externalContent` marks what the MCPL servers a host names
+bring in as outside content, so the model can tell text a third party wrote
+from its host's and operator's own lines. Off when absent.
+
+```ts
+externalContent: {
+  sources: ['discord', 'mail'],           // channel messages, pushes, backscroll, injections
+  toolServers: ['discord', 'browser'],    // tool results (discord's fetch_history, a browser's page)
+  hostLinePattern: /\[host\b|operator:/i, // body lines that open like this get a leading \
+  exempt: (m) => m.tags?.includes('operator') ?? false, // passes unmarked
+}
+```
+
+Each body from a source is stored as:
+
+```
+<<external src="discord:#general" from="eve(1234)" n="7f3a9c1e">>
+eve: ...body...
+<</external n="7f3a9c1e">>
+```
+
+The nonce is fresh per message (an injection's is a hash of its body, so an
+unchanged one stays unchanged), and the attributes come from what the server
+reports about the message, not from its text. Inside the block `<<external` /
+`<</external` lose their `<<`. The wake gate, the coalescer and the body digest
+read the body as the server sent it. A server id that names no server marks
+nothing.
+
+This is marking, not a sandbox. A body so long that it is stored in several
+rows has the opening marker in the first of them and the closing one in the
+last, so once the first row is compressed into a summary, the rest stands with
+no opening marker. A marker with an invisible character inside it is left as
+it is; its nonce still can't match the block's. The result of a call that
+an operator makes for an agent (`puppetToolCall`) or that a module makes isn't
+marked.
+
 #### Tool presence and toolsets (RFC-014)
 
 Every MCPL server is offered `experimental.mcpl.toolHints` unless its
