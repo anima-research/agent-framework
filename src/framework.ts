@@ -3250,13 +3250,17 @@ const MAINTENANCE_TICKS_PER_PASS = 8;
  *  together, and then on awareness drains still running, such as its
  *  startup's delivery. */
 const FAILED_CREATE_TEARDOWN_TIMEOUT_MS = 30_000;
-/** How long a bounded tools/list (FrameworkConfig.mcplStartupWaitMs) waits for the servers' answers. */
+/** FrameworkConfig.mcplStartupWaitMs unless it is set. A shorter wait leaves more healthy servers'
+ *  tools out of the first request, and each set of tools that comes later has the prompt cached anew. */
+const MCPL_STARTUP_WAIT_MS = 10_000;
+/** How long a bounded tools/list waits for the servers' answers. */
 const MCPL_LIST_WAIT_MS = 5_000;
 
-/** FrameworkConfig.mcplStartupWaitMs as a wait in ms: unset, Infinity or a
- *  value no timer can wait for means every server is waited for. */
+/** FrameworkConfig.mcplStartupWaitMs as a wait in ms; Infinity, or a value no
+ *  timer can wait for, means every server is waited for. */
 function mcplStartupWait(value: unknown): number {
-  if (value === undefined || value === null || value === Infinity) return Infinity;
+  if (value === undefined || value === null) return MCPL_STARTUP_WAIT_MS;
+  if (value === Infinity) return Infinity;
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     throw new Error('FrameworkConfig.mcplStartupWaitMs must be a number of milliseconds, 0 or more, or Infinity');
   }
@@ -38045,7 +38049,7 @@ export class AgentFramework {
   private async initializeMcpl(
     serverConfigs: McplServerConfig[],
     inferenceRouting?: import('./mcpl/types.js').InferenceRoutingPolicy,
-    startupWaitMs = Infinity,
+    startupWaitMs = MCPL_STARTUP_WAIT_MS,
   ): Promise<void> {
     // First, before anything is built: a coalescing state or checkpoint trees
     // that can't be taken refuse here and leave the subsystem as it was, so a
@@ -38419,24 +38423,20 @@ export class AgentFramework {
       }
     };
     const deadline = Date.now() + startupWaitMs;
-    if (startupWaitMs === Infinity) {
-      for (const config of serverConfigs) await connect(config);
-    } else {
-      let waiting = true;
-      await AgentFramework.settledBy(deadline, Promise.all(serverConfigs.map(async (config) => {
-        try {
-          const connection = await connect(config);
-          if (!waiting && connection) this.openLateStartupConnect(connection);
-        } catch (error) {
-          if (waiting) throw error;
-          const message = redactServerText(error instanceof Error ? error.message : String(error), config);
-          if (!this.stopHasBegun()) this.opsAlert('mcpl-down', config.id, `MCPL server's startup connect failed after startup: ${message}`);
-        }
-      })));
-      waiting = false;
-      if (this.mcplStartupConnecting.size > 0) {
-        console.error(`[mcpl] startup goes on without ${[...this.mcplStartupConnecting].map((id) => `"${id}"`).join(', ')}, still connecting after ${startupWaitMs} ms; each is opened when its connect is done`);
+    let waiting = true;
+    await AgentFramework.settledBy(deadline, Promise.all(serverConfigs.map(async (config) => {
+      try {
+        const connection = await connect(config);
+        if (!waiting && connection) this.openLateStartupConnect(connection);
+      } catch (error) {
+        if (waiting) throw error;
+        const message = redactServerText(error instanceof Error ? error.message : String(error), config);
+        if (!this.stopHasBegun()) this.opsAlert('mcpl-down', config.id, `MCPL server's startup connect failed after startup: ${message}`);
       }
+    })));
+    waiting = false;
+    if (this.mcplStartupConnecting.size > 0) {
+      console.error(`[mcpl] startup goes on without ${[...this.mcplStartupConnecting].map((id) => `"${id}"`).join(', ')}, still connecting after ${startupWaitMs} ms; each is opened when its connect is done`);
     }
 
     // Every startup connection is staged with its grant established: open
@@ -38450,11 +38450,12 @@ export class AgentFramework {
     }
 
     // Discover tools from all connected servers
-    await this.refreshMcplTools(startupWaitMs === Infinity ? {} : { answerBy: Math.max(deadline, Date.now() + MCPL_LIST_WAIT_MS) });
+    await this.refreshMcplTools({ answerBy: Math.max(deadline, Date.now() + MCPL_LIST_WAIT_MS) });
   }
 
   /** Whether `work` settled by `deadline` (ms since the epoch), rethrowing a rejection that came by then. */
   private static async settledBy(deadline: number, work: Promise<unknown>): Promise<boolean> {
+    if (deadline === Infinity) return work.then(() => true);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const out = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); });
     try {

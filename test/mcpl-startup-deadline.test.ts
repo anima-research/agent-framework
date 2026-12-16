@@ -107,8 +107,18 @@ test('a startup connect still under way at the deadline goes on in the backgroun
   assert.ok(framework.listMcplServers().every((entry) => entry.connected && !entry.connecting), JSON.stringify(framework.listMcplServers()));
 });
 
-test('by default, and with Infinity or a wait no timer can hold, create() waits for every startup connect, in order', { timeout: 60_000 }, async (t) => {
-  for (const wait of [undefined, Infinity, 2 ** 31]) {
+test('with no setting, a server that never answers its handshake holds create() up for ten seconds, not its own timeout', { timeout: 60_000 }, async (t) => {
+  const dead = await server(t, { initializeDelayMs: Infinity });
+  const quick = await server(t);
+  const began = Date.now();
+  const framework = await create(t, [{ id: 'dead', url: dead.url, reconnect: true }, { id: 'quick', url: quick.url, reconnect: true }], undefined);
+  const waited = Date.now() - began;
+  assert.ok(waited >= 9_900 && waited < 20_000, `create() waited ${waited} ms`);
+  assert.deepEqual(toolNames(framework), ['mcpl--quick--ping']);
+});
+
+test('with Infinity, or a wait no timer can hold, create() waits for every startup connect', { timeout: 60_000 }, async (t) => {
+  for (const wait of [Infinity, 2 ** 31]) {
     const slow = await server(t, { initializeDelayMs: 1_000 });
     const quick = await server(t);
     const began = Date.now();
