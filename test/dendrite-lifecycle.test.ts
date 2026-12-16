@@ -867,6 +867,24 @@ describe('Dendrite restart', () => {
     assert.equal(textsIn(third, 'mira').filter((m) => m.metadata.kind === 'agent-lifecycle').length, 1);
   });
 
+  for (const end of ['stop', 'crash'] as const) {
+    it(`a job whose caller stopped waiting is reported once after a ${end}, as one started in the background is`, async () => {
+      const gates1 = new GateModule();
+      const first = await process(gates1);
+      first.start();
+      await blockedJob(first, gates1, 'moved', workerSpec('moved', { spawnedBy: 'mira', resultTo: { to: 'mira', as: 'tool-result' } }));
+      first.returnResultAsMessage('moved');
+      assert.deepEqual(first.getAgentRecord('moved')?.relationships.resultTo, { to: 'mira', as: 'message' });
+      if (end === 'stop') await first.stop();
+
+      for (let boot = 0; boot < 2; boot++) {
+        const notices = textsIn(await process(new GateModule()), 'mira').filter((m) => m.metadata.kind === 'agent-lifecycle');
+        assert.equal(notices.length, 1);
+        assert.match(notices[0]!.text, /the host restarted while "moved" was still working for you/);
+      }
+    });
+  }
+
   it("a job a restart interrupted is ended in a trace that names its spawner", async () => {
     const gates1 = new GateModule();
     const first = await process(gates1);

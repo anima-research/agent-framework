@@ -117,7 +117,8 @@ export interface ResultRoute {
    * - `'message'`: an attributed message in the recipient's context, in the
    *   child's own name, plus a wake.
    * - `'tool-result'`: returned to the caller that is awaiting the run; the
-   *   registry records the route but the caller delivers.
+   *   registry records the route but the caller delivers. A caller that stops
+   *   waiting while the run goes on says so (`returnResultAsMessage`).
    */
   as: 'message' | 'tool-result';
 }

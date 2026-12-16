@@ -13552,6 +13552,17 @@ export class AgentFramework {
     return { mailId: mail.id, delivered: this.attemptMailDelivery(mail), to: route.to };
   }
 
+  /**
+   * Say that the caller awaiting this run no longer waits, while the run goes
+   * on (a host that moves it to the background). Its result then returns by
+   * `deliverAgentResult`, as a message, and a restart that cuts the run off
+   * tells its recipient. Changes nothing for a run that has ended or whose
+   * result returns as a message already.
+   */
+  returnResultAsMessage(name: string): void {
+    this.registry.returnResultAsMessage(name);
+  }
+
   /** Communications not yet handed to their recipient, and why. */
   listHeldMail(filter: { to?: string; from?: string } = {}): HeldMail[] {
     return structuredClone(this.registry.listMail(filter));
