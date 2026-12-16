@@ -7205,10 +7205,12 @@ export class AgentFramework {
     }
     return gate;
   }
+  /** A turn holds compression back only for an agent whose calls go one at a
+   *  time: held through every long turn, compression never catches up. */
   private providerGateBlocked(agentName: string): boolean {
     const gate = this.providerGates.get(agentName);
-    return (gate?.primaryDepth ?? 0) > 0 || (gate?.primaryPending ?? false) ||
-      this.cooldownBlocksAuxiliary(agentName);
+    const turnHolds = (gate?.primaryDepth ?? 0) > 0 && this.agents.get(agentName)?.primaryWaitsForAuxiliary === true;
+    return turnHolds || (gate?.primaryPending ?? false) || this.cooldownBlocksAuxiliary(agentName);
   }
   /** Acceleration and host holds park the whole agent; a provider wait holds
    *  only its own model, which auxiliary admission checks per call. */
@@ -7224,9 +7226,8 @@ export class AgentFramework {
     this.flushAuxiliaryAdmission(agentName);
   }
   private flushAuxiliaryAdmission(agentName: string): void {
-    const gate = this.providerGate(agentName);
-    if (gate.primaryDepth > 0 || gate.primaryPending || this.cooldownBlocksAuxiliary(agentName)) return;
-    for (const resolve of gate.auxiliaryWaiters.splice(0)) resolve();
+    if (this.providerGateBlocked(agentName)) return;
+    for (const resolve of this.providerGate(agentName).auxiliaryWaiters.splice(0)) resolve();
   }
   /** A provider hold's released requests start no turn (the scheduler drops
    *  them): the primary turn the release left pending won't run, so the

@@ -84,8 +84,8 @@ const THINKING_ENABLED = 'true asks the provider for extended thinking, ' + does
 const AUTO_REWIND = 'true sets aside the newest turn the refused request carried, with its call or stored result when that pair is found or proven, and runs again, up to maxRewinds times, ' + doesnt;
 const TOOL_RESULT_GUARD = 'true turns on tool-output admission, with one guarded retry after a provider refusal, ' + doesnt;
 const TOOL_WRAPPER_PROSE_GUARD = 'true keeps a response whose whole prose is a tool-call-shaped wrapper from running or entering the agent\'s history, ' + doesnt;
-const PRIMARY_WAITS_FOR_AUXILIARY = 'true holds a turn\'s start until the agent\'s compression call in flight ends, ' +
-  'and false or leaving it out starts the turn beside it';
+const PRIMARY_WAITS_FOR_AUXILIARY = 'true keeps the agent\'s turns and its compression calls from running at once, ' +
+  'and false or leaving it out lets them';
 const AUTO_CONTINUE_MAX =
   'the most turns in a row that continue without skip_reply before the agent waits for the next event';
 
