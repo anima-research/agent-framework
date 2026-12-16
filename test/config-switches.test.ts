@@ -80,6 +80,7 @@ const PERSIST = 'true writes each process event and its responses to Chronicle, 
 const PROMPT_CACHING = 'true or leaving it out marks requests for prompt caching, and false leaves the markers off, for transports that refuse them';
 const FLOATING_CACHE_MARKER = 'true asks membrane to float a cache marker onto each later round of a native tool loop, false asks it not to, ' +
   'and leaving it out keeps membrane\'s default';
+const COMPRESSION_SYSTEM_PROMPT = 'true serves the agent\'s own compressor its current system prompt, false serves it none, and leaving it out changes nothing';
 const THINKING_ENABLED = 'true asks the provider for extended thinking, ' + doesnt;
 const AUTO_REWIND = 'true sets aside the newest turn the refused request carried, with its call or stored result when that pair is found or proven, and runs again, up to maxRewinds times, ' + doesnt;
 const TOOL_RESULT_GUARD = 'true turns on tool-output admission, with one guarded retry after a provider refusal, ' + doesnt;
@@ -108,6 +109,7 @@ describe('config switches', () => {
     await assertRefused([
       refused({ promptCaching: 'false' }, `promptCaching must be true or false, unquoted, not a string: ${PROMPT_CACHING}`),
       refused({ floatingCacheMarker: 'true' }, `floatingCacheMarker must be true or false, unquoted, not a string: ${FLOATING_CACHE_MARKER}`),
+      refused({ compressionSystemPrompt: 'true' }, `compressionSystemPrompt must be true or false, unquoted, not a string: ${COMPRESSION_SYSTEM_PROMPT}`),
       refused({ thinking: { enabled: 'false' } }, `thinking.enabled must be true or false, unquoted, not a string: ${THINKING_ENABLED}`),
       refused({ thinking: true }, 'thinking must be an object, such as { enabled: true }, not a boolean'),
       refused({ refusalHandling: { autoRewind: 'false' } }, `refusalHandling.autoRewind must be true or false, unquoted, not a string: ${AUTO_REWIND}`),
