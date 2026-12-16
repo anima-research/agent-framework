@@ -20637,8 +20637,9 @@ export class AgentFramework {
             // moved to the store's head would cover what the model never saw. Nor
             // is a turn whose own answer failed to post, or is still on its way:
             // a failed post wakes nobody, so the message's wake has to stay.
+            // Explicit mode's posts aren't followed that closely: it notes none.
             const declinedIn = this.turnRouting.get(agent.name);
-            const declinedAt = declinedIn?.locus ?? declinedIn?.triggerChannel;
+            const declinedAt = boundaryMode === 'explicit' ? undefined : declinedIn?.locus ?? declinedIn?.triggerChannel;
             const declinedThrough = agent.getAnsweredWatermark();
             if (declinedAt && !declinedIn?.postFailed && !declinedIn?.speechRouting && coversByOrdinal(declinedThrough)
               && currentState.toolResults.some((tc) => bareToolName(tc.name) === 'skip_reply' && tc.result.endTurn)) {

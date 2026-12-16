@@ -134,7 +134,7 @@ function stubChannelRegistry(
     publish?: 'delivered' | 'refused';
     publishes?: Array<[string, 'delivered' | 'refused']>;
     holdSpeech?: (text: string) => Promise<void> | undefined;
-    speech?: 'delivered' | 'undelivered' | 'reported-undelivered';
+    speech?: 'delivered' | 'undelivered' | 'reported-undelivered' | 'unknown';
     speechAttempts?: string[];
     onSkipReply?: () => void;
   } = {},
@@ -181,6 +181,7 @@ function stubChannelRegistry(
     resolveProseTarget: (target: string) => ({ serverId: 'chat', channelId: target === '#room' ? ROOM : GENERAL }),
     deliverSpeech: async (_agent: string, body: string, channel: { channelId: string } | string) => {
       const channelId = channelIdOf(channel)!;
+      if (opts.speech === 'unknown') return { status: 'unknown', destination: { serverId: 'chat', channelId }, reason: 'timed out', at: Date.now() };
       posted.push([body, channelId]);
       return { status: 'delivered', destination: { serverId: 'chat', channelId }, at: Date.now() };
     },
@@ -352,7 +353,7 @@ describe('a wake for a write heard mid-turn', () => {
 
   const droppedOne = () => assert.ok(drops.length === 1 && drops[0]!.includes('dropped 1 wake(s)'), `its marked wake was dropped: ${JSON.stringify(drops)}`);
 
-  async function createFramework(opts: { gate?: GateConfig; proseRouting?: 'hybrid' | 'explicit'; noRetries?: boolean } = {}): Promise<AgentFramework> {
+  async function createFramework(opts: { gate?: GateConfig; proseRouting?: 'hybrid' | 'explicit' | 'disabled'; noRetries?: boolean } = {}): Promise<AgentFramework> {
     const { gate, proseRouting, noRetries } = opts;
     const framework = await AgentFramework.create({
       storePath: join(tempDir, 'test.chronicle'),
@@ -494,6 +495,32 @@ describe('a wake for a write heard mid-turn', () => {
       assert.equal(membrane.calls.length, 2, 'its wake started the turn: nobody had been answered');
       assert.deepEqual(drops, []);
       assert.deepEqual(posted, [['checking', ROOM], ['now, about room', ROOM]]);
+      await framework.stop();
+    });
+  }
+
+  // Neither mode has a locus: the turn's channel is the one that woke it. Disabled mode's plain text is never
+  // posted, so none can fail; explicit mode's post can end unknown, which wakes nobody.
+  for (const [proseRouting, said, turns] of [['disabled', 'thinking aloud', 1], ['explicit', '>>#room on it', 2]] as const) {
+    it(`in ${proseRouting} mode, a message the turn heard before it ended with skip_reply ${turns === 1 ? 'starts no turn of its own' : 'keeps its wake'}`, async () => {
+      const streams = scheduleTurns(membrane, [
+        [
+          createMockResponse([call('c1', 'hold--wait')], 'tool_use'),
+          createMockResponse([text(said), call('c2', 'hold--wait')], 'tool_use'),
+          createMockResponse([call('k1', 'skip_reply', {})], 'tool_use'),
+        ],
+        [createMockResponse([])],
+      ]);
+      const framework = await createFramework({ proseRouting });
+      stubChannelRegistry(framework, ROOM, { speech: 'unknown' });
+      module.during = () => framework.pushEvent(channelMessage(ROOM, 'm-mid', 'also this'));
+
+      framework.pushEvent(channelMessage(ROOM, 'm-first', 'hello'));
+      await framework.runUntilIdle();
+
+      assert.ok(heardIn(streams[0]).includes('also this'), 'the turn heard the message at its tool boundary');
+      assert.equal(membrane.calls.length, turns);
+      assert.equal(drops.length, 2 - turns, JSON.stringify(drops));
       await framework.stop();
     });
   }
