@@ -57,9 +57,10 @@ async function withLink(
   onPing: Parameters<typeof rawWsServer>[0],
   keepalive: McplServerConfig['keepalive'],
   body: (closed: () => TransportCloseInfo | undefined) => Promise<void>,
+  fields: Partial<McplServerConfig> = {},
 ): Promise<void> {
   const server = await rawWsServer(onPing);
-  const transport = await openTransport({ id: 'editor', url: server.url, keepalive });
+  const transport = await openTransport({ id: 'editor', url: server.url, keepalive, ...fields });
   let info: TransportCloseInfo | undefined;
   transport.once('close', (i: TransportCloseInfo) => { info = i; });
   try {
@@ -95,6 +96,30 @@ test('a server that never answers is closed once the dead time of pings in a row
   await withLink(() => {}, { pingMs: 50, deadMs: 200 }, async (closed) => {
     assert.equal((await closing(closed))?.reason, 'no answer to 4 keepalive pings in a row');
   });
+});
+
+test('one unanswered ping never closes a link, even with deadMs below pingMs', async () => {
+  const keepalive = { pingMs: 250, deadMs: 100 };
+  let pings = 0;
+  await withLink((socket, payload) => {
+    // This process stalls right after its first ping, past the next one's time.
+    const until = Date.now() + (pings++ === 0 ? 400 : 0);
+    while (Date.now() < until) { /* blocked */ }
+    pong(socket, payload);
+  }, keepalive, async (closed) => {
+    await sleep(1_300);
+    assert.equal(closed(), undefined);
+    assert.ok(pings >= 3, `pinged ${pings} times`);
+  });
+  await withLink(() => {}, keepalive, async (closed) => {
+    assert.equal((await closing(closed))?.reason, 'no answer to 2 keepalive pings in a row');
+  });
+});
+
+test('a credentialRequired server keeps its own keepalive settings', async () => {
+  await withLink(() => {}, { pingMs: 50, deadMs: 200 }, async (closed) => {
+    assert.equal((await closing(closed))?.reason, 'no answer to 4 keepalive pings in a row');
+  }, { credentialRequired: true, tokenTransport: 'header', accessProvider: async () => 'synthetic' });
 });
 
 test("a peer's close code is kept when its socket ends after the dead time", async () => {

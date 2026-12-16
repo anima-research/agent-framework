@@ -692,7 +692,8 @@ export class WebSocketTransport extends McplTransport {
       if (this.closed) { clearInterval(keepalive); return; }
       // A closing socket is ws's own close timer's to end, with the peer's code.
       if (this.ws.readyState !== WebSocket.OPEN) return;
-      if (unanswered * pingMs >= deadMs) {
+      // Two at least: a stall right after a ping leaves its answer unread.
+      if (unanswered >= 2 && unanswered * pingMs >= deadMs) {
         clearInterval(keepalive);
         this.markClosed({ code: 1006, reason: `no answer to ${unanswered} keepalive pings in a row` });
         this.ws.terminate();
@@ -829,6 +830,7 @@ export class WebSocketTransport extends McplTransport {
       id: config.id, url: config.url, tokenTransport: config.tokenTransport,
       credentialRequired: true, token: config.token, accessProvider: config.accessProvider,
       command: config.command, transport: config.transport, protocol: config.protocol,
+      keepalive: config.keepalive,
     };
     const id = captured.id;
     const fail = (reason: 'provider-failed' | 'credential-rejected' | 'engine-unsupported' | 'connection-failed') =>
