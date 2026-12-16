@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentFramework } from '../src/framework.js';
+import { ProcessQueueImpl } from '../src/queue.js';
 
 interface Request {
   agentName: string;
@@ -36,7 +37,7 @@ const request = (agentName: string, reason: string): Request =>
 
 function harness(whileAStarts: (framework: FrameworkHarness) => void = () => {}) {
   const framework = Object.create(AgentFramework.prototype) as FrameworkHarness;
-  framework.queue = { tryPop: () => null };
+  framework.queue = new ProcessQueueImpl();
   framework.pendingRequests = [];
   framework.passRequests = new Set();
   framework.agents = new Map(['a', 'b', 'c'].map((name) => [name, { name, state: { status: 'idle' } }]));

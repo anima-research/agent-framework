@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentFramework } from '../src/framework.js';
+import { ProcessQueueImpl } from '../src/queue.js';
 
 interface FrameworkHarness {
   queue: { tryPop(): unknown | null };
@@ -27,7 +28,7 @@ interface FrameworkHarness {
 
 function busyAgentHarness(): FrameworkHarness {
   const framework = Object.create(AgentFramework.prototype) as FrameworkHarness;
-  framework.queue = { tryPop: () => null };
+  framework.queue = new ProcessQueueImpl();
   framework.pendingRequests = [{
     agentName: 'Sol',
     reason: 'discord-message',
