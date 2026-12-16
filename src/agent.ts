@@ -2672,9 +2672,12 @@ export class Agent {
     //
     // Refused turns are surfaced by the refusal path; the store does not
     // also need a content-free artifact of them. Loud, never silent.
-    if (content.length > 0 && content.every(
-      (b) => b.type === 'thinking' || b.type === 'redacted_thinking',
-    )) {
+    const isThinking = (b: ContentBlock) => b.type === 'thinking' || b.type === 'redacted_thinking';
+    // No request carries blank text, so beside thinking it leaves the thinking alone. One with a `rawItem` holds a
+    // provider's item, which is content.
+    const isBlank = (b: ContentBlock) =>
+      b.type === 'text' && !b.text.trim() && (b as { rawItem?: unknown }).rawItem === undefined;
+    if (content.some(isThinking) && content.every((b) => isThinking(b) || isBlank(b))) {
       console.error(
         `[assistant-persist] agent=${this.name}: refusing to store a thinking-only assistant ` +
         `message (${content.length} block(s), no text and no tool_use). If it was refused, see ` +

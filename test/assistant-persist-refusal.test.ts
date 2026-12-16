@@ -47,6 +47,27 @@ describe('assistant persist: refusals are not stored', () => {
     assert.equal(stored.length, 0);
   });
 
+  it('refuses thinking beside blank text, which no request carries', () => {
+    const stored: Array<{ participant: string; content: unknown[] }> = [];
+    for (const text of ['', '\n']) {
+      agentRecording(stored).addAssistantResponse([
+        { type: 'thinking', thinking: 'hm', signature: 'sig-abc' },
+        { type: 'text', text },
+      ]);
+    }
+    assert.deepEqual(stored, []);
+  });
+
+  it("stores a reply whole when its thinking and blank text stand beside other text or a provider's item", () => {
+    const item = { type: 'text', text: '', rawItem: { type: 'compaction', content: 'so far' } } as { type: 'text'; text: string };
+    for (const other of [{ type: 'text' as const, text: 'hello' }, item]) {
+      const stored: Array<{ participant: string; content: unknown[] }> = [];
+      const reply = [{ type: 'thinking' as const, thinking: 'hm', signature: 'sig-abc' }, { type: 'text' as const, text: '' }, other];
+      agentRecording(stored).addAssistantResponse(reply);
+      assert.deepEqual(stored.map((row) => row.content), [reply]);
+    }
+  });
+
   it('stores thinking that accompanies real output (text)', () => {
     const stored: Array<{ participant: string; content: unknown[] }> = [];
     agentRecording(stored).addAssistantResponse([
