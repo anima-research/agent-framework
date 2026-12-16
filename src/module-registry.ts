@@ -114,21 +114,13 @@ interface SpeechHandler {
 
 
 /**
- * For each module, the agents whose gatherContext call outlasted its budget
- * and hasn't settled, with the time (`performance.now()`) it ran out.
- */
-const overdueContextCalls = new WeakMap<Module, Map<string, number>>();
-
-/** How long such a call keeps its module from being called again for that
- * agent. One that never settles costs a call each time this passes. */
-const OVERDUE_CONTEXT_CALL_MS = 10 * 60_000;
-
-/**
  * Registry for managing modules.
  */
 export class ModuleRegistry {
   /** Each module's tool-batch hook still running, past its bound or not. */
   private batchHooksRunning = new Map<string, Promise<unknown>>();
+  /** The agents a module's gatherContext is overdue for: past its budget and still running. */
+  private overdueContextCalls = new Map<string, Set<string>>();
 
   private modules: Map<string, Module> = new Map();
   private stopping = new Map<Module, Promise<void>>();
@@ -494,7 +486,7 @@ export class ModuleRegistry {
         this.moduleContexts.delete(module.name);
         this.speechHandlers = this.speechHandlers.filter(handler => handler.moduleName !== module.name);
         this.batchHooksRunning.delete(module.name);
-        overdueContextCalls.delete(module);
+        this.overdueContextCalls.delete(module.name);
         this.stopping.delete(module);
         context?.retire();
         return;
@@ -549,9 +541,9 @@ export class ModuleRegistry {
    * something that isn't an array of objects, or with a `system` entry whose
    * content isn't an array of objects, every block of which the agent's
    * buildSystemPrompt reads, and one that answers after its timeout adds
-   * nothing. That module isn't called again for the same agent until the late
-   * call settles or OVERDUE_CONTEXT_CALL_MS passes: turns would otherwise pile
-   * up calls beside it. Once every answer is in, the answers are merged, and an answer
+   * nothing. A call that outlasts its budget keeps its module from being called
+   * again for that agent until it settles. Once every answer is in, the answers
+   * are merged, and an answer
    * from a module whose registration has ended by then (its stop()
    * completed, whether or not a module of its name has been added since) is
    * left out, with a line if it held injections; a stop that completes after
@@ -581,8 +573,7 @@ export class ModuleRegistry {
     for (const module of this.modules.values()) {
       const gather = module.gatherContext;
       if (!gather) continue;
-      const overdueSince = overdueContextCalls.get(module)?.get(agentName);
-      if (overdueSince !== undefined && performance.now() - overdueSince < OVERDUE_CONTEXT_CALL_MS) {
+      if (this.overdueContextCalls.get(module.name)?.has(agentName)) {
         console.error(`[${module.name}] gatherContext: still running from an earlier turn of ${agentName}, so it isn't called again`);
         continue;
       }
@@ -632,12 +623,13 @@ export class ModuleRegistry {
           timer = setTimeout(
             () => {
               timedOut = true;
-              const since = performance.now();
-              const overdue = overdueContextCalls.get(module) ?? new Map<string, number>();
-              overdueContextCalls.set(module, overdue.set(agentName, since));
-              // A later call's mark is that call's to clear.
-              const settled = (): void => { if (overdue.get(agentName) === since) overdue.delete(agentName); };
-              call.then(settled, settled);
+              // A module stopped since then may have left its name to another.
+              if (this.modules.get(module.name) === module) {
+                const overdue = this.overdueContextCalls.get(module.name) ?? new Set<string>();
+                this.overdueContextCalls.set(module.name, overdue.add(agentName));
+                const settled = (): void => { overdue.delete(agentName); };
+                call.then(settled, settled);
+              }
               rej(new Error(`gatherContext timed out after ${budgetMs}ms`));
             },
             budgetMs,

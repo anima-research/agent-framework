@@ -17,6 +17,7 @@ function makeRegistry(modules: Module[]): ModuleRegistry {
   const registry = Object.create(ModuleRegistry.prototype) as ModuleRegistry;
   (registry as any).modules = new Map(modules.map((m) => [m.name, m]));
   (registry as any).moduleContexts = new Map(modules.map((m) => [m.name, {}]));
+  (registry as any).overdueContextCalls = new Map();
   return registry;
 }
 
@@ -244,30 +245,6 @@ test('a module still running past its budget is not called again for that agent 
   assert.deepEqual(started, ['one', 'two', 'one'], 'called again once the earlier call has answered');
   answer[2]!();
   assert.deepEqual((await next).map((i) => i.namespace), ['stuck', 'fast']);
-});
-
-test('a module whose call never answers is called again after ten minutes, and an earlier call clears only its own mark', async (t) => {
-  let now = 1_000;
-  t.mock.method(performance, 'now', () => now);
-  const answer: Array<() => void> = [];
-  const stuck: Module = {
-    ...slowModule('stuck', 0, 20),
-    gatherContext: () => new Promise((resolve) => { answer.push(() => resolve([])); }),
-  };
-  const registry = makeRegistry([stuck]);
-  await loggedErrors(async () => {
-    await registry.gatherContext('one', 1000);
-    now += 10 * 60_000 - 1;
-    await registry.gatherContext('one', 1000);
-    assert.equal(answer.length, 1, 'not called again within ten minutes');
-    now += 1;
-    await registry.gatherContext('one', 1000);
-    assert.equal(answer.length, 2, 'called again once they have passed');
-    answer[0]!();
-    await new Promise((r) => setImmediate(r));
-    await registry.gatherContext('one', 1000);
-    assert.equal(answer.length, 2, 'the second call is still running');
-  });
 });
 
 test("a module whose gatherContext returns a plain array, not a promise, has it taken", async () => {
