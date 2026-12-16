@@ -4520,7 +4520,7 @@ function nothingStored(error: unknown): unknown {
 }
 
 /** The free space at which a store that ran out of disk is written again. */
-const DISK_ROOM_BYTES = 10 * 1024 * 1024;
+const DISK_ROOM_MB = 10;
 const DISK_ROOM_CHECK_MS = 5_000;
 
 /**
@@ -4758,9 +4758,10 @@ export class AgentFramework {
   private errorPolicy: ErrorPolicy;
   private pendingRequests: InferenceRequest[] = [];
   private storePath: string | undefined;
-  /** Inbound messages and events in arrival order, from the first one a full disk refused (waitForDisk). */
+  /** Inbound messages and events in arrival order, from the first one a full disk refused (keepForDisk). */
   private readonly waitingForDisk: ProcessEvent[] = [];
-  private diskRoomTimer: ReturnType<typeof setInterval> | undefined;
+  /** When to look for disk room next (performance.now). */
+  private diskCheckAt = 0;
   private readonly exhaustedTurns = new Map<string, { roundsRan: boolean; callsCutOff: boolean; liveSpeech: boolean; deliveries: ChannelRef[]; speechRouting: boolean }>();
   private readonly roundTurns = new WeakMap<ContentBlock[], TurnRouting>();
   private running = false;
@@ -6994,11 +6995,6 @@ export class AgentFramework {
 
     await waitFor(withLeftovers('loop', this.loopPromise ? [{ label: 'event loop', promise: this.loopPromise }] : []), 'loop');
 
-    clearInterval(this.diskRoomTimer);
-    if (this.waitingForDisk.length > 0) {
-      console.error(`[store] this stop loses the ${this.waitingForDisk.length} inbound message(s) that waited for the full disk`);
-    }
-
     // Once the waits above have settled, nothing drives an ephemeral run: no
     // turn starts after stop() begins, every stream it found was cancelled
     // and has settled (unless its wait ran out or its cancel threw, below),
@@ -7186,6 +7182,13 @@ export class AgentFramework {
     // no queue persists them): one line, and an ops alert, per agent they
     // are for, before the final sync (reportHeldWritesAtStop).
     step(() => this.reportHeldWritesAtStop());
+    step(() => {
+      const count = this.waitingForDisk.length;
+      if (count === 0) return;
+      const message = `this stop loses ${count} inbound message(s) that waited for the full disk`;
+      console.error(`[stop] ${message}`);
+      this.opsAlert('store-held-lost', 'framework', message, { data: { count } });
+    });
 
     // Final sync before closing
     try {
@@ -20073,18 +20076,20 @@ export class AgentFramework {
   private async processNextEvent(): Promise<void> {
     const failed = this.startRetryErrors?.shift();
     if (failed) throw failed.error;
+    const waited = this.takeWaiting();
     // Try to get next process event (with timeout to check running flag)
-    const event = this.queue.tryPop();
+    const event = waited ?? this.queue.tryPop();
 
     const inbound = event?.type === 'mcpl:channel-incoming' || event?.type === 'mcpl:push-event';
-    if (event && inbound && this.waitingForDisk.length > 0) {
+    if (event && inbound && !waited && this.waitingForDisk.length > 0) {
       this.waitingForDisk.push(event);
     } else if (event) {
       try {
         await this.handleProcessEvent(event);
+        if (waited && this.waitingForDisk.length === 0) this.tellDiskHasRoom();
       } catch (error) {
         if (!inbound || !(error instanceof StoreDiskFullError)) throw error;
-        this.waitForDisk(event, error);
+        this.keepForDisk(event, error, waited !== undefined);
       }
     }
 
@@ -20114,27 +20119,39 @@ export class AgentFramework {
   }
 
   /**
-   * Keep an inbound event the full disk refused, and those that come after it,
-   * until the disk has room, then deliver them. Their servers were told they
-   * were accepted, so none sends them again.
+   * Keep an inbound event that the full disk refused, ahead of those that came
+   * after it, until the disk has room. Its server was told it was accepted, so
+   * it won't send it again.
    */
-  private waitForDisk(event: ProcessEvent, error: StoreDiskFullError): void {
-    this.waitingForDisk.push(event);
-    console.error(`[store] the disk is full, so inbound messages wait in memory until it has room: ${error.message}`);
-    this.diskRoomTimer = setInterval(() => {
-      if (this.queue.isClosed || !this.diskHasRoom()) return;
-      clearInterval(this.diskRoomTimer);
-      console.error(`[store] the disk has room again: delivering the ${this.waitingForDisk.length} inbound message(s) that waited`);
-      for (const waiting of this.waitingForDisk.splice(0)) this.queue.push(waiting);
-    }, DISK_ROOM_CHECK_MS);
-    this.diskRoomTimer.unref?.();
+  private keepForDisk(event: ProcessEvent, error: StoreDiskFullError, again: boolean): void {
+    this.waitingForDisk.unshift(event);
+    this.diskCheckAt = performance.now() + DISK_ROOM_CHECK_MS;
+    if (again) return;
+    const message = `the disk is full, so inbound messages wait in memory. They are delivered once it has ${DISK_ROOM_MB} MB free, and a restart before then loses them`;
+    console.error(`[store] ${message}:`, error);
+    this.opsAlert('store-disk-full', 'framework', `${message}: ${error.message}`);
+  }
+
+  private tellDiskHasRoom(): void {
+    const message = 'the disk has room again, and the inbound messages that waited for it are delivered';
+    console.error(`[store] ${message}`);
+    this.opsAlert('store-disk-full-clear', 'framework', message, { skipLog: true });
+  }
+
+  /** The oldest event that waits for the disk, once it has room again. */
+  private takeWaiting(): ProcessEvent | undefined {
+    // Read defensively, as hasTurn reads its fields.
+    if (!this.waitingForDisk?.length || performance.now() < this.diskCheckAt) return undefined;
+    if (this.diskHasRoom()) return this.waitingForDisk.shift();
+    this.diskCheckAt = performance.now() + DISK_ROOM_CHECK_MS;
+    return undefined;
   }
 
   /** Whether the store's disk has room again; true where that can't be read, so that a write finds out. */
   private diskHasRoom(): boolean {
     try {
       const { bavail, bsize } = statfsSync(this.storePath!);
-      return bavail * bsize >= DISK_ROOM_BYTES;
+      return bavail * bsize >= DISK_ROOM_MB * 1024 * 1024;
     } catch {
       return true;
     }
