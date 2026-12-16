@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,15 +8,18 @@ import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
 
 import { AgentFramework } from '../src/framework.js';
+import type { ChannelRegistry } from '../src/mcpl/channel-registry.js';
 import type { McplServerConfig } from '../src/mcpl/types.js';
-import type { TraceEvent } from '../src/types/index.js';
+import type { FrameworkConfig, TraceEvent } from '../src/types/index.js';
 import { MockMembrane } from './helpers/mock-membrane.js';
 
 /** A legacy MCPL server over WebSocket that lists one tool, `ping`. Its
  *  initialize answer waits `initializeDelayMs`, and its tools/list answer
  *  `listDelayMs`; `Infinity` never answers. After `changeMs` it announces that
- *  its tool is now `pong`, and answers a later tools/list at once. */
-async function server(t: TestContext, opts: { initializeDelayMs?: number; listDelayMs?: number; changeMs?: number } = {}): Promise<{ url: string; answered: Set<string>; lists: () => number }> {
+ *  its tool is now `pong`, and answers a later tools/list at once. With
+ *  `listFails` its tools/list answer is an error. It registers the channel
+ *  `channel` once it is initialized. */
+async function server(t: TestContext, opts: { initializeDelayMs?: number; listDelayMs?: number; changeMs?: number; listFails?: boolean; channel?: string } = {}): Promise<{ url: string; answered: Set<string>; lists: () => number }> {
   const answered = new Set<string>();
   let lists = 0;
   let tool = 'ping';
@@ -31,9 +34,12 @@ async function server(t: TestContext, opts: { initializeDelayMs?: number; listDe
   wss.on('connection', (ws) => {
     ws.on('message', (data) => {
       const message = JSON.parse(String(data)) as { id?: unknown; method?: string };
+      if (message.method === 'notifications/initialized' && opts.channel !== undefined) {
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id: 'register', method: 'channels/register', params: { channels: [{ id: opts.channel, type: 'discord', label: opts.channel }] } }));
+      }
       if (message.id === undefined || message.id === null || message.method === undefined) return;
       const result = message.method === 'initialize'
-        ? { protocolVersion: '2024-11-05', capabilities: { tools: {}, experimental: { mcpl: { version: '0.5' } } } }
+        ? { protocolVersion: '2024-11-05', capabilities: { tools: {}, experimental: { mcpl: { version: '0.5', channels: { incoming: true, register: true, lifecycle: true, publish: true } } } } }
         : message.method === 'tools/list'
           ? { tools: [{ name: tool, description: tool, inputSchema: { type: 'object', properties: {} } }] }
           : {};
@@ -49,7 +55,7 @@ async function server(t: TestContext, opts: { initializeDelayMs?: number; listDe
         timers.delete(timer);
         if (ws.readyState !== ws.OPEN) return;
         answered.add(delay > 0 && message.method === 'tools/list' ? 'late' : message.method!);
-        ws.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+        ws.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, ...(opts.listFails && message.method === 'tools/list' ? { error: { code: -32603, message: 'no list today' } } : { result }) }));
       }, delay);
       timers.add(timer);
     });
@@ -59,8 +65,7 @@ async function server(t: TestContext, opts: { initializeDelayMs?: number; listDe
 
 const RAW_MODERN = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'modern-raw-server.mjs');
 
-async function create(t: TestContext, mcplServers: McplServerConfig[], mcplStartupWaitMs: number | undefined, traces?: TraceEvent[]): Promise<AgentFramework> {
-  const dir = mkdtempSync(join(tmpdir(), 'mcpl-startup-deadline-'));
+async function create(t: TestContext, mcplServers: McplServerConfig[], mcplStartupWaitMs: number | undefined, traces?: TraceEvent[], more: Partial<FrameworkConfig> = {}, dir = mkdtempSync(join(tmpdir(), 'mcpl-startup-deadline-'))): Promise<AgentFramework> {
   const framework = await AgentFramework.create({
     storePath: join(dir, 'store'),
     membrane: new MockMembrane().asMembrane(),
@@ -69,6 +74,7 @@ async function create(t: TestContext, mcplServers: McplServerConfig[], mcplStart
     maintenanceIntervalMs: 0,
     mcplServers,
     ...(mcplStartupWaitMs === undefined ? {} : { mcplStartupWaitMs }),
+    ...more,
   });
   if (traces) framework.onTrace((event) => { traces.push(event); });
   t.after(async () => {
@@ -85,6 +91,8 @@ async function waitFor(what: string, predicate: () => boolean, ms = 10_000): Pro
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+const channels = (framework: AgentFramework): ChannelRegistry => (framework as unknown as { channelRegistry: ChannelRegistry }).channelRegistry;
 
 const toolNames = (framework: AgentFramework): string[] => framework.getAllTools().map((tool) => tool.name).filter((name) => name.startsWith('mcpl--'));
 
@@ -175,6 +183,46 @@ test('a change announced while a late first answer is pending is not undone by t
   await waitFor('the first answer', () => changing.answered.has('late'));
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.deepEqual([toolNames(framework), changing.lists()], [['mcpl--changing--pong'], 2]);
+});
+
+test('a late tools/list that fails is logged', { timeout: 40_000 }, async (t) => {
+  const failing = await server(t, { listDelayMs: 7_000, listFails: true });
+  await create(t, [{ id: 'failing', url: failing.url, reconnect: true }], 300);
+  const lines: string[] = [];
+  t.mock.method(console, 'error', (...args: unknown[]) => { lines.push(args.join(' ')); });
+  await waitFor('the log line', () => lines.some((line) => /^\[mcpl\] server "failing": its late tools\/list failed, .*no list today/.test(line)));
+});
+
+test('a late server\'s channels are registered once it connects', { timeout: 30_000 }, async (t) => {
+  const slow = await server(t, { initializeDelayMs: 2_000, channel: 'chat' });
+  const framework = await create(t, [{ id: 'slow', url: slow.url, reconnect: true }], 300);
+  assert.deepEqual(channels(framework).listChannelsRaw(), [], 'premise: create() returned before the server connected');
+  await waitFor('its channel', () => channels(framework).listChannelsRaw().some((entry) => entry.descriptor.id === 'chat'));
+});
+
+test('a timed tune-out on a channel whose server is not connected yet ends at its time', { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcpl-startup-tune-out-'));
+  const reader: Partial<FrameworkConfig> = { subconscious: { enabled: true, reader: 'persistent', systemPrompt: 'Read.' } };
+  const quick = await server(t);
+  const first = await create(t, [{ id: 'slow', url: quick.url }], undefined, undefined, reader, dir);
+  channels(first).enterTuneOut('slow', 'chat', { epochId: 'e1', cadenceSeconds: 1800, backlogCap: 200, maxWakes: 5, startedAtSequence: 0, expiresAtMs: Date.now() + 5_000 }, 'agent-tool');
+  await first.stop();
+  const dead = await server(t, { initializeDelayMs: Infinity });
+  const second = await create(t, [{ id: 'slow', url: dead.url }], 300, undefined, reader, dir);
+  await waitFor('the end of the tune-out', () => channels(second).getTuneOutState('slow', 'chat') === null);
+  assert.equal(second.listMcplServers()[0]?.connecting, true, 'premise: its server never connected');
+});
+
+test('stop() waits until a startup connect it ended has reaped its launch', { timeout: 60_000 }, async (t) => {
+  const pidFile = join(mkdtempSync(join(tmpdir(), 'mcpl-startup-pid-')), 'pid');
+  t.after(() => rmSync(dirname(pidFile), { recursive: true, force: true }));
+  // A legacy server that never answers its handshake and outlives SIGTERM.
+  const script = `process.on('SIGTERM', () => {}); process.stdin.resume(); setInterval(() => {}, 1000); require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`;
+  const framework = await create(t, [{ id: 'silent', command: process.execPath, args: ['-e', script] }], 300);
+  await waitFor('the launch', () => existsSync(pidFile) && readFileSync(pidFile, 'utf8') !== '');
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  await framework.stop();
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
 
 for (const [how, end] of [

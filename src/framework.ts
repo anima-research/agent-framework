@@ -38424,7 +38424,8 @@ export class AgentFramework {
     };
     const deadline = Date.now() + startupWaitMs;
     let waiting = true;
-    await AgentFramework.settledBy(deadline, Promise.all(serverConfigs.map(async (config) => {
+    // Tracked, so a stop() waits until a connect it ended has reaped its launch.
+    await AgentFramework.settledBy(deadline, Promise.all(serverConfigs.map((config) => this.trackOperatorOperation('mcpl:connect', async () => {
       try {
         const connection = await connect(config);
         if (!waiting && connection) this.openLateStartupConnect(connection);
@@ -38433,7 +38434,7 @@ export class AgentFramework {
         const message = redactServerText(error instanceof Error ? error.message : String(error), config);
         if (!this.stopHasBegun()) this.opsAlert('mcpl-down', config.id, `MCPL server's startup connect failed after startup: ${message}`);
       }
-    })));
+    }))));
     waiting = false;
     if (this.mcplStartupConnecting.size > 0) {
       console.error(`[mcpl] startup goes on without ${[...this.mcplStartupConnecting].map((id) => `"${id}"`).join(', ')}, still connecting after ${startupWaitMs} ms; each is opened when its connect is done`);
@@ -38478,12 +38479,20 @@ export class AgentFramework {
     (this.mcplAskedListings ??= new Map()).set(id, asked);
     const current = () => this.mcplAskedListings?.get(id) === asked;
     const forget = () => { if (current()) this.mcplAskedListings?.delete(id); };
-    answer.catch(forget);
+    let late = false;
+    answer.catch((error) => {
+      if (late && current() && !this.stopHasBegun()) {
+        const message = redactServerText(error instanceof Error ? error.message : String(error), this.mcplServerConfigs.get(id) ?? {});
+        console.error(`[mcpl] server "${id}": its late tools/list failed, so its tools stay as they were: ${message}`);
+      }
+      forget();
+    });
     if (await AgentFramework.settledBy(answerBy, answer)) {
       forget();
       return answer;
     }
-    answer.then(() => { if (current() && !this.stopHasBegun()) this.handleToolsListChanged(id, { bounded: true }); }, () => { /* forgotten above */ });
+    late = true;
+    answer.then(() => { if (current() && !this.stopHasBegun()) this.handleToolsListChanged(id, { bounded: true }); }, () => { /* reported above */ });
     throw new Error('no answer yet; its tools are listed when it answers');
   }
 

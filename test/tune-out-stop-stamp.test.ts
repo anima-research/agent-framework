@@ -98,7 +98,7 @@ function stampSetup() {
   /** A listener inside each write, as a host's synchronous trace listener of the store write runs. */
   let onWrite: ((row: Row) => void) | undefined;
   const registry = {
-    tuneOutsOnRecord: () => holds.map((h) => ({ serverId: h.serverId, channelId: h.channelId, params: { epochId: h.epochId, startedAtSequence: h.startedAt }, source: 'agent-tool' })),
+    tuneOutsOnRecord: () => holds.map((h) => ({ serverId: h.serverId, channelId: h.channelId, params: { epochId: h.epochId, startedAtSequence: h.startedAt, cadenceSeconds: 3600, backlogCap: 10, maxWakes: 5 }, source: 'agent-tool' })),
     getTuneOutState: (s: string, c: string) => {
       const h = holds.find((x) => x.serverId === s && x.channelId === c);
       return h ? { params: { epochId: h.epochId, startedAtSequence: h.startedAt, cadenceSeconds: 3600, backlogCap: 10, maxWakes: 5 }, wakeCount: state.wakeCount } : null;
