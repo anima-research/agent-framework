@@ -4633,7 +4633,8 @@ export class ChannelRegistry {
       const content = (item as { content?: unknown } | null)?.content;
       if (typeof content !== 'string' && !Array.isArray(content)) return item;
       const record = item as Record<string, unknown>;
-      const message = { serverId: entry.serverId, where: entry.descriptor.label || entry.descriptor.id, ...reportedAuthor(record) };
+      const tags = Array.isArray(record.tags) ? record.tags as string[] : undefined;
+      const message = { serverId: entry.serverId, where: entry.descriptor.label || entry.descriptor.id, ...reportedAuthor(record), tags };
       return { ...record, content: external.mark(message, content) };
     });
   }

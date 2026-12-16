@@ -1,5 +1,5 @@
 import type { ContentBlock } from '@animalabs/membrane';
-import { authorLine } from '../author-presentation.js';
+import { authorLine, inExternalBlock } from '../author-presentation.js';
 import type { StoredMessage } from '@animalabs/context-manager';
 import { appendAll } from '../append-all.js';
 /**
@@ -391,7 +391,7 @@ export function defaultReaderFraming(ctx: ReaderFramingContext): ContentBlock[] 
       .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
       .map((b) => b.text)
       .join('\n');
-    lines.push(authorLine(author, text));
+    lines.push(inExternalBlock(message.metadata) ? text : authorLine(author, text));
     const media = message.content.filter((b) => b.type !== 'text');
     if (media.length > 0) {
       flush();

@@ -673,7 +673,12 @@ The nonce is fresh per message (an injection's is a hash of its body, so an
 unchanged one stays unchanged) and the attributes come from host-side facts.
 Inside the block `<<external` / `<</external` lose their `<<`. The wake gate,
 the coalescer and the body digest read the body as the server sent it. A
-server id that names no server marks nothing. This is marking, not a sandbox.
+server id that names no server marks nothing.
+
+This is marking, not a sandbox. A body so long that it is stored in several
+rows has the opening marker in the first of them and the closing one in the
+last. A marker with an invisible character inside it is left as it is; its
+nonce still can't match the block's.
 
 #### Tool presence and toolsets (RFC-014)
 

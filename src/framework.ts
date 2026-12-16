@@ -517,7 +517,8 @@ const PRIMARY_IF_UNREAD_KEY = 'primaryIfUnread';
  * `primaryIfUnread` a module's write for an ephemeral run or a
  * conversation fork, which goes to the primary if its target never read it
  * (passesToPrimary), and `dendrite` the stamp of delivered agent mail, whose
- * `mailId` releases that held mail once the row lands (releaseLandedMail). A
+ * `mailId` releases that held mail once the row lands (releaseLandedMail),
+ * and `externalContent` a body stored in its block (inExternalBlock). A
  * server's metadata, a channel message's `metadata` or a
  * push event's `origin`, is stored without them, and the host writes its own
  * after it: MCPL SPEC §16.6 makes metadata the producer's untrusted claims,
@@ -529,6 +530,7 @@ const PRIMARY_IF_UNREAD_KEY = 'primaryIfUnread';
 const HOST_METADATA_KEYS = [
   'system', 'kind', 'draftOwner', 'draftIds', 'tuneOut', 'suppressed', 'coalescingSubject', 'firstView',
   'deferredWriteId', 'external', 'openaiResponsesItems', STORED_INJECTION_KEY, PRIMARY_IF_UNREAD_KEY, 'dendrite',
+  'externalContent',
 ] as const;
 
 /**
@@ -21290,6 +21292,7 @@ export class AgentFramework {
       authorName: event.author?.name || undefined,
       tags: event.tags,
     }, presented) ?? presented;
+    if (content !== presented) metadata.externalContent = true;
 
     // Admission (Dendrite §D, #232 root cause A): decided once, here, before
     // anything downstream acts — the hold, the wake gate, who may be woken,
@@ -23445,13 +23448,14 @@ export class AgentFramework {
       // for it.
       const suppressedBy = decision.suppressed ? { rule: decision.suppressed.rule, eventType: 'mcpl:push-event', source: event.serverId } : undefined;
       // What the server sent goes in the block; the invitation after it is the host's own.
-      const sent = event.content.length;
-      const stored = this.externalContent ? [...this.externalContent.mark({
+      const body = this.externalContent?.mark({
         serverId: event.serverId,
         where: String(event.origin?.channelName ?? event.origin?.channelId ?? event.featureSet),
         ...reportedAuthor(event.origin ?? {}),
         tags: event.tags,
-      }, content.slice(0, sent)), ...content.slice(sent)] : content;
+      }, event.content) ?? event.content;
+      if (body !== event.content) metadata.externalContent = true;
+      const stored = [...body, ...content.slice(event.content.length)];
       const id = this.addMessage('user', stored, AgentFramework.withStoredDigest(metadata, stored), {
         placement, audience: AgentFramework.inboundAudience(decision), ...(decision.held ? { heldFrom: [...decision.recipients] } : {}),
         ...(event.mayBeStored ? { mayBeStored: true as const } : {}),
@@ -42032,6 +42036,7 @@ export class AgentFramework {
 
     const dispatchRedactor = serverTextRedactor(config ?? {});
     let taken: TakenChange | undefined;
+    const marked = (read: ToolResult) => this.externalContent?.toolResult(serverId, toolName, read) ?? read;
     const failDispatch = (error: unknown) => {
       if (taken) {
         taken.toolsets.tell(taken.cs);
@@ -42047,13 +42052,17 @@ export class AgentFramework {
       this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
       // A request that couldn't be written is a failure, not a refusal: the
       // call had opened (RFC-007), and its error says it wasn't sent.
+      // Of a request's failures, only the server's own answer is outside text.
+      const own = raw instanceof McplRequestError && raw.outcome !== 'error-response';
+      const failure: ToolResult = { success: false, error: err.message, isError: true };
+      const failed = own ? failure : marked(failure);
       this.pushEvent({
         type: 'tool-result',
         callId: call.id,
         toolName: call.name,
         agentName,
         moduleName: `mcpl:${serverId}`,
-        result: { success: false, error: this.withActStateHint(call, serverId, raw, err.message), isError: true },
+        result: { ...failed, error: this.withActStateHint(call, serverId, raw, failed.error!) },
       });
     };
 
@@ -42070,7 +42079,6 @@ export class AgentFramework {
     // the script lane's exit (scriptResultAnswer). A standard peer's blocks
     // reach the script as sent.
     const forScript = this.scriptToolWaiters?.has(call.id) ?? false;
-    const marked = (read: ToolResult) => this.externalContent?.toolResult(serverId, toolName, read) ?? read;
     const reading = async (result: { content?: unknown; isError?: boolean; structuredContent?: unknown }, mcpl: boolean): Promise<ToolResult> => {
       if (!forScript || !Object.prototype.hasOwnProperty.call(result, 'structuredContent')) {
         return marked(await this.mcpToolResult(result, call.id, mcpl, serverId, call.name));

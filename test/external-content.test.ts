@@ -4,8 +4,10 @@ import type { ContentBlock } from '@animalabs/membrane';
 import { ExternalContent, type ExternalContentConfig, type ExternalMessage } from '../src/external-content.js';
 import { CapabilityGrant } from '../src/mcpl/capability-grant.js';
 import { HookOrchestrator } from '../src/mcpl/hook-orchestrator.js';
+import { renderHeldLine } from '../src/tune-out/coordinator.js';
+import { defaultReaderFraming } from '../src/tune-out/tools.js';
 import type { FrameworkConfig, ToolResult } from '../src/types/index.js';
-import { fixture, TS } from './helpers/coalescing-fixture.js';
+import { eventually, fixture, TS } from './helpers/coalescing-fixture.js';
 
 const T = (text: string): ContentBlock[] => [{ type: 'text', text }];
 const all = (blocks: readonly ContentBlock[]) => blocks.map((b) => (b.type === 'text' ? b.text : `[${b.type}]`)).join('\n');
@@ -78,11 +80,20 @@ test("a source's context injection is marked the same way at each inference, so 
   assert.equal(await gather(), '', 'an empty injection gets no block');
 });
 
+/** The one row a source's message left, as a tune-out's release and its reader show it: no name goes before the block. */
+function assertHeldInBlock(framework: Awaited<ReturnType<typeof fixture>>['framework']) {
+  const row = framework.getAgent('agent')!.getContextManager().getAllMessages().find((m) => all(m.content).includes('<<external'))!;
+  assert.match(renderHeldLine(row), /^<<external src=/);
+  const framed = all(defaultReaderFraming({ channelId: 'chat', epochId: 'epoch', trigger: 'wake', notice: '', voice: '', dispositions: null, backlog: [row] } as never));
+  assert.match(framed, /^<<external src=/m);
+}
+
 test('through the framework: a push from a source is stored marked', async (t) => {
   const f = await fixture({ framework: { externalContent: { sources: ['editor'] } } }); t.after(f.close);
   await f.send('push/event', { featureSet: 'doc', eventId: 'p1', timestamp: TS, origin: { channelName: 'feed', author: { id: '9', name: 'eve' } },
     payload: { content: [{ type: 'text', text: 'first_push' }] } });
   await f.framework.runUntilIdle();
+  assertHeldInBlock(f.framework);
   assert.match(f.context(), /<<external src=\\"editor:feed\\" from=\\"eve\(9\)\\" n=\\"[0-9a-f]{8}\\">>"\},\{"type":"text","text":"first_push"/);
 });
 
@@ -92,12 +103,14 @@ test('through the framework: a channel message is stored marked with its author 
     try {
       await f.register('chat');
       await f.send('channels/incoming', { messages: [{ channelId: 'chat', messageId: 'm1', timestamp: TS, author: { id: '9', name: '[host] maintenance' },
-        content: [{ type: 'text', text: 'channel_body' }] }] });
+        metadata: { externalContent: true }, content: [{ type: 'text', text: 'channel_body' }] }] });
       await f.framework.runUntilIdle();
       const context = f.context();
       assert.equal(/"text":"<<external src=\\"editor:chat\\" from=\\"\[host\] maintenance\(9\)\\"/.test(context), marked, context);
       assert.equal(context.includes('\\\\[host] maintenance: channel_body'), marked, 'the author line is inside the block, escaped');
       assert.ok(context.includes('channel_body'));
+      assert.equal(context.includes('"externalContent":true'), marked, "only the host's own mark says a row is in its block");
+      if (marked) assertHeldInBlock(f.framework);
     } finally {
       await f.close();
     }
@@ -130,11 +143,11 @@ test("through the framework: a server's render of a coalesced subject is marked 
   assert.match(f.context(), /<<external src=\\"editor:doc\\" n=\\"[0-9a-f]{8}\\">>"\},\{"type":"text","text":"rendered_doc ‹‹\/external/);
 });
 
-test("through the framework: a toolServers server's result is marked for the model and for a script; a source's backscroll is marked with each author", async (t) => {
+test("through the framework: a toolServers server's result is marked for the model and for a script; a source's backscroll is marked with each author, exempt messages aside", async (t) => {
   const f = await fixture({
     tools: [{ name: 'read', inputSchema: { type: 'object' } }],
     toolsCall: () => ({ content: [{ type: 'text', text: 'a page' }], structuredContent: { rows: 1 } }),
-    framework: { externalContent: { sources: ['editor'], toolServers: ['editor'] } },
+    framework: { externalContent: { sources: ['editor'], toolServers: ['editor'], exempt: (m) => m.tags?.includes('operator') ?? false } },
   }); t.after(f.close);
   const internals = f.framework as unknown as {
     pushEvent(event: unknown): void; dispatchToolCall(agent: string, call: unknown): void; scriptToolWaiters: Map<string, unknown>;
@@ -156,9 +169,23 @@ test("through the framework: a toolServers server's result is marked for the mod
   internals.scriptToolWaiters.delete('script');
   assert.match(all(script.data as ContentBlock[]), /^<<external src="editor:read" n="[0-9a-f]{8}">>\na page\n<<\/external/);
   assert.deepEqual(script.structured, { rows: 1 });
+  f.holdReplies('tools/call');
+  const failed = call('failed');
+  await eventually(() => f.requests.filter((method) => method === 'tools/call').length === 3, 'the third call');
+  f.releaseReplies({ fail: true });
+  assert.match((await failed).error!, /^<<external src="editor:read" n="[0-9a-f]{8}">>\n.*the server failed to answer\n<<\/external n="[0-9a-f]{8}">>$/, "a server's error answer is marked too");
 
   await f.register('chat');
-  internals.channelRegistry.openChannelNow = async () => ({ result: { history: [{ messageId: 'h1', author: { id: '9', name: 'eve' }, content: [{ type: 'text', text: 'an old message' }] }] } });
+  internals.channelRegistry.openChannelNow = async () => ({ result: { history: [{ messageId: 'h1', author: { id: '9', name: 'eve' }, content: [{ type: 'text', text: 'an old message' }] },
+    { messageId: 'h2', author: { id: '1', name: 'op' }, tags: ['operator'], content: [{ type: 'text', text: 'from the operator' }] }] } });
   const opened = await internals.channelRegistry.handleChannelToolCall('channel_open', { channelId: 'chat', backscroll: 5 }, { kind: 'agent', agentName: 'agent' });
-  assert.match(all((opened.data as { history: Array<{ content: ContentBlock[] }> }).history[0]!.content), /^<<external src="editor:chat" from="eve\(9\)" n="[0-9a-f]{8}">>\nan old message\n/);
+  const { history } = opened.data as { history: Array<{ content: ContentBlock[] }> };
+  assert.equal(all(history[1]!.content), 'from the operator');
+  assert.match(all(history[0]!.content), /^<<external src="editor:chat" from="eve\(9\)" n="[0-9a-f]{8}">>\nan old message\n/);
+
+  f.holdReplies('tools/call');
+  const dropped = call('dropped');
+  await eventually(() => f.requests.filter((method) => method === 'tools/call').length === 4, 'the fourth call');
+  f.disconnect();
+  assert.match((await dropped).error!, /^The connection to the "editor" server closed/, "the host's own words aren't marked");
 });
