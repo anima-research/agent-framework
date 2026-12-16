@@ -4,14 +4,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentFramework } from '../src/framework.js';
-import type { AgentConfig, Module, ModuleContext, ToolCall, ToolResult } from '../src/types/index.js';
+import type { AgentConfig, FrameworkConfig, Module, ModuleContext, ToolCall, ToolResult } from '../src/types/index.js';
 import { CapabilityGrant } from '../src/mcpl/capability-grant.js';
 import { ChannelRegistry } from '../src/mcpl/channel-registry.js';
 import { ToolLifecycleEmitter, type ToolLifecycleParams } from '../src/mcpl/tool-lifecycle.js';
 import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
 import { scriptCall } from './helpers/script-call.js';
 
-async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolCall) => Promise<ToolResult>, deferModule = false) {
+async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolCall) => Promise<ToolResult>, deferModule = false, options: Partial<FrameworkConfig> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-allowed-tools-'));
   const membrane = new MockMembrane();
   const effects: ToolCall[] = [];
@@ -41,6 +41,7 @@ async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolC
     agents: [{ name: 'assistant', model: 'test', systemPrompt: 'Test', sendSilencing: true, ...config }],
     modules: deferModule ? [] : [module], syncIntervalMs: 0, codeExecution: { enabled: true },
     conversations: { templateAgent: 'assistant', bind: { channel: 'mention' } },
+    ...options,
   });
   const traces: Array<Record<string, unknown>> = [];
   framework.onTrace((event) => traces.push(event as unknown as Record<string, unknown>));
@@ -802,6 +803,29 @@ test('a call denied at dispatch is refused, so a script is told it never ran', a
     assert.match(answer.refused ? answer.message : '', /probe--denied is not available to assistant/);
     assert.equal(h.effects.length, 0);
   } finally { await h.close(); }
+});
+
+test('a heartbeat tool denied by either of its names is refused under both, however it is called', async () => {
+  const names = ['heartbeat--heartbeat_status', 'mcpl--heartbeat--heartbeat_status'];
+  for (const denied of names) {
+    const h = await harness({ denyToolsAtDispatch: [denied] }, undefined, false, { heartbeat: true });
+    try {
+      const run = (name: string, input: Record<string, unknown> = {}) =>
+        h.framework.executeToolCall({ id: `run-${name}`, name, input, callerAgentName: 'assistant' });
+      for (const name of names) {
+        const [called] = await h.turn([{ id: `model-${name}`, name, input: {} }]);
+        assert.match(called.content, /is not available to assistant/, `the model's call of ${name}, with ${denied} denied`);
+        assert.match((await run(name)).error ?? '', /is not available to assistant/);
+        const pending = scriptCall(h.framework, 'assistant', name, {});
+        await h.framework.runUntilIdle();
+        assert.equal((await pending).refused, true);
+        // The other heartbeat tools still run, under either name.
+        assert.equal((await run(name.replace('heartbeat_status', 'reminder_list'))).success, true);
+      }
+      assert.equal((await run('toolsets--open', { toolset: 'settings' })).success, true);
+      assert.match((await run('toolsets--act', { tool: names[0], args: {} })).error ?? '', /is not available to assistant/);
+    } finally { await h.close(); }
+  }
 });
 
 test("a resident's call of its reader's tool is refused, so a script is told it never ran", async () => {

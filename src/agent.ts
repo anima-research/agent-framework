@@ -617,7 +617,10 @@ export class Agent {
    * (see AgentConfig.denyToolsAtDispatch).
    */
   deniesAtDispatch(toolName: string): boolean {
-    return this.deniedAtDispatch.has(toolName);
+    if (this.deniedAtDispatch.has(toolName)) return true;
+    // As in canUseTool: a heartbeat tool is one tool under either name.
+    const alias = heartbeatToolAlias(toolName);
+    return alias !== undefined && this.deniedAtDispatch.has(alias);
   }
 
   /** Whether a stored participant is this agent's own voice. */
