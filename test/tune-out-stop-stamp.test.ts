@@ -1175,7 +1175,8 @@ test("pin: the boot's own release of a hold past its wake budget, its end unreco
     assert.equal(h.holds.length, 1, 'premise: its end was not recorded');
     h.boot();
     assert.equal(textOf(h.unrecorded().at(-1)!.content),
-      `${opening(e)}A cancel of it that wasn't yours (wake budget exhausted (5)) ran: its release reached scout. ${STILL}]`);
+      `${opening(e)}A cancel of it that wasn't yours (wake budget exhausted (5)) ran: its release reached scout. Its end was not recorded, and that tune-out has ended since.]`,
+      'and it ends at this boot, its channel registered or not');
   } finally { h.stopAll(); }
 }));
 

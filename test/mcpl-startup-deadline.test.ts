@@ -66,7 +66,8 @@ async function server(t: TestContext, opts: { initializeDelayMs?: number; listDe
 
 const RAW_MODERN = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'modern-raw-server.mjs');
 
-async function create(t: TestContext, mcplServers: McplServerConfig[], mcplStartupWaitMs: number | undefined, traces?: TraceEvent[], more: Partial<FrameworkConfig> = {}, dir = mkdtempSync(join(tmpdir(), 'mcpl-startup-deadline-'))): Promise<AgentFramework> {
+async function create(t: TestContext, mcplServers: McplServerConfig[], mcplStartupWaitMs: number | undefined, traces?: TraceEvent[], more: Partial<FrameworkConfig> = {}, shared?: string): Promise<AgentFramework> {
+  const dir = shared ?? mkdtempSync(join(tmpdir(), 'mcpl-startup-deadline-'));
   const framework = await AgentFramework.create({
     storePath: join(dir, 'store'),
     membrane: new MockMembrane().asMembrane(),
@@ -80,7 +81,7 @@ async function create(t: TestContext, mcplServers: McplServerConfig[], mcplStart
   if (traces) framework.onTrace((event) => { traces.push(event); });
   t.after(async () => {
     await framework.stop();
-    rmSync(dir, { recursive: true, force: true });
+    if (shared === undefined) rmSync(dir, { recursive: true, force: true });
   });
   return framework;
 }
@@ -213,6 +214,8 @@ test('at a start, a tune-out on a server still connecting counts and a timed one
   await first.stop();
   const dead = await server(t, { initializeDelayMs: Infinity });
   const second = await create(t, [{ id: 'slow', url: dead.url }], 300, undefined, reader, dir);
+  // Hooks run in the order they are added: after both hosts have stopped.
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { tuneOutCoordinator } = second as unknown as { tuneOutCoordinator: TuneOutCoordinator };
   assert.deepEqual(tuneOutCoordinator.activeEpochIds().filter((id) => id !== 'timed'), ['open-ended']);
   await waitFor('the end of the tune-out', () => channels(second).getTuneOutState('slow', 'chat') === null);
