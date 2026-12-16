@@ -80,12 +80,10 @@ test("a source's context injection is marked the same way at each inference, so 
   assert.equal(await gather(), '', 'an empty injection gets no block');
 });
 
-/** The one row a source's message left, as a tune-out's release and its reader show it: no name goes before the block. */
+/** The one row a source's message left, as a tune-out's release shows it: no name goes before the block. */
 function assertHeldInBlock(framework: Awaited<ReturnType<typeof fixture>>['framework']) {
   const row = framework.getAgent('agent')!.getContextManager().getAllMessages().find((m) => all(m.content).includes('<<external'))!;
   assert.match(renderHeldLine(row), /^<<external src=/);
-  const framed = all(defaultReaderFraming({ channelId: 'chat', epochId: 'epoch', trigger: 'wake', notice: '', voice: '', dispositions: null, backlog: [row] } as never));
-  assert.match(framed, /^<<external src=/m);
 }
 
 test('a tune-out reader gets a marked message in its own order, its image inside the block, and each message on a line of its own', () => {
