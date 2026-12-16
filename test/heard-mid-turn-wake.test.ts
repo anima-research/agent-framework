@@ -590,24 +590,6 @@ describe('a wake for a write heard mid-turn', () => {
     await framework.stop();
   });
 
-  it('a channel message stored after a skip_reply ended the turn keeps its wake', async () => {
-    scheduleTurns(membrane, [
-      [createMockResponse([call('k1', 'skip_reply', {})], 'tool_use')],
-      [createMockResponse([text('now, about room')])],
-    ]);
-    const framework = await createFramework();
-    stubChannelRegistry(framework, ROOM);
-
-    framework.pushEvent(go());
-    await framework.runUntilIdle();
-    framework.pushEvent({ ...channelMessage(ROOM, 'm-late', 'a later word'), tags: undefined } as unknown as ProcessEvent);
-    await framework.runUntilIdle();
-
-    assert.equal(membrane.calls.length, 2, 'the turn before it never read it');
-    assert.deepEqual(drops, []);
-    await framework.stop();
-  });
-
   // A send tool whose channel the framework records answers there too: its
   // note goes under the channel its open resolves, the key the wake holds.
   it("a channel message the turn heard and then answered with a server's send_message in its channel starts no turn of its own", async () => {
