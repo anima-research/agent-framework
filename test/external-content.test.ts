@@ -88,6 +88,15 @@ function assertHeldInBlock(framework: Awaited<ReturnType<typeof fixture>>['frame
   assert.match(framed, /^<<external src=/m);
 }
 
+test('a tune-out reader gets a marked message as stored, its image in its place inside the block', () => {
+  const image = { type: 'image', source: { type: 'base64', mediaType: 'image/png', data: 'aGk=' } } as ContentBlock;
+  const content = new ExternalContent({ sources: ['chat'] }).mark({ serverId: 'chat', where: '#general' }, [...T('look at'), image, ...T('and answer')]);
+  assert.equal(content.length, 5, 'premise: it is marked');
+  const backlog = [{ participant: 'user', content, metadata: { externalContent: true } }];
+  const framed = defaultReaderFraming({ channelId: 'chat', epochId: 'epoch', trigger: 'wake', notice: '', voice: '', dispositions: null, backlog } as never);
+  assert.deepEqual(framed.slice(-5), content);
+});
+
 test('through the framework: a push from a source is stored marked', async (t) => {
   const f = await fixture({ framework: { externalContent: { sources: ['editor'] } } }); t.after(f.close);
   await f.send('push/event', { featureSet: 'doc', eventId: 'p1', timestamp: TS, origin: { channelName: 'feed', author: { id: '9', name: 'eve' } },

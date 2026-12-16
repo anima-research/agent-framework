@@ -677,8 +677,9 @@ server id that names no server marks nothing.
 
 This is marking, not a sandbox. A body so long that it is stored in several
 rows has the opening marker in the first of them and the closing one in the
-last. A marker with an invisible character inside it is left as it is; its
-nonce still can't match the block's.
+last, so once the first row is compressed into a summary, the rest stands with
+no opening marker. A marker with an invisible character inside it is left as
+it is; its nonce still can't match the block's.
 
 #### Tool presence and toolsets (RFC-014)
 

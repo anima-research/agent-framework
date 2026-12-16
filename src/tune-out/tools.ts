@@ -386,12 +386,18 @@ export function defaultReaderFraming(ctx: ReaderFramingContext): ContentBlock[] 
     if (lines.length > 0) content.push({ type: 'text', text: lines.splice(0).join('\n') });
   };
   for (const message of ctx.backlog) {
+    if (inExternalBlock(message.metadata)) {
+      // As stored, so an image of it stays inside its block too.
+      flush();
+      appendAll(content, message.content);
+      continue;
+    }
     const author = (message.metadata as { author?: { name?: string } } | undefined)?.author?.name ?? message.participant;
     const text = message.content
       .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
       .map((b) => b.text)
       .join('\n');
-    lines.push(inExternalBlock(message.metadata) ? text : authorLine(author, text));
+    lines.push(authorLine(author, text));
     const media = message.content.filter((b) => b.type !== 'text');
     if (media.length > 0) {
       flush();
