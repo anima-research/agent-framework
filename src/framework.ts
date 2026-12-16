@@ -7205,8 +7205,9 @@ export class AgentFramework {
     }
     return gate;
   }
-  /** A turn holds compression back only for an agent whose calls go one at a
-   *  time: held through every long turn, compression never catches up. */
+  /** A turn holds compression back only for an agent that sets
+   *  primaryWaitsForAuxiliary. For any other, compression would never catch
+   *  up during long turns. */
   private providerGateBlocked(agentName: string): boolean {
     const gate = this.providerGates.get(agentName);
     const turnHolds = (gate?.primaryDepth ?? 0) > 0 && this.agents.get(agentName)?.primaryWaitsForAuxiliary === true;
@@ -7220,6 +7221,7 @@ export class AgentFramework {
   }
   private acquirePrimaryProviderGate(agentName: string): void {
     const gate = this.providerGate(agentName); gate.primaryPending = false; gate.primaryDepth++;
+    this.flushAuxiliaryAdmission(agentName); // a call parked while the turn was pending starts beside it
   }
   private releasePrimaryProviderGate(agentName: string): void {
     const gate = this.providerGate(agentName); gate.primaryDepth = Math.max(0, gate.primaryDepth - 1);

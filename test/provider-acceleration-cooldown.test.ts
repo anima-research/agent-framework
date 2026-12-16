@@ -316,6 +316,63 @@ test('a history that needs summarizing is summarized while a long turn runs, not
   }
 });
 
+test('compression parked by a cooldown starts beside the turn the cooldown releases, not after it', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'af-parked-beside-turn-'));
+  let endTurn!: () => void;
+  const ended = new Promise<void>((resolve) => { endTurn = resolve; });
+  class AccelerationThenLongTurnMembrane extends AccelerationThenSuccessMembrane {
+    override streamYielding(request: NormalizedRequest): YieldingStream {
+      const stream = super.streamYielding(request);
+      return this.calls.length === 1 ? stream : new HeldStream(ended, [createMockResponse([{ type: 'text', text: 'recovered' }])]);
+    }
+  }
+  const membrane = new AccelerationThenLongTurnMembrane();
+  const framework = await AgentFramework.create({
+    storePath: join(dir, 'store.chronicle'), membrane: membrane.asMembrane(),
+    agents: [{ name: 'resident', model: 'test-model', systemPrompt: 'system' }],
+    modules: [new InputModule()], syncIntervalMs: 0, maintenanceIntervalMs: 0,
+  });
+  const internal = framework as unknown as {
+    providerAccelerationDefaultCooldownMs: number;
+    providerAccelerationJitterMs: number;
+    providerAccelerationCooldowns: Map<string, unknown>;
+    withAuxiliaryAdmission<T>(name: string, run: () => Promise<T>): Promise<T>;
+  };
+  internal.providerAccelerationDefaultCooldownMs = 1_000;
+  internal.providerAccelerationJitterMs = 0;
+  let turnOver = false;
+  framework.onTrace((event) => { if (event.type === 'inference:completed') turnOver = true; });
+  // Not waitFor: it waits for the framework to go idle, and the turn stays open.
+  const until = async (done: () => boolean, what: string) => {
+    const deadline = performance.now() + LONGER_THAN_ANY_START_MS;
+    while (!done()) {
+      assert.ok(performance.now() < deadline, what);
+      await sleep(10);
+    }
+  };
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let compression: Promise<void> | undefined;
+  try {
+    framework.start();
+    framework.pushEvent({ type: 'external-message', source: 'test', content: 'first', metadata: {} });
+    await until(() => internal.providerAccelerationCooldowns.size === 1, 'setup: the refusal starts a cooldown');
+    let compressed = false;
+    compression = internal.withAuxiliaryAdmission('resident', async () => { compressed = true; });
+    await sleep(10);
+    assert.equal(compressed, false, 'setup: the cooldown parks the compression call');
+    t.mock.timers.tick(1_000);
+    await until(() => membrane.calls.length === 2, 'the released turn starts');
+    await until(() => compressed, 'the parked compression call starts while that turn runs');
+    assert.equal(turnOver, false, 'the turn is still running');
+  } finally {
+    endTurn();
+    t.mock.timers.reset();
+    await compression;
+    await framework.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a resident waiting behind auxiliary work does not block another resident', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'af-provider-cross-agent-'));
   const membrane = new AlwaysSuccessMembrane();
