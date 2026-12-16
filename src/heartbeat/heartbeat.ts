@@ -112,9 +112,9 @@ export interface HeartbeatOptions {
    */
   importFrom?: { configPath?: string; remindersPath?: string };
   /** Text for each scheduled tick to bring below its message, asked for as the
-   *  tick falls due, and again when its delivery fails. The tick waits for a
-   *  promise as long as it takes, so the host must bound it. A tick goes
-   *  without it when this throws or rejects. */
+   *  tick falls due, and again when its delivery fails. The tick waits up to 30
+   *  seconds for a promise, and goes without the text after that, or when this
+   *  throws or rejects. A silent tick has no message, so it doesn't ask. */
   tickInput?: () => string | undefined | Promise<string | undefined>;
 }
 
@@ -148,6 +148,8 @@ const MIN_REMINDER_SECONDS = 5;
 const START_GRACE_MS = 10_000;
 /** A delivery that throws is tried again this much later. */
 const RETRY_MS = 60_000;
+/** How long a tick waits for the host's text. */
+const TICK_INPUT_MS = 30_000;
 /** A reminder delivered this late or later says when it was due. */
 const LATE_MS = 60_000;
 /** The longest wait a timer holds; longer ones are re-armed. */
@@ -577,7 +579,7 @@ export class Heartbeat {
     const at = this.state.nextFireAt;
     if (!this.started || this.state.settings.paused || at === null) return;
     this.cancelTick = callAt(Math.max(at, this.notBefore), this.now, () => {
-      if (!this.tickInput) return this.scheduledTick();
+      if (!this.tickInput || this.state.settings.deliveryMode === 'silent') return this.scheduledTick();
       // While the host's text is awaited, a pause, a new schedule or a stop cancels the tick as it would its timer.
       let cancelled = false;
       this.cancelTick = () => { cancelled = true; };
@@ -616,12 +618,18 @@ export class Heartbeat {
   }
 
   private async hostText(): Promise<string> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const text = await this.tickInput?.();
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`no answer in ${TICK_INPUT_MS / 1000} s`)), TICK_INPUT_MS);
+      });
+      const text = await Promise.race([this.tickInput?.(), late]);
       return text?.trim() ? `\n${text}` : '';
     } catch (err) {
       log(`tickInput failed, so the tick goes without it: ${err instanceof Error ? err.message : String(err)}`);
       return '';
+    } finally {
+      clearTimeout(timer);
     }
   }
 

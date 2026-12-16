@@ -149,7 +149,8 @@ describe('heartbeat: the tick', () => {
         tickInput: () => new Promise<string>((resolve) => { waiting.push(resolve); }),
       });
       hb.start();
-      mock.timers.tick(3 * 14400_000);
+      mock.timers.tick(14400_000);
+      mock.timers.tick(29_000);
       await settled();
       assert.equal(waiting.length, 1, `${name}: one tick waits`);
       cancel(hb);
@@ -162,6 +163,37 @@ describe('heartbeat: the tick', () => {
       assert.deepEqual(wakes.map((w) => w.text.split('\n')[1]), name === 'schedule' ? ['on the new schedule'] : []);
       hb.stop();
     }
+  });
+
+  it('waits 30 seconds for tickInput, then goes without it; a later answer fires nothing, and the next tick comes on time', async () => {
+    const waiting: Array<(text: string) => void> = [];
+    const { hb, wakes } = heartbeat({ tickInput: () => new Promise<string>((resolve) => { waiting.push(resolve); }) });
+    const texts = () => wakes.map((w) => w.text.split('\n').slice(1));
+    hb.start();
+    mock.timers.tick(14400_000);
+    mock.timers.tick(30_000 - 1);
+    await settled();
+    assert.deepEqual(texts(), []);
+    mock.timers.tick(1);
+    await settled();
+    assert.deepEqual(texts(), [[]]);
+    assert.equal(errors.filter((args) => args.join(' ').includes('no answer in 30 s')).length, 1);
+    waiting[0]!('late');
+    await settled();
+    mock.timers.tick(14400_000);
+    waiting[1]!('in time');
+    await settled();
+    assert.deepEqual(texts(), [[], ['in time']]);
+    hb.stop();
+  });
+
+  it('a silent tick does not ask tickInput', () => {
+    let asked = 0;
+    const { hb, wakes } = heartbeat({ defaults: { deliveryMode: 'silent' }, tickInput: () => { asked++; return 'unseen'; } });
+    hb.start();
+    mock.timers.tick(14400_000);
+    assert.deepEqual([wakes.length, asked], [1, 0]);
+    hb.stop();
   });
 
   it('asks tickInput again for a tick whose delivery failed', async () => {
