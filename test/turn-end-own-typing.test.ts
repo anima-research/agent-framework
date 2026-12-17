@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { MembraneError } from '@animalabs/membrane';
 import type { NormalizedRequest, StreamEvent, YieldingStream } from '@animalabs/membrane';
 import { AgentFramework } from '../src/index.js';
-import type { ChannelRef, ErrorAction, ErrorPolicy, EventResponse, InferenceRequest, Module, ProcessEvent, ToolDefinition, ToolResult, TraceEvent } from '../src/index.js';
+import type { Agent, ChannelRef, ErrorAction, ErrorPolicy, EventResponse, InferenceRequest, Module, ProcessEvent, ToolDefinition, ToolResult, TraceEvent } from '../src/index.js';
 import type { ContextInjection } from '@animalabs/context-manager';
 import type { NormalizedResponse } from '@animalabs/membrane';
 import { MockMembrane, MockYieldingStream, createMockResponse } from './helpers/mock-membrane.js';
@@ -26,6 +26,7 @@ type Internals = {
   turnRouting: Map<string, { typing?: ChannelRef }>;
   openLogical: Map<string, unknown>;
   recordTurnCheckpoint(agentName: string): unknown;
+  noticeHeadMoves(agent: Agent): void;
   noticeHeadMoves(agent: unknown): void;
 };
 
@@ -384,17 +385,20 @@ test("a continuation the inference policy drops ends its turn, which stops its o
 test("a handed-on turn whose continuation's start throws before its request is built stops its own channel, and the turn ends", async (t) => {
   const w = await world(t);
   w.framework.channels!.startTyping(bGeneral);
-  const record = w.i.recordTurnCheckpoint.bind(w.i);
-  let checkpoints = 0;
-  w.i.recordTurnCheckpoint = (name: string) => {
-    if (++checkpoints === 2) throw new Error('zz checkpoint write failed');
-    return record(name);
+  // A continuation's start records no checkpoint of its own (#1013), so the
+  // throw comes from a step every start takes before its compile.
+  const notice = w.i.noticeHeadMoves.bind(w.i);
+  let starts = 0;
+  w.i.noticeHeadMoves = (agent: Agent) => {
+    if (++starts === 2) throw new Error('zz head-move notice failed');
+    return notice(agent);
   };
   w.membrane.next('scout', restarts());
   w.wake('scout', aGeneral);
   await until('the restart', () => w.traces.some((e) => e.type === 'inference:stream_restarted'));
-  await until('the turn to end', () => checkpoints >= 2 && w.turnEnded('scout'));
+  await until('the turn to end', () => starts >= 2 && w.turnEnded('scout'));
   await afterTeardown();
+  assert.equal(starts, 2, 'control: the throw came at the second start, and no start followed it');
   assert.equal(w.stopsAt(aGeneral), 1, w.typing.join(', '));
   assert.equal(w.stopsAt(bGeneral), 0, w.typing.join(', '));
   assert.equal(w.i.openLogical.has('scout'), false, 'the thrown failure settled the turn: its logical turn is closed');
