@@ -13,6 +13,7 @@
  * - Loop prevention: rejects inference/request while inside a hook
  */
 
+import type { ExternalContent } from '../external-content.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import { convertBlocks } from './convert-block.js';
 import { markedText } from '../supplied-text.js';
@@ -98,7 +99,12 @@ export class HookOrchestrator {
   /** Server and namespace pairs already told that a system injection held a block that isn't text. */
   private readonly notShownWarned = new Set<string>();
 
-  constructor(registry: McplServerRegistry, featureSetManager: FeatureSetManager) {
+  constructor(
+    registry: McplServerRegistry,
+    featureSetManager: FeatureSetManager,
+    /** Marks a source's injections as external (FrameworkConfig.externalContent). */
+    private readonly externalContent?: ExternalContent,
+  ) {
     this.registry = registry;
     this.featureSetManager = featureSetManager;
   }
@@ -255,7 +261,10 @@ export class HookOrchestrator {
             continue;
           }
           if (typeof mcplInj.namespace !== 'string') this.readNamespace(server.id, mcplInj.namespace);
-          const injection = convertMcplInjection(mcplInj, server.id);
+          const converted = convertMcplInjection(mcplInj, server.id);
+          const injection = this.externalContent?.isSource(server.id)
+            ? { ...converted, content: this.externalContent.mark({ serverId: server.id, where: typeof converted.namespace === 'string' ? converted.namespace : converted.position }, converted.content) }
+            : converted;
           if (injection.position === 'system') this.noteBlocksNotShown(server.id, mcplInj.namespace, injection.content);
           injections.push(injection);
         } catch (error) {

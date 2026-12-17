@@ -214,6 +214,11 @@ export function assertThinkingBinding(setting: string, value: AgentConfig['think
 export function assertAgentSwitches(config: AgentConfig): void {
   const agent = `Agent "${config.name}"`;
   assertBooleanSetting(
+    `${agent} compressionSystemPrompt`,
+    config.compressionSystemPrompt,
+    'true serves the agent\'s own compressor its current system prompt, and false or leaving it out keeps the compressor\'s requests as they were',
+  );
+  assertBooleanSetting(
     `${agent} promptCaching`,
     config.promptCaching,
     'true or leaving it out marks requests for prompt caching, and false leaves the markers off, for transports that refuse them',
@@ -515,6 +520,9 @@ export class Agent {
   /** Told when that changes (the framework records it beside the persisted budget). */
   private compiledBudgetListener?: (budget: number, fit: boolean) => boolean;
   private contextManager: ContextManager;
+  /** AgentConfig.compressionSystemPrompt (serveCompressionSystemPrompt). */
+  private readonly compressionSystemPrompt: boolean;
+  private compressionSystemPromptUnsupported = false;
   private membrane: Membrane;
 
   constructor(
@@ -563,6 +571,10 @@ export class Agent {
     this.configuredContextBudgetTokens = config.contextBudgetTokens;
     this.contextManager = contextManager;
     this.membrane = membrane;
+    this.compressionSystemPrompt = config.compressionSystemPrompt === true;
+    // Before any compression the manager runs on its own (a first
+    // activation's, or maintenance's).
+    this.serveCompressionSystemPrompt([]);
     const hot = this.getHotContextSettings();
     this.configuredTailTokens = hot?.tailTokens;
     this.configuredTransitionPaceTokens = hot?.transitionPaceTokens;
@@ -1443,7 +1455,8 @@ export class Agent {
    * draft resend, or a send tool whose channel the framework records), on
    * the branch it was taken on. A wake that carries a channel, unless it's
    * marked ambient (InferenceRequest.ambient), keeps its turn unless the
-   * agent spoke there after reading the row the wake is for. It
+   * agent spoke there after reading the row the wake is for, or ended a turn
+   * that would have spoken there by skip_reply (declinedThrough). It
    * lives as long as this Agent: an agent made again starts it empty, and
    * such a wake then stays.
    */
@@ -1471,15 +1484,43 @@ export class Agent {
   }
 
   /**
+   * Per destination (by its key), the newest answered watermark of a turn
+   * that the agent ended by calling skip_reply while that destination was
+   * where the turn's speech went: its choice not to reply there to what it
+   * had read. A wake for a row in that channel that the mark covers has
+   * been answered as a publish there would answer it (publishedThrough).
+   * One in another channel keeps its wake: declining the turn's own
+   * conversation answers nothing it glimpsed elsewhere.
+   */
+  private declinedThrough = new Map<string, ReadMark>();
+
+  /** A turn whose speech went to `destination` (its key) ended by
+   *  skip_reply, having read through `readThrough`. Replaced as
+   *  notePublished's marks are. */
+  noteDeclined(destination: string, readThrough: ReadMark | null): void {
+    if (!readThrough) return;
+    const noted = this.declinedThrough.get(destination);
+    if (noted && markAtOrAfter(noted, readThrough) === true) return;
+    this.declinedThrough.set(destination, readThrough);
+  }
+
+  /** Whether a turn whose speech went to `destination` ended by skip_reply
+   *  having read `row`, as `cm` says. A mark that can't say says no. */
+  declinedAfterReading(destination: string, row: MarkedRow, cm: MarkCm): boolean {
+    const noted = this.declinedThrough.get(destination);
+    return !!noted && covers(noted, cm, row) === 'covered';
+  }
+
+  /**
    * Every read mark this agent holds: its consumed, shown and answered
-   * watermarks and the mark noted for each destination it published into,
-   * each mark once (two of them are often the one mark). A redo on the
+   * watermarks and the mark noted for each destination it published into
+   * or declined in (skip_reply), each mark once (two of them are often the one mark). A redo on the
    * window (AgentFramework.redo) reads which of them covered the rows it
    * puts back, and gives those marks again (replaceReadMarks).
    */
   heldReadMarks(): ReadMark[] {
     const held = new Set<ReadMark>();
-    for (const mark of [this.consumedWatermark, this.shownWatermark, this.answeredWatermark, ...this.publishedThrough.values()]) {
+    for (const mark of [this.consumedWatermark, this.shownWatermark, this.answeredWatermark, ...this.publishedThrough.values(), ...this.declinedThrough.values()]) {
       if (mark) held.add(mark);
     }
     return [...held];
@@ -1502,9 +1543,11 @@ export class Agent {
     }
     this.shownWatermark = swap(this.shownWatermark);
     this.answeredWatermark = swap(this.answeredWatermark);
-    for (const [destination, mark] of this.publishedThrough) {
-      const next = replacements.get(mark);
-      if (next) this.publishedThrough.set(destination, next);
+    for (const marks of [this.publishedThrough, this.declinedThrough]) {
+      for (const [destination, mark] of marks) {
+        const next = replacements.get(mark);
+        if (next) marks.set(destination, next);
+      }
     }
   }
 
@@ -2029,11 +2072,15 @@ export class Agent {
       .filter((injection) => injection.position === 'system')
       .flatMap((injection) => injection.content));
     const assemble = async (): Promise<NormalizedRequest> => {
+      this.serveCompressionSystemPrompt((injections ?? [])
+        .filter((injection) => injection.position === 'system')
+        .flatMap((injection) => injection.content));
       const compiled = await this.toolResultGuard.afterAnnotations(
         () => this.compileWithInjections(budget, injections, binding.thinkingBinding ? binding : undefined));
       // What it holds of the stored injections is what the agent last saw.
       this.noteRenderedInjections(compiled);
       const { systemInjections } = compiled;
+      this.serveCompressionSystemPrompt(systemInjections);
       // The framework's own pricing stamp never goes out (thinking-token-stamp.ts);
       // the agent's own turns are then presented under its name (presentOwnTurns).
       const messages = this.presentOwnTurns(this.foreignRoundsAsSent(withoutTokenEstimates(compiled.messages)));
@@ -2208,6 +2255,8 @@ export class Agent {
         })
       : undefined;
     const binding = this.bindingCompileOptions(availableTools, prospectiveSystemInjections);
+    // A preview's injections are hypothetical: they don't reach the compressor.
+    if (!options.dryRun) this.serveCompressionSystemPrompt(prospectiveSystemInjections);
     const compiledResult = await this.compileWithInjections(
       budget,
       injections,
@@ -2221,6 +2270,7 @@ export class Agent {
     );
     let { messages } = compiledResult;
     const { systemInjections } = compiledResult;
+    if (!options.dryRun) this.serveCompressionSystemPrompt(systemInjections);
     // It counts what the compile selected, so a preview's stand-ins
     // (appendedMessages, below) aren't in it.
     const { renderStats } = compiledResult;
@@ -2823,6 +2873,25 @@ export class Agent {
    * orchestrator tells a server's operator once per server and namespace,
    * and the module registry tells a module's once per module and namespace.
    */
+  /**
+   * AgentConfig.compressionSystemPrompt: the prompt the agent's requests
+   * carry with these injections, for its context manager's compression
+   * calls. Called before a compile with the injections it is given, so the
+   * compressions it runs read them, and after it with those it rendered.
+   */
+  private serveCompressionSystemPrompt(systemInjections: ContentBlock[]): void {
+    if (!this.compressionSystemPrompt) return;
+    const cm = this.contextManager as unknown as { replaceSystemPrompt?: (text: string | undefined) => void };
+    if (typeof cm.replaceSystemPrompt !== 'function') {
+      if (!this.compressionSystemPromptUnsupported) {
+        this.compressionSystemPromptUnsupported = true;
+        console.warn(`[agent] ${this.name}: compressionSystemPrompt is set, but its context manager has no replaceSystemPrompt (a context-manager release after 0.30); its compressor's requests are unchanged`);
+      }
+      return;
+    }
+    cm.replaceSystemPrompt(this.buildSystemPrompt(systemInjections));
+  }
+
   private buildSystemPrompt(systemInjections: ContentBlock[]): string {
     if (systemInjections.length === 0) {
       return this.systemPrompt;

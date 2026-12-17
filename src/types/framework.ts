@@ -7,6 +7,7 @@ import type { McplServerConfig, InferenceRoutingPolicy } from '../mcpl/types.js'
 import type { ConversationRouterConfig } from '../mcpl/conversation-router.js';
 import type { GateOptions } from '../gate/types.js';
 import type { InferenceBoundsOptions } from '../inference-bounds.js';
+import type { ExternalContentConfig } from '../external-content.js';
 
 // Re-export trace types
 export type { TraceEvent, TraceEventListener } from './trace.js';
@@ -214,6 +215,17 @@ export interface FrameworkConfig {
   };
 
   /**
+   * Mark what the named MCPL servers bring in as outside content: their
+   * channel messages, pushes, `channel_open` backscroll and context
+   * injections (`sources`), and the tool results of `toolServers`. Optional
+   * size cap (`cap`, `capToolResults`), with full texts saved in the agent's
+   * workspace, and a per-sender flood hold (`flood`) that never holds a
+   * message addressed to the agent (external-content.ts). Off when absent:
+   * everything reaches the agent as the server sent it.
+   */
+  externalContent?: ExternalContentConfig;
+
+  /**
    * IANA zone of the agent's wall clock: it renders wall-clock times for the
    * agent, and it sets where clock rows' boundaries fall (AgentConfig.clock,
    * counted from local midnight here). Stored/protocol timestamps remain
@@ -367,7 +379,9 @@ export interface FrameworkConfig {
    * Holds are served in slices of at most 10 minutes. When a slice expires
    * the hook is consulted again with the same error, before any inference is
    * attempted; it extends the hold by returning another, or releases it by
-   * returning undefined. Must be synchronous and cheap; a throwing hook is
+   * returning undefined. A host whose reason to hold changes sooner asks
+   * again at once with `AgentFramework.reconsultHostProviderHolds()`. Must
+   * be synchronous and cheap; a throwing hook is
    * treated as "no hold".
    */
   providerHold?: ProviderHoldHook;
@@ -443,6 +457,22 @@ export interface FrameworkConfig {
 
   /** MCPL server configurations. If omitted or empty, no MCPL subsystems are created. */
   mcplServers?: McplServerConfig[];
+
+  /**
+   * How long create() waits for the startup MCPL connects, in milliseconds.
+   * Unset or `Infinity` (the default): each connect, and then the first
+   * tools/list, is waited for in turn, however long they take.
+   *
+   * With a number, the connects run at once and are waited for at most this
+   * long. One still under way goes on in the background (listMcplServers
+   * says `connecting`), and is opened and listed when it settles. The first
+   * tools/list then asks every server at once and publishes what has
+   * answered by the same deadline, or 5 s after the connects if that is
+   * later, so create() can take up to about this long plus 10 s. A late
+   * answer's tools are offered when it comes. A value of 2^31 ms or more
+   * waits for every server; a negative or non-numeric one is refused.
+   */
+  mcplStartupWaitMs?: number;
 
   /**
    * Client-side programmatic tool calling (`code_execution` tool). Omitted or

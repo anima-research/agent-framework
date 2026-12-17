@@ -448,6 +448,18 @@ export interface McplServerConfig {
   reconnect?: boolean;
 
   /**
+   * For a server whose tool calls are safe to repeat (one that answers a
+   * repeated call as it answered the first): a tool call whose connection
+   * closed before the server answered is sent once more when this host has
+   * reconnected, instead of failing with "whether the request took effect
+   * is unknown". The call waits for the reconnect at most the server's
+   * `requestTimeoutMs`, and fails as before if it doesn't come. Needs
+   * `reconnect`. A legacy MCPL server's calls only; a modern server ignores
+   * it. Default false.
+   */
+  resendUnansweredCalls?: boolean;
+
+  /**
    * Base interval between reconnection attempts in milliseconds.
    * The actual delay doubles with each consecutive failure (with ±25% jitter)
    * up to `reconnectMaxIntervalMs`, and resets after a successful handshake
@@ -491,6 +503,19 @@ export interface McplServerConfig {
    * cancellation is requested and the outcome is unknown.
    */
   requestTimeoutMs?: number;
+
+  /**
+   * A ws(s):// server's keepalive. The host pings the server every `pingMs`
+   * and ends the socket once `deadMs` worth of pings in a row have gone
+   * unanswered (anything heard from the server, a pong, a ping or a frame,
+   * counts as an answer), so a link that died without a close frame closes
+   * within about `deadMs + pingMs`, and a server with `reconnect` is dialed
+   * again. Raise them for a server that can't answer a ping while it works
+   * (one that runs each call inline in its socket loop) or that sends frames
+   * that take long to arrive; `false` turns the keepalive off. Defaults:
+   * pingMs 15000, deadMs 45000. Other transports ignore it.
+   */
+  keepalive?: false | { pingMs?: number; deadMs?: number };
 
   /**
    * Optional callback to filter which incoming channel messages should trigger
