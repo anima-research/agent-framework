@@ -38356,7 +38356,8 @@ export class AgentFramework {
     // neither on server order nor on the sum of the handshakes — a server
     // that doesn't answer initialize costs its own timeout, not every server
     // after it its wait too (#1128).
-    const settled = await Promise.allSettled(serverConfigs.map(async (config) => {
+    // (With no servers nothing is awaited, as before: a start with none stays synchronous through here.)
+    const settled = serverConfigs.length === 0 ? [] : await Promise.allSettled(serverConfigs.map(async (config) => {
       try {
         await this.connectMcplServerInternal(config, true);
       } catch (error) {
