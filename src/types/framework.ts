@@ -467,7 +467,7 @@ export interface FrameworkConfig {
    */
   mcplStartupWaitMs?: number;
 
-  /** Whether the host resumes this run, which its restart cut off, by itself. The run's recipient is then told so, and gets no turn for it. */
+  /** Whether the host resumes this run, which its restart cut off, by itself. Asked once of each run the restart notice names: its recipient is then told so, and gets no turn for it. */
   resumesInterrupted?: (record: import('../dendrite/types.js').AgentRecord) => boolean;
 
   /**
