@@ -7,7 +7,6 @@ import type { McplServerConfig, InferenceRoutingPolicy } from '../mcpl/types.js'
 import type { ConversationRouterConfig } from '../mcpl/conversation-router.js';
 import type { GateOptions } from '../gate/types.js';
 import type { InferenceBoundsOptions } from '../inference-bounds.js';
-import type { ExternalContentConfig } from '../external-content.js';
 
 // Re-export trace types
 export type { TraceEvent, TraceEventListener } from './trace.js';
@@ -213,9 +212,6 @@ export interface FrameworkConfig {
   speech?: {
     locus?: 'delivery' | 'latest-inbound';
   };
-
-  /** Mark what the named MCPL servers bring in as external content (README, "External content marking"). Off when absent. */
-  externalContent?: ExternalContentConfig;
 
   /**
    * IANA zone of the agent's wall clock: it renders wall-clock times for the

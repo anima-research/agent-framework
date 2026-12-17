@@ -30,12 +30,6 @@ export function authorNamed(metadata: Record<string, unknown> | MessageMetadata 
   return typeof name === 'string' && name.length > 0 ? name : undefined;
 }
 
-/** Whether the host stored the body in its block (FrameworkConfig.externalContent): the block names its
- *  author, and a name put before it would read as the host's own words. */
-export function inExternalBlock(metadata: Record<string, unknown> | MessageMetadata | undefined): boolean {
-  return (metadata as Record<string, unknown> | undefined)?.externalContent === true;
-}
-
 /** Whether `text` already begins with the author's own line: `Name:` then a space or the end. */
 export function beginsWithAuthor(author: string, text: string): boolean {
   if (!text.startsWith(author) || text.charAt(author.length) !== ':') return false;

@@ -16,7 +16,6 @@
 import { NOTICE_TAG } from '../notice-tags.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import { convertBlocks } from './convert-block.js';
-import { reportedAuthor, type ExternalContent } from '../external-content.js';
 import { cutToFit, markedText, markNoticeOpenings, nameToTypeBack, quotedValue, showsAsItself, suppliedValue } from '../supplied-text.js';
 import type { JsStore } from '@animalabs/chronicle';
 import { isDeepStrictEqual } from 'node:util';
@@ -1051,8 +1050,6 @@ interface ChannelRegistryOptions {
    * decision, so a held message never forms a gate batch (issue #232 gap 3).
    */
   shouldTriggerInference?: (content: string, metadata: Record<string, unknown>) => boolean;
-  /** Marks a source's `channel_open` backscroll as external (FrameworkConfig.externalContent). */
-  externalContent?: ExternalContent;
   /**
    * Whether the most recent delivered inbound message is a fallback speech
    * locus for turns that have none of their own (`speech.locus:
@@ -1307,7 +1304,6 @@ export class ChannelRegistry {
     op?: 'start' | 'stop',
   ) => void;
   private shouldTriggerInference?: (content: string, metadata: Record<string, unknown>) => boolean;
-  private externalContent?: ExternalContent;
   private readonly latestInboundLocus: boolean;
   private onToolClose?: ToolCloseHook;
   private focusChannelResolver?: () => ChannelRef | null;
@@ -1754,7 +1750,6 @@ export class ChannelRegistry {
     this.emitTraceFn = emitTraceFn;
     this.sendTypingFn = options?.sendTypingFn;
     this.shouldTriggerInference = options?.shouldTriggerInference;
-    this.externalContent = options?.externalContent;
     this.latestInboundLocus = options?.latestInboundLocus === true;
     this.onToolClose = options?.onToolClose;
     this.focusChannelResolver = options?.focusChannelResolver;
@@ -4625,20 +4620,6 @@ export class ChannelRegistry {
     };
   }
 
-  /** A source's backscroll, each item's content marked as a delivered message's is (FrameworkConfig.externalContent). */
-  private externalHistory(entry: ChannelEntry, history: unknown[]): unknown[] {
-    const external = this.externalContent;
-    if (!external) return history;
-    return history.map((item) => {
-      const content = (item as { content?: unknown } | null)?.content;
-      if (typeof content !== 'string' && !Array.isArray(content)) return item;
-      const record = item as Record<string, unknown>;
-      const tags = Array.isArray(record.tags) ? record.tags as string[] : undefined;
-      const message = { serverId: entry.serverId, where: entry.descriptor.label || entry.descriptor.id, ...reportedAuthor(record), tags };
-      return { ...record, content: external.mark(message, content) };
-    });
-  }
-
   /**
    * Record durable desired-open intent, then queue the channel's lifecycle
    * work (applyDesiredChannelState), which tells the server to subscribe and
@@ -5488,7 +5469,7 @@ export class ChannelRegistry {
           channelId: input.channelId,
           serverId: entry.serverId,
           status: alreadyDesiredOpen ? 'reconciled' : 'opened',
-          ...(result.history ? { history: this.externalHistory(entry, markedHistory(result.history)) } : {}),
+          ...(result.history ? { history: markedHistory(result.history) } : {}),
           ...(result.historyTruncated ? { historyTruncated: true } : {}),
         },
       };

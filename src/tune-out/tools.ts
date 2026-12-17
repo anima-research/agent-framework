@@ -1,5 +1,5 @@
 import type { ContentBlock } from '@animalabs/membrane';
-import { authorLine, inExternalBlock } from '../author-presentation.js';
+import { authorLine } from '../author-presentation.js';
 import type { StoredMessage } from '@animalabs/context-manager';
 import { appendAll } from '../append-all.js';
 /**
@@ -386,14 +386,6 @@ export function defaultReaderFraming(ctx: ReaderFramingContext): ContentBlock[] 
     if (lines.length > 0) content.push({ type: 'text', text: lines.splice(0).join('\n') });
   };
   for (const message of ctx.backlog) {
-    if (inExternalBlock(message.metadata)) {
-      // In its own order, so an image of it stays inside its block too.
-      for (const block of message.content) {
-        if (block.type === 'text') lines.push(block.text);
-        else { flush(); content.push(block); }
-      }
-      continue;
-    }
     const author = (message.metadata as { author?: { name?: string } } | undefined)?.author?.name ?? message.participant;
     const text = message.content
       .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')

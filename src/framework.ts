@@ -517,8 +517,7 @@ const PRIMARY_IF_UNREAD_KEY = 'primaryIfUnread';
  * `primaryIfUnread` a module's write for an ephemeral run or a
  * conversation fork, which goes to the primary if its target never read it
  * (passesToPrimary), and `dendrite` the stamp of delivered agent mail, whose
- * `mailId` releases that held mail once the row lands (releaseLandedMail),
- * and `externalContent` a body stored in its block (inExternalBlock). A
+ * `mailId` releases that held mail once the row lands (releaseLandedMail). A
  * server's metadata, a channel message's `metadata` or a
  * push event's `origin`, is stored without them, and the host writes its own
  * after it: MCPL SPEC §16.6 makes metadata the producer's untrusted claims,
@@ -530,7 +529,6 @@ const PRIMARY_IF_UNREAD_KEY = 'primaryIfUnread';
 const HOST_METADATA_KEYS = [
   'system', 'kind', 'draftOwner', 'draftIds', 'tuneOut', 'suppressed', 'coalescingSubject', 'firstView',
   'deferredWriteId', 'external', 'openaiResponsesItems', STORED_INJECTION_KEY, PRIMARY_IF_UNREAD_KEY, 'dendrite',
-  'externalContent',
 ] as const;
 
 /**
@@ -1147,7 +1145,6 @@ import {
   type DiscordAwarenessSettlement,
 } from './recovery/discord-awareness-outbox.js';
 import { anchorBefore, resultsOfAnchoredCalls } from './recovery/offline-branch.js';
-import { ExternalContent, reportedAuthor } from './external-content.js';
 import {
   OperatorActionError,
   OperatorLog,
@@ -5131,8 +5128,6 @@ export class AgentFramework {
   private tuneOutAnnounce = true;
   /** `speech.locus`: where prose goes when nothing names a destination (see FrameworkConfig). */
   private speechLocus: 'delivery' | 'latest-inbound' = 'delivery';
-  /** FrameworkConfig.externalContent, built once at create. */
-  private externalContent?: ExternalContent;
   /** `subconscious.reader: 'forks'`: the reader is a succession of forks (Dendrite). */
   private readerForks = false;
   private readerForkCounter = 0;
@@ -6020,7 +6015,6 @@ export class AgentFramework {
     framework.beforeDerive = config.dendrite?.beforeDerive;
     framework.derivationNoticeHook = config.dendrite?.derivationNotice;
     framework.speechLocus = config.speech?.locus ?? 'delivery';
-    framework.externalContent = config.externalContent && new ExternalContent(config.externalContent);
     framework.tuneOutOffered = !!config.subconscious?.enabled;
     framework.tuneOutAnnounce = config.tuneOut?.announce !== false;
 
@@ -21429,16 +21423,7 @@ export class AgentFramework {
     // anonymous `user`, so a body stored bare reaches the model as
     // `user: <text>` with the author nowhere (Weft's rig, 2026-10-13). A
     // server that renders the name into the text itself is left as is.
-    const presented = presentAuthor({ participant: 'user', content: event.content, metadata }).content;
-    // The author line goes inside the block (FrameworkConfig.externalContent).
-    const content = this.externalContent?.mark({
-      serverId: event.serverId,
-      where: String(event.metadata?.channelName ?? event.channelId),
-      authorId: event.author?.id || undefined,
-      authorName: event.author?.name || undefined,
-      tags: event.tags,
-    }, presented) ?? presented;
-    if (content !== presented) metadata.externalContent = true;
+    const content = presentAuthor({ participant: 'user', content: event.content, metadata }).content;
 
     // Admission (Dendrite §D, #232 root cause A): decided once, here, before
     // anything downstream acts — the hold, the wake gate, who may be woken,
@@ -23593,16 +23578,7 @@ export class AgentFramework {
       // (suppressedRow) and rendered nowhere; admission decided nothing else
       // for it.
       const suppressedBy = decision.suppressed ? { rule: decision.suppressed.rule, eventType: 'mcpl:push-event', source: event.serverId } : undefined;
-      // What the server sent goes in the block; the invitation after it is the host's own.
-      const body = this.externalContent?.mark({
-        serverId: event.serverId,
-        where: String(event.origin?.channelName ?? event.origin?.channelId ?? event.featureSet),
-        ...reportedAuthor(event.origin ?? {}),
-        tags: event.tags,
-      }, event.content) ?? event.content;
-      if (body !== event.content) metadata.externalContent = true;
-      const stored = [...body, ...content.slice(event.content.length)];
-      const id = this.addMessage('user', stored, AgentFramework.withStoredDigest(metadata, stored), {
+      const id = this.addMessage('user', content, AgentFramework.withStoredDigest(metadata, content), {
         placement, audience: AgentFramework.inboundAudience(decision), ...(decision.held ? { heldFrom: [...decision.recipients] } : {}),
         ...(event.mayBeStored ? { mayBeStored: true as const } : {}),
         ...(suppressedBy ? { suppressedBy } : {}),
@@ -38254,7 +38230,7 @@ export class AgentFramework {
     this.featureSetManager = new FeatureSetManager(
       (event) => this.emitTrace(event),
     );
-    this.hookOrchestrator = new HookOrchestrator(this.mcplServerRegistry, this.featureSetManager, this.externalContent);
+    this.hookOrchestrator = new HookOrchestrator(this.mcplServerRegistry, this.featureSetManager);
     this.toolLifecycleEmitter = new ToolLifecycleEmitter({
       observers: () => this.mcplServerRegistry?.getAllServers() ?? [],
       configFor: (serverId) => this.mcplServerConfigs.get(serverId)?.toolLifecycle,
@@ -38328,7 +38304,6 @@ export class AgentFramework {
           }
         },
         shouldTriggerInference: triggerFilter,
-        externalContent: this.externalContent,
         latestInboundLocus: this.speechLocus === 'latest-inbound',
         // A tool close of the channel an all-except hold excepts ends that
         // hold through the cancel flow, since there is nothing left to speak
@@ -42315,7 +42290,6 @@ export class AgentFramework {
 
     const dispatchRedactor = serverTextRedactor(config ?? {});
     let taken: TakenChange | undefined;
-    const marked = (read: ToolResult) => this.externalContent?.toolResult(serverId, toolName, read) ?? read;
     const failDispatch = (error: unknown) => {
       if (taken) {
         taken.toolsets.tell(taken.cs);
@@ -42331,17 +42305,13 @@ export class AgentFramework {
       this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
       // A request that couldn't be written is a failure, not a refusal: the
       // call had opened (RFC-007), and its error says it wasn't sent.
-      // Of a request's failures, only the server's own answer is outside text.
-      const own = raw instanceof McplRequestError && raw.outcome !== 'error-response';
-      const failure: ToolResult = { success: false, error: err.message, isError: true };
-      const failed = own ? failure : marked(failure);
       this.pushEvent({
         type: 'tool-result',
         callId: call.id,
         toolName: call.name,
         agentName,
         moduleName: `mcpl:${serverId}`,
-        result: { ...failed, error: this.withActStateHint(call, serverId, raw, failed.error!) },
+        result: { success: false, error: this.withActStateHint(call, serverId, raw, err.message), isError: true },
       });
     };
 
@@ -42360,9 +42330,9 @@ export class AgentFramework {
     const forScript = this.scriptToolWaiters?.has(call.id) ?? false;
     const reading = async (result: { content?: unknown; isError?: boolean; structuredContent?: unknown }, mcpl: boolean): Promise<ToolResult> => {
       if (!forScript || !Object.prototype.hasOwnProperty.call(result, 'structuredContent')) {
-        return marked(await this.mcpToolResult(result, call.id, mcpl, serverId, call.name));
+        return this.mcpToolResult(result, call.id, mcpl, serverId, call.name);
       }
-      const direct = marked(AgentFramework.directToolResult(result, serverId, call.name));
+      const direct = AgentFramework.directToolResult(result, serverId, call.name);
       if (mcpl) {
         if (!Array.isArray(direct.data)) return direct;
         // Each block by the classifier, then what's nested in each, at any

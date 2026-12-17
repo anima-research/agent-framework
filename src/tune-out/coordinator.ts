@@ -18,7 +18,7 @@
 import { NOTICE_TAG } from '../notice-tags.js';
 import { cutToFit, quotedValue, suppliedValue } from '../supplied-text.js';
 import { randomUUID } from 'node:crypto';
-import { authorLine, authorNamed, beginsWithAuthorLine, inExternalBlock } from '../author-presentation.js';
+import { authorLine, authorNamed, beginsWithAuthorLine } from '../author-presentation.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import type { StoredMessage } from '@animalabs/context-manager';
 import { qualifiedChannelName, CHANNEL_DECISIONS_UNREAD as HOLDS_UNREAD_CANCEL, type ChannelRef, type ChannelRegistry, type TuneOutParams } from '../mcpl/channel-registry.js';
@@ -68,7 +68,6 @@ export function renderHeldLine(m: Pick<StoredMessage, 'participant' | 'content' 
     b.type === 'text' ? (b as Extract<ContentBlock, { type: 'text' }>).text : `[${b.type}]`,
   );
   const line = parts.filter((p) => p.length > 0).join(' ');
-  if (inExternalBlock(m.metadata)) return line;
   const firstText = m.content.find((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')?.text;
   return firstText !== undefined && beginsWithAuthorLine(author, firstText) ? line : authorLine(author, line);
 }
