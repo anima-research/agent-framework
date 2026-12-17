@@ -1429,6 +1429,9 @@ interface BudgetWait {
   since: number;
   rows?: string[];
   alerted?: true;
+  /** What the last release found (budgetHoldState), when compression had nothing left pending then. */
+  dryAt?: string;
+  stuckAlerted?: true;
 }
 interface TurnCarry {
   silence: TurnSilence | null;
@@ -3436,6 +3439,9 @@ interface BudgetHold {
   managerCalls: number;
   progressAtHold: string | undefined;
   settingsAtHold: number;
+  /** Set when its start already ran on this state with compression done, and was refused again: nothing pending is
+   *  no reason to run it once more, only a change of the state is. */
+  stuckAt?: string;
   checkQueued?: boolean;
   drainKicked?: boolean;
 }
@@ -5372,6 +5378,8 @@ export class AgentFramework {
   private channelLogsUnreadSince = 0;
   /** How many writes this process has kept in memory (SurgeryHeldWrite.heldOrder): their arrival order across agents. */
   private heldWritesKept = 0;
+  /** How many times stored messages were removed or edited in place (budgetHoldState). */
+  private storedMutations = 0;
   /**
    * Writes for an agent whose context manager refuses its work, by the
    * agent's name, each agent's in arrival order: its re-initialization after
@@ -8091,6 +8099,7 @@ export class AgentFramework {
       since: carried?.since ?? startedAt,
       ...(!continuesTurn(turn) && standsOn.length > 0 ? { rows: standsOn } : {}),
       ...(carried?.alerted ? { alerted: true } : {}),
+      ...(carried?.stuckAlerted ? { stuckAlerted: true } : {}),
     };
     (turn as MarkedRequest)[BUDGET_WAIT] = wait;
     const figures = error as Error & { budget?: unknown; actual?: unknown };
@@ -8108,6 +8117,7 @@ export class AgentFramework {
       managerCalls: 0,
       progressAtHold: baseline ? baseline.progress : this.compressionProgressOf(agent),
       settingsAtHold: baseline ? baseline.settings : agent.contextSettingsChanges(),
+      ...(carried?.dryAt !== undefined && carried.dryAt === this.budgetHoldState(agent) ? { stuckAt: carried.dryAt } : {}),
     };
     this.budgetHolds.set(agent.name, hold);
     this.startBudgetHoldRecheck(agent, hold);
@@ -8294,6 +8304,7 @@ export class AgentFramework {
       if (this.budgetHolds.get(agent.name) !== hold) return;
       if (this.budgetHoldMoved(agent, hold)) this.releaseBudgetHold(agent.name);
       else if (kicked === 'already draining') this.driveBudgetHold(agent);
+      else this.noteBudgetHoldStuck(agent, hold);
     }, 'hold', hold.drainKicked);
     if (kicked === 'kicking' || kicked === 'already draining') hold.checkQueued = true;
     if (kicked === 'kicking') hold.drainKicked = true;
@@ -8310,15 +8321,59 @@ export class AgentFramework {
   private releaseBudgetHoldOnEvidence(agentName: string): void {
     const hold = this.budgetHolds?.get(agentName);
     const agent = this.agents.get(agentName);
-    if (hold && agent && this.budgetHoldMoved(agent, hold)) this.releaseBudgetHold(agentName);
+    if (!hold || !agent) return;
+    if (this.budgetHoldMoved(agent, hold)) this.releaseBudgetHold(agentName);
+    else this.noteBudgetHoldStuck(agent, hold);
   }
 
   private budgetHoldMoved(agent: Agent, hold: BudgetHold): boolean {
-    if (!this.compressionPending(agent) || agent.contextSettingsChanges() !== hold.settingsAtHold) return true;
+    // Each compile queues the pieces the model refused to summarize again, and a tick takes them out with no call. So
+    // compression reads as pending at every refused start and as done right after it, with nothing changed.
+    if (hold.stuckAt === undefined ? !this.compressionPending(agent) : this.budgetHoldState(agent) !== hold.stuckAt) return true;
+    if (agent.contextSettingsChanges() !== hold.settingsAtHold) return true;
     const progress = this.compressionProgressOf(agent);
     if (progress !== undefined && hold.progressAtHold !== undefined) return progress !== hold.progressAtHold;
     if (progress !== undefined) hold.progressAtHold = progress;
     return hold.managerCalls !== 0;
+  }
+
+  /** The records of the pieces compression was refused and leaves whole, for a strategy that lists them. */
+  private refusedPieces(agent: Agent): string[] | undefined {
+    try {
+      const strategy = agent.getContextManager().getStrategy() as {
+        getCompressionQuarantineStatus?: () => { keys?: string[]; unreadable?: true };
+      };
+      const status = strategy.getCompressionQuarantineStatus?.();
+      return status?.unreadable ? undefined : status?.keys;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** All that can make a refused start fit without a surgery or an undo, which release it themselves: its summaries,
+   *  its live settings, the refused pieces, and stored messages removed or edited in place. */
+  private budgetHoldState(agent: Agent): string {
+    return JSON.stringify([
+      this.compressionProgressOf(agent), agent.contextSettingsChanges(), this.refusedPieces(agent), this.storedMutations,
+    ]);
+  }
+
+  /** Say once per wait that compression is done and its turn still doesn't fit, so it waits for a change. */
+  private noteBudgetHoldStuck(agent: Agent, hold: BudgetHold): void {
+    if (hold.stuckAt === undefined || hold.wait.stuckAlerted || this.compressionPending(agent)) return;
+    hold.wait.stuckAlerted = true;
+    const refused = this.refusedPieces(agent)?.length ?? 0;
+    const head = `compile refused (${hold.errorType}): `;
+    const tail = ' \u2014 compression has nothing left to do' +
+      (refused > 0 ? ` (${refused} refused piece${refused === 1 ? '' : 's'} left whole)` : '') +
+      ', so the turn waits, with no further try, until a summary lands, a live setting changes, a stored message is removed or refused pieces are cleared. ' +
+      'Raise contextBudgetTokens, or clear the refused pieces once the model takes them';
+    const text = head + boundFailureText(hold.reason, FAILURE_TEXT_MAX_CHARS - head.length - tail.length) + tail;
+    console.error(`[budget-hold] agent=${agent.name} stuck: ${text}`);
+    this.opsAlert('context-refusal', agent.name, text, {
+      key: `${hold.wait.since}:stuck`,
+      data: { errorType: hold.errorType, since: hold.wait.since, stuck: true, refusedPieces: refused },
+    });
   }
 
   private compressionProgressOf(agent: Agent): string | undefined {
@@ -8347,6 +8402,8 @@ export class AgentFramework {
     const hold = this.budgetHolds?.get(agentName);
     const agent = this.agents.get(agentName);
     if (!hold || !agent || this.quiesced || this.surgeryHold) return;
+    if (this.compressionPending(agent)) delete hold.wait.dryAt;
+    else hold.wait.dryAt = this.budgetHoldState(agent);
     const requests = [hold.turn, ...hold.wakes];
     hold.wakes = [];
     this.budgetHolds!.delete(agentName);
@@ -23493,6 +23550,8 @@ export class AgentFramework {
    */
   private retractRemovedElsewhere(remover: ContextManager, ids: readonly MessageId[], reason: PresentationRetractReason): void {
     this.presentation?.retractRemoved(remover, ids, reason);
+    // A coalescer takes a row out to put its newer occurrence in, so that is no change by itself.
+    if (reason !== 'coalescer') this.storedMutations++;
   }
 
   private heldWriteOf(p: CoalescingPlacement): { writes: HeldEntry[]; at: number } | undefined {
@@ -37367,6 +37426,7 @@ export class AgentFramework {
     if (mutation.kind === 'edit') cm.editMessage(id, mutation.content);
     // The row leaves every window that held it, not only the delivery agent's.
     else this.retractRemovedElsewhere(cm, removeStoredMessage(cm, id), 'module');
+    if (mutation.kind === 'edit') this.storedMutations++;
     return true;
   }
 

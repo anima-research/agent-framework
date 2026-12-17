@@ -34,6 +34,8 @@ interface Compression {
   calls: boolean;
   progress: number; summaries: number; stalled: boolean; snapshot: boolean;
   onRefusal?: () => void;
+  /** Pieces the model refused: every refused compile queues them again, and the next tick takes them out with no call. */
+  refused?: string[];
   snapshotThrows?: boolean;
   snapshotOther?: boolean;
   snapshotBigInt?: boolean;
@@ -58,7 +60,13 @@ async function withCompression<T>(state: Partial<Compression>, run: (c: Compress
       }
       : undefined;
   }
-  const pending = () => c.ticks < c.readyAt;
+  let requeued = false;
+  const pending = () => (c.refused ? requeued : c.ticks < c.readyAt);
+  const listing = [AutobiographicalStrategy.prototype, PassthroughStrategy.prototype, WindowedPassthroughStrategy.prototype] as Array<{ getCompressionQuarantineStatus?: unknown }>;
+  const listed = listing.map((strategy) => Object.getOwnPropertyDescriptor(strategy, 'getCompressionQuarantineStatus'));
+  if (c.refused) {
+    for (const strategy of listing) strategy.getCompressionQuarantineStatus = () => ({ count: c.refused!.length, keys: [...c.refused!], spans: [] });
+  }
   const proto = ContextManager.prototype as unknown as Patchable;
   const original = { compile: proto.compile, tick: proto.tick, isReady: proto.isReady, getPendingWork: proto.getPendingWork };
   proto.compile = async function (this: unknown, ...args: unknown[]) {
@@ -72,6 +80,7 @@ async function withCompression<T>(state: Partial<Compression>, run: (c: Compress
     if (c.compiles >= c.refuseFrom && c.ticks < c.fitAt) {
       c.refusing = true;
       c.refusals++;
+      requeued = true;
       c.onRefusal?.();
       throw overBudget();
     }
@@ -83,6 +92,7 @@ async function withCompression<T>(state: Partial<Compression>, run: (c: Compress
     c.ticks++;
     if (c.calls && working) await this.membrane.complete({ messages: [], config: { model: 'test-model', maxTokens: 100 } });
     if (working && !c.stalled) c.progress++;
+    requeued = false;
   };
   proto.isReady = function () { return !pending(); };
   proto.getPendingWork = function () { return pending() ? { description: 'zz compression pending', started: new Date() } : null; };
@@ -90,6 +100,10 @@ async function withCompression<T>(state: Partial<Compression>, run: (c: Compress
     return await run(c);
   } finally {
     Object.assign(proto, original);
+    listing.forEach((strategy, i) => {
+      if (listed[i]) Object.defineProperty(strategy, 'getCompressionQuarantineStatus', listed[i]!);
+      else delete strategy.getCompressionQuarantineStatus;
+    });
     for (const [strategy, was] of progressPatched) {
       if (was === undefined) delete (strategy as { getProgressSnapshot?: unknown }).getProgressSnapshot;
       else (strategy as { getProgressSnapshot?: unknown }).getProgressSnapshot = was;
@@ -179,6 +193,7 @@ interface Internal {
   getTurnCheckpoints(agentName: string): Array<{ turnIndex: number }>;
   checkBudgetHoldsAfterWindowChange(only?: string, release?: boolean): void;
   removeMessage(id: string): void;
+  handleHostCommand(serverId: string, params: Record<string, unknown>): Promise<{ ok: boolean; error?: string }>;
   addMessage(participant: string, content: unknown[], metadata?: unknown): string;
   readHostMode(): { quiesced: boolean } | null;
   saveTurnCheckpoints(agentName: string, checkpoints: Array<{ turnIndex: number }>): void;
@@ -251,6 +266,15 @@ function watchReleases(framework: unknown, ready: () => boolean): { whileNotRead
     }
   };
   return seen;
+}
+
+/** Counts how often the waiting turns are looked at: every maintenance pass ends with it, also one that runs no tick. */
+function countChecks(framework: unknown): () => number {
+  const internal = framework as Internal;
+  const check = internal.releaseBudgetHoldsOnEvidence.bind(framework);
+  let checks = 0;
+  internal.releaseBudgetHoldsOnEvidence = () => { checks++; check(); };
+  return () => checks;
 }
 
 type Reply = string | NormalizedResponse;
@@ -391,6 +415,80 @@ async function withWebhook<T>(run: (posts: string[]) => Promise<T>): Promise<T> 
 }
 
 describe('a turn refused for budget while compression is pending waits idle, and runs once there is room (#304)', () => {
+  for (const [what, change] of [
+    ['refused pieces are cleared', (c) => { c.refused = []; }],
+    ['a summary lands', (c) => { c.summaries++; }],
+    ['its budget is raised', (_c, t) => {
+      const budget = t.framework.getAgentRuntimeSettings('prime').contextBudgetTokens;
+      t.framework.updateAgentRuntimeSettings('prime', { contextBudgetTokens: budget + 10_000 });
+    }],
+    ['a module removes a stored message', (_c, t) => { t.internal.removeMessage(t.rowWith('Hello?').id); }],
+    ['an operator hides a stored message', async (_c, t) => {
+      const hidden = await t.internal.handleHostCommand('discord', { command: 'hide', agentName: 'prime', fromMessageId: 'd1' });
+      assert.equal(hidden.ok, true, JSON.stringify(hidden));
+    }],
+  ] as Array<[string, (c: Compression, t: Resident) => void | Promise<void>]>) {
+    it(`a turn that only refused pieces keep over budget is tried once more, says so once, and then runs when ${what}`, async () => {
+      await withCompression({ fitAt: Infinity, refused: ['piece-1', 'piece-2'] }, async (c) => {
+        const t = await resident();
+        const stuck = () => t.alerts('context-refusal').filter((e) => (e.data as { stuck?: boolean } | undefined)?.stuck);
+        try {
+          t.cm().addMessage('User', [text('An old one')], { messageId: 'd1', channelId: 'zz-channel' });
+          t.send('Are you there?');
+          assert.ok(await pollUntil(() => stuck().length === 1), 'it says that nothing more happens on its own');
+          assert.match(String(stuck()[0]!.message), /2 refused pieces left whole/);
+          assert.equal(c.refusals, 2, 'the start, and one more once compression was done');
+          const rows = t.rows().length;
+          const checks = countChecks(t.framework);
+          t.send('Hello?');
+          assert.ok(await pollUntil(() => checks() >= 10), 'it is looked at again and again');
+          assert.equal(c.refusals, 2, 'and tries nothing while nothing has changed');
+          assert.equal(t.rows().length, rows + 1, 'nor stores anything but the new message');
+          assert.equal(stuck().length, 1);
+          assert.notEqual(t.hold(), null, 'the turn still waits');
+          c.fitAt = 0;
+          await change(c, t);
+          assert.ok(await pollUntil(() => t.stored().includes('Answered once it fit')), 'the change runs it, with no new message');
+          assert.ok(await pollUntil(() => t.of('inference:completed').length > 0));
+          await t.framework.runUntilIdle();
+          assert.equal(t.turnCalls().length, 1, 'one request answers all that waited');
+          assert.equal(t.hold(), null);
+        } finally {
+          await t.close();
+        }
+      });
+    });
+  }
+
+  it('a turn still refused after its refused pieces were cleared and refused again waits again, with no second alert', async () => {
+    await withCompression({ fitAt: Infinity, refused: ['piece-1'] }, async (c) => {
+      const t = await resident();
+      const stuck = () => t.alerts('context-refusal').filter((e) => (e.data as { stuck?: boolean } | undefined)?.stuck);
+      try {
+        t.send('Are you there?');
+        assert.ok(await pollUntil(() => stuck().length === 1));
+        c.refused = [];
+        assert.ok(await pollUntil(() => c.refusals === 3), 'the clear is a change, so it tries');
+        c.refused = ['piece-1'];
+        let refusals = -1;
+        assert.ok(await pollUntil(() => {
+          const same = refusals === c.refusals && t.hold() !== null;
+          refusals = c.refusals;
+          return same;
+        }));
+        const checks = countChecks(t.framework);
+        assert.ok(await pollUntil(() => checks() >= 10));
+        assert.ok(c.refusals <= 5, `a few tries for the change, then none: ${c.refusals}`);
+        const settled = c.refusals;
+        assert.ok(await pollUntil(() => checks() >= 20));
+        assert.equal(c.refusals, settled);
+        assert.equal(stuck().length, 1);
+      } finally {
+        await t.close();
+      }
+    });
+  });
+
   it('runs the refused turn once compression makes room, with a note saying why it waited', async () => {
     await withCompression({ fitAt: 3 }, async () => {
       const t = await resident();
