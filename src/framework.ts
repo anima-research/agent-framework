@@ -3277,6 +3277,8 @@ const testResumePassWaits = new WeakMap<AgentFramework, number>();
 /** How many times an ephemeral run's refused start compresses and compiles again, and the ticks it runs each time. */
 const EPHEMERAL_START_COMPRESSION_ROUNDS = 16;
 const EPHEMERAL_START_TICKS_PER_ROUND = 4;
+/** Between two steps that moved nothing: 64 of them are 16 s. */
+const EPHEMERAL_START_IDLE_MS = 250;
 
 const testAbandonGraces = new WeakMap<AgentFramework, number>();
 
@@ -8208,7 +8210,19 @@ export class AgentFramework {
    * EPHEMERAL_START_COMPRESSION_ROUNDS, or once nothing is pending, the
    * refusal goes to the error policy as before.
    */
-  private async compressingEphemeralStart<T>(agent: Agent, start: () => Promise<T>): Promise<T> {
+  private async compressingEphemeralStart<T>(agent: Agent, retry: boolean, start: () => Promise<T>): Promise<T> {
+    // The event loop waits for a run's first start (not for a retry). One line per refused start says for how long.
+    const held = { since: 0, steps: 0, idle: 0, fits: false };
+    try {
+      const started = await this.compressingEphemeralStartRounds(agent, retry, start, held);
+      held.fits = true;
+      return started;
+    } finally {
+      if (held.since) console.error(`[ephemeral-start-held] steps=${held.steps} ms=${Math.round(performance.now() - held.since)} fits=${held.fits} idle=${held.idle}`);
+    }
+  }
+
+  private async compressingEphemeralStartRounds<T>(agent: Agent, retry: boolean, start: () => Promise<T>, held: { since: number; steps: number; idle: number }): Promise<T> {
     for (let round = 1; ; round++) {
       try {
         return await start();
@@ -8216,6 +8230,7 @@ export class AgentFramework {
         if (!this.ephemeralRuns.has(agent.name) || !(error instanceof Error)) throw error;
         const { errorType } = this.classifyInferenceError(error);
         if (errorType !== 'over_budget' && errorType !== 'context_refusal') throw error;
+        held.since ||= performance.now();
         if (round > EPHEMERAL_START_COMPRESSION_ROUNDS) throw error;
         const cm = agent.getContextManager();
         // As a maintenance pass does: a chunk whose request carries tool
@@ -8224,9 +8239,24 @@ export class AgentFramework {
         let ticks = 0;
         while (ticks < EPHEMERAL_START_TICKS_PER_ROUND && this.compressionPending(agent)
           && !this.providerAdmissionClosed && !this.surgeryHold && this.agents.get(agent.name) === agent) {
-          await cm.tick();
+          const before = this.compressionProgressOf(agent);
+          try {
+            await cm.tick();
+          } catch (failure) {
+            console.error(`[ephemeral-start] ${agent.name}: compile refused (${errorType}), then a compression step failed: ${boundFailureText(errorMessage(failure))}`);
+            // A provider failure worth another try keeps the error policy's longer waits for it.
+            throw isMembraneError(failure) && failure.retryable !== false ? failure : error;
+          }
           ticks++;
+          held.steps++;
           this.touchEphemeralRun(agent.name);
+          if (before !== undefined && this.compressionProgressOf(agent) === before) {
+            held.idle++;
+            // A call is in flight, or the lane waits after a failure: both need time, not steps.
+            // Every agent waits for a first start, so only the error policy's retries give it.
+            if (!retry) throw error;
+            await new Promise((resolve) => setTimeout(resolve, EPHEMERAL_START_IDLE_MS));
+          }
         }
         if (ticks === 0) throw error;
         console.error(`[ephemeral-start] ${agent.name}: compile refused (${errorType}); ran ${ticks} compression tick(s), compiling again (round ${round} of ${EPHEMERAL_START_COMPRESSION_ROUNDS})`);
@@ -29935,7 +29965,7 @@ export class AgentFramework {
         noteRequestSent,
         noteThinkingDropped,
         carriedBodies,
-      } = await this.compressingEphemeralStart(agent, () => agent.startStreamWithInjections(tools, injections, undefined, compressionTools, {
+      } = await this.compressingEphemeralStart(agent, attempt > 0, () => agent.startStreamWithInjections(tools, injections, undefined, compressionTools, {
         silentHeartbeat: trigger?.silentHeartbeat,
         // This turn's retries are the framework's (errorPolicy below), not
         // membrane's inside each attempt.
