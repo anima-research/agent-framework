@@ -16,6 +16,7 @@
 import { NOTICE_TAG } from '../notice-tags.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import { convertBlocks } from './convert-block.js';
+import type { ExternalContent } from '../external-content.js';
 import { cutToFit, markedText, markNoticeOpenings, nameToTypeBack, quotedValue, showsAsItself, suppliedValue } from '../supplied-text.js';
 import type { JsStore } from '@animalabs/chronicle';
 import { isDeepStrictEqual } from 'node:util';
@@ -738,6 +739,13 @@ function markedHistory(history: readonly unknown[]): unknown[] {
   });
 }
 
+/** One backscroll item's author, as servers report it: an `author` object, or flat fields. */
+function historyAuthor(item: Record<string, unknown>): { authorId?: string; authorName?: string } {
+  const author = (item.author ?? {}) as { id?: unknown; name?: unknown };
+  const named = (v: unknown) => ((typeof v === 'string' || typeof v === 'number') && v !== '' ? String(v) : undefined);
+  return { authorId: named(author.id) ?? named(item.authorId), authorName: named(author.name) ?? named(item.authorName) };
+}
+
 function withEmbeddedTextMarked(block: unknown): unknown {
   if (block === null || typeof block !== 'object' || (block as { type?: unknown }).type !== 'resource') return block;
   const { resource } = block as { resource?: unknown };
@@ -1050,6 +1058,8 @@ interface ChannelRegistryOptions {
    * decision, so a held message never forms a gate batch (issue #232 gap 3).
    */
   shouldTriggerInference?: (content: string, metadata: Record<string, unknown>) => boolean;
+  /** Marks a source's `channel_open` backscroll as external (FrameworkConfig.externalContent). */
+  externalContent?: ExternalContent;
   /**
    * Whether the most recent delivered inbound message is a fallback speech
    * locus for turns that have none of their own (`speech.locus:
@@ -1304,6 +1314,7 @@ export class ChannelRegistry {
     op?: 'start' | 'stop',
   ) => void;
   private shouldTriggerInference?: (content: string, metadata: Record<string, unknown>) => boolean;
+  private externalContent?: ExternalContent;
   private readonly latestInboundLocus: boolean;
   private onToolClose?: ToolCloseHook;
   private focusChannelResolver?: () => ChannelRef | null;
@@ -1750,6 +1761,7 @@ export class ChannelRegistry {
     this.emitTraceFn = emitTraceFn;
     this.sendTypingFn = options?.sendTypingFn;
     this.shouldTriggerInference = options?.shouldTriggerInference;
+    this.externalContent = options?.externalContent;
     this.latestInboundLocus = options?.latestInboundLocus === true;
     this.onToolClose = options?.onToolClose;
     this.focusChannelResolver = options?.focusChannelResolver;
@@ -4620,6 +4632,22 @@ export class ChannelRegistry {
     };
   }
 
+  /** A source's backscroll, each item's content marked as external as a
+   *  delivered message of the channel is (FrameworkConfig.externalContent). */
+  private externalHistory(entry: ChannelEntry, history: unknown[]): unknown[] {
+    const external = this.externalContent;
+    if (!external?.isSource(entry.serverId)) return history;
+    const where = entry.descriptor.label || entry.descriptor.id;
+    return history.map((item) => {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
+      const record = item as Record<string, unknown>;
+      const message = { serverId: entry.serverId, where, ...historyAuthor(record) };
+      if (Array.isArray(record.content)) return { ...record, content: external.mark(message, record.content as ContentBlock[]) };
+      if (typeof record.content !== 'string') return item;
+      return { ...record, content: external.mark(message, [{ type: 'text', text: record.content }]).map((b) => (b.type === 'text' ? b.text : '')).join('\n') };
+    });
+  }
+
   /**
    * Record durable desired-open intent, then queue the channel's lifecycle
    * work (applyDesiredChannelState), which tells the server to subscribe and
@@ -5469,7 +5497,7 @@ export class ChannelRegistry {
           channelId: input.channelId,
           serverId: entry.serverId,
           status: alreadyDesiredOpen ? 'reconciled' : 'opened',
-          ...(result.history ? { history: markedHistory(result.history) } : {}),
+          ...(result.history ? { history: this.externalHistory(entry, markedHistory(result.history)) } : {}),
           ...(result.historyTruncated ? { historyTruncated: true } : {}),
         },
       };

@@ -1145,6 +1145,7 @@ import {
   type DiscordAwarenessSettlement,
 } from './recovery/discord-awareness-outbox.js';
 import { anchorBefore, resultsOfAnchoredCalls } from './recovery/offline-branch.js';
+import { ExternalContent } from './external-content.js';
 import {
   OperatorActionError,
   OperatorLog,
@@ -3269,6 +3270,13 @@ function mcplStartupWait(value: unknown): number {
   return value >= MAX_TIMER_MS ? Infinity : value;
 }
 const ABANDON_GRACE_MS = 10_000;
+/** How long resume() waits for a maintenance pass in flight before its fit check, and for one between preview retries. */
+const RESUME_PASS_WAIT_MS = 30_000;
+const RESUME_PREVIEW_PASS_WAIT_MS = 5_000;
+const testResumePassWaits = new WeakMap<AgentFramework, number>();
+/** How many times an ephemeral run's refused start compresses and compiles again, and the ticks it runs each time. */
+const EPHEMERAL_START_COMPRESSION_ROUNDS = 16;
+const EPHEMERAL_START_TICKS_PER_ROUND = 4;
 
 const testAbandonGraces = new WeakMap<AgentFramework, number>();
 
@@ -3280,6 +3288,11 @@ const testAbandonGraces = new WeakMap<AgentFramework, number>();
  */
 export function setAbandonGraceForTests(framework: AgentFramework, ms: number): void {
   testAbandonGraces.set(framework, ms);
+}
+
+/** For tests only: `framework`'s resume waits at most `ms` for a maintenance pass in flight, in place of {@link RESUME_PASS_WAIT_MS}. */
+export function setResumePassWaitForTests(framework: AgentFramework, ms: number): void {
+  testResumePassWaits.set(framework, ms);
 }
 
 /** The version of @animalabs/chronicle this package loads, as its package.json says, or undefined where that can't be read. */
@@ -5128,6 +5141,8 @@ export class AgentFramework {
   private tuneOutAnnounce = true;
   /** `speech.locus`: where prose goes when nothing names a destination (see FrameworkConfig). */
   private speechLocus: 'delivery' | 'latest-inbound' = 'delivery';
+  /** FrameworkConfig.externalContent, built once at create. */
+  private externalContent?: ExternalContent;
   /** `subconscious.reader: 'forks'`: the reader is a succession of forks (Dendrite). */
   private readerForks = false;
   private readerForkCounter = 0;
@@ -6015,6 +6030,9 @@ export class AgentFramework {
     framework.beforeDerive = config.dendrite?.beforeDerive;
     framework.derivationNoticeHook = config.dendrite?.derivationNotice;
     framework.speechLocus = config.speech?.locus ?? 'delivery';
+    if (config.externalContent) {
+      framework.externalContent = new ExternalContent(config.externalContent, (name, text) => framework.saveExternalText(name, text));
+    }
     framework.tuneOutOffered = !!config.subconscious?.enabled;
     framework.tuneOutAnnounce = config.tuneOut?.announce !== false;
 
@@ -6567,6 +6585,16 @@ export class AgentFramework {
       AgentFramework.diagnosticsListenerInstalled = true;
     } catch {
       // SIGUSR2 not available on this platform — non-fatal.
+    }
+  }
+
+  /** `work`, or nothing once `ms` has passed, whichever comes first; `work` goes on either way. */
+  private static async withinMs(work: Promise<unknown>, ms: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([work, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -7557,13 +7585,13 @@ export class AgentFramework {
   private dispatchHeartbeatToolCall(agentName: string, call: ToolCall): void {
     const refusal = this.heartbeatRefusal(agentName, call);
     if (refusal) {
-      this.emitTrace({ type: 'tool:failed', module: 'heartbeat', tool: call.name, callId: call.id, error: `${agentName}: ${refusal}` });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'heartbeat', tool: call.name, callId: call.id, error: `${agentName}: ${refusal}` });
       this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'heartbeat', result: this.refusedResult(agentName, call.id, refusal) });
       return;
     }
-    this.emitTrace({ type: 'tool:started', module: 'heartbeat', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'heartbeat', tool: call.name, callId: call.id, input: call.input });
     const result = this.runHeartbeatTool(call);
-    this.traceToolOutcome('heartbeat', call.name, call.id, result, 0);
+    this.traceToolOutcome(agentName, 'heartbeat', call.name, call.id, result, 0);
     this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'heartbeat', result });
   }
 
@@ -8167,6 +8195,43 @@ export class AgentFramework {
       console.error(`[budget-hold] agent=${agent.name}: could not read the rows its held turn stands on, so a surgery checks its wake's rows alone:`, error);
     }
     return { standsOn, ownRows: rows };
+  }
+
+  /**
+   * An ephemeral run's start, compiled again while its compile is refused
+   * for its budget and its context has compression pending: between
+   * compiles its compression runs here, a few ticks a round, each counted as
+   * the run's progress. A resident's refused start is the budget hold's
+   * (holdForBudgetRefusal); an ephemeral run has no hold, and the background
+   * drain doesn't wait for its start, so a fork's copied context, or a run
+   * that read large files, ended at its first refused compile. Past
+   * EPHEMERAL_START_COMPRESSION_ROUNDS, or once nothing is pending, the
+   * refusal goes to the error policy as before.
+   */
+  private async compressingEphemeralStart<T>(agent: Agent, start: () => Promise<T>): Promise<T> {
+    for (let round = 1; ; round++) {
+      try {
+        return await start();
+      } catch (error) {
+        if (!this.ephemeralRuns.has(agent.name) || !(error instanceof Error)) throw error;
+        const { errorType } = this.classifyInferenceError(error);
+        if (errorType !== 'over_budget' && errorType !== 'context_refusal') throw error;
+        if (round > EPHEMERAL_START_COMPRESSION_ROUNDS) throw error;
+        const cm = agent.getContextManager();
+        // As a maintenance pass does: a chunk whose request carries tool
+        // blocks (a fork's copied history) is deferred until the tools are set.
+        cm.setToolDefinitions(this.compressionToolsForAgent(agent.name));
+        let ticks = 0;
+        while (ticks < EPHEMERAL_START_TICKS_PER_ROUND && this.compressionPending(agent)
+          && !this.providerAdmissionClosed && !this.surgeryHold && this.agents.get(agent.name) === agent) {
+          await cm.tick();
+          ticks++;
+          this.touchEphemeralRun(agent.name);
+        }
+        if (ticks === 0) throw error;
+        console.error(`[ephemeral-start] ${agent.name}: compile refused (${errorType}); ran ${ticks} compression tick(s), compiling again (round ${round} of ${EPHEMERAL_START_COMPRESSION_ROUNDS})`);
+      }
+    }
   }
 
   private compressionPending(agent: Agent): boolean {
@@ -11061,8 +11126,12 @@ export class AgentFramework {
     // pass may still be mid-flight: previewContext refuses to overlap one
     // ("already running"), which used to degrade the gate to "no opinion".
     // Wait for the pass first, then retry a few times for the case where a
-    // fresh pass started in between.
-    if (this.maintenanceRunning()) await this.settleMaintenancePass();
+    // fresh pass started in between. Both waits are bounded: a pass whose
+    // provider call waits behind a turn the quiesce holds can't end before
+    // the resume does. The preview retries below already go on without a
+    // verdict while a pass runs.
+    const passWaitMs = testResumePassWaits.get(this) ?? RESUME_PASS_WAIT_MS;
+    if (this.maintenanceRunning()) await AgentFramework.withinMs(this.settleMaintenancePass(), passWaitMs);
     const failing: Array<{ agentName: string; preview: RuntimeSettingsPreview }> = [];
     for (const agentName of this.agents.keys()) {
       // A preview that isn't available gives no verdict, and resume goes on
@@ -11073,7 +11142,9 @@ export class AgentFramework {
       let preview = this.previewAgentRuntimeSettings(agentName);
       for (let attempt = 0; attempt < 8 && !preview.available && preview.reason === 'preview_in_flight'; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 250));
-        if (this.maintenancePass) await this.maintenancePass.catch(() => {});
+        if (this.maintenancePass) {
+          await AgentFramework.withinMs(this.maintenancePass.catch(() => {}), Math.min(passWaitMs, RESUME_PREVIEW_PASS_WAIT_MS));
+        }
         preview = this.previewAgentRuntimeSettings(agentName);
       }
       if (preview.available && preview.effective && !preview.effective.fits) {
@@ -21423,7 +21494,24 @@ export class AgentFramework {
     // anonymous `user`, so a body stored bare reaches the model as
     // `user: <text>` with the author nowhere (Weft's rig, 2026-10-13). A
     // server that renders the name into the text itself is left as is.
-    const content = presentAuthor({ participant: 'user', content: event.content, metadata }).content;
+    const presented = presentAuthor({ participant: 'user', content: event.content, metadata }).content;
+    // From a host-named source, stored marked as external, the author line
+    // inside the block (FrameworkConfig.externalContent). A coalesced
+    // subject is one row however many messages it folds: no flood count.
+    const external = this.externalContent
+      ? this.externalContent.admit({
+        serverId: event.serverId,
+        where: String(event.metadata?.channelName ?? event.channelId),
+        authorId: event.author?.id || undefined,
+        authorName: event.author?.name || undefined,
+        tags: event.tags,
+      }, presented, !event.coalescingSubject)
+      : { content: presented, wake: true };
+    if (!external) {
+      console.error(`[channel-incoming-held] server=${event.serverId} channel=${logValue(event.channelId)} messageId=${logValue(event.messageId)} reason=flood`);
+      return undefined;
+    }
+    const content = external.content;
 
     // Admission (Dendrite §D, #232 root cause A): decided once, here, before
     // anything downstream acts — the hold, the wake gate, who may be woken,
@@ -21441,7 +21529,7 @@ export class AgentFramework {
       authorId: event.author?.id,
       tags: event.tags,
       addressed,
-      vetoed: event.triggerInference === false,
+      vetoed: event.triggerInference === false || !external.wake,
       targetAgents: event.deliverTo ? [event.deliverTo] : event.targetAgents,
       gateContent: event.content
         .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
@@ -23497,13 +23585,32 @@ export class AgentFramework {
     }
     metadata[INBOUND_SOURCE_KEY] = source;
 
-    const content = [...event.content];
     // The delivered body's version identity, before any host decoration
-    // (the closed-channel invitation below). Every push that reaches here
-    // gets one, written over any value the adapter's origin carried. (A
-    // visibly-empty push is refused at admission; the silent-heartbeat marker
-    // stores nothing, so its metadata is never kept.)
-    metadata.sourceBodyDigest = sourceBodyDigest(content);
+    // (the external marking and the closed-channel invitation below). Every
+    // push that reaches here gets one, written over any value the adapter's
+    // origin carried. (A visibly-empty push is refused at admission; the
+    // silent-heartbeat marker stores nothing, so its metadata is never kept.)
+    metadata.sourceBodyDigest = sourceBodyDigest(event.content);
+    // From a host-named source, stored marked as external
+    // (FrameworkConfig.externalContent); the gate reads the body as sent.
+    const pushOrigin = (event.origin ?? {}) as Record<string, unknown>;
+    const author = (pushOrigin.author ?? {}) as { id?: unknown; name?: unknown };
+    const named = (v: unknown) => ((typeof v === 'string' || typeof v === 'number') && v !== '' ? String(v) : undefined);
+    const external = this.externalContent
+      ? this.externalContent.admit({
+        serverId: event.serverId,
+        where: String(pushOrigin.channelName ?? pushOrigin.channelId ?? event.featureSet),
+        authorId: named(pushOrigin.authorId) ?? named(author.id),
+        authorName: named(pushOrigin.authorName) ?? named(author.name),
+        tags: event.tags,
+      }, event.content, !event.coalescingSubject)
+      : { content: event.content, wake: true };
+    if (!external) {
+      console.error(`[push-event-held] server=${event.serverId} eventId=${logValue(event.eventId ?? '')} reason=flood`);
+      return undefined;
+    }
+    const content = [...external.content];
+    const gateBlocks = [...event.content];
     if (triggerChannel) {
       const origin = (event.origin ?? {}) as Record<string, unknown>;
       const invitation = this.buildClosedChannelInvitation({
@@ -23521,6 +23628,7 @@ export class AgentFramework {
       });
       if (invitation) {
         content.push(invitation.block);
+        gateBlocks.push(invitation.block);
         Object.assign(metadata, invitation.metadataPatch);
       }
     }
@@ -23543,9 +23651,9 @@ export class AgentFramework {
       authorId: typeof event.origin?.authorId === 'string' ? event.origin.authorId : undefined,
       tags: event.tags,
       addressed: isAddressedMessage(event.tags),
-      vetoed: event.triggerInference === false,
+      vetoed: event.triggerInference === false || !external.wake,
       targetAgents: event.targetAgents,
-      gateContent: content
+      gateContent: gateBlocks
         .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
         .map((b) => b.text)
         .join('\n'),
@@ -29827,13 +29935,13 @@ export class AgentFramework {
         noteRequestSent,
         noteThinkingDropped,
         carriedBodies,
-      } = await agent.startStreamWithInjections(tools, injections, undefined, compressionTools, {
+      } = await this.compressingEphemeralStart(agent, () => agent.startStreamWithInjections(tools, injections, undefined, compressionTools, {
         silentHeartbeat: trigger?.silentHeartbeat,
         // This turn's retries are the framework's (errorPolicy below), not
         // membrane's inside each attempt.
         membraneRetries: false,
         inferenceBounds: this.inferenceBounds,
-      });
+      }));
       if (trigger) delete (trigger as MarkedRequest)[BUDGET_WAIT];
       if (trigger && released && budgetWaitOf(released.turn)) {
         const { [BUDGET_WAIT]: _wait, ...turn } = released.turn as MarkedRequest;
@@ -31339,7 +31447,7 @@ export class AgentFramework {
                 } catch {
                   stack = undefined;
                 }
-                this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: message, stack });
+                this.emitTrace({ type: 'tool:failed', agentName: agent.name, module: 'framework', tool: call.name, callId: call.id, error: message, stack });
                 console.error(
                   `[tool-dispatch] agent=${agent.name} tool=${call.name} call=${call.id}: its dispatch threw, so the host ` +
                   `queues a failed result for the call and the round goes on: ${describeFailureWithFrames(error)}`,
@@ -31695,7 +31803,7 @@ export class AgentFramework {
             }
             if (cut && cut.calls.length > 0) {
               for (const { id, name, result } of cutResults!.completed) {
-                this.emitTrace({ type: 'tool:failed', module: 'framework', tool: name, callId: id, error: result.error ?? '' });
+                this.emitTrace({ type: 'tool:failed', agentName: agent.name, module: 'framework', tool: name, callId: id, error: result.error ?? '' });
               }
               hadToolCalls = true;
               const cutRound = toolRounds++;
@@ -33380,10 +33488,11 @@ export class AgentFramework {
     // module or the host passes on doesn't keep it.
     const { script: _script, ...unscripted } = given;
     const call = asCalled(unscripted);
+    const subject = origin.kind === 'agent' ? origin.agentName : call.callerAgentName ?? '__ephemeral__';
     // A programmatic call, off the dispatcher: no RFC-007 call opened, so a
     // denial here is a failure. It's this call's end, so it's traced here.
     const failed = (failure: ToolResult, traced = failure.error ?? ''): ToolResult => {
-      this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: traced });
+      this.emitTrace({ type: 'tool:failed', agentName: subject, module: 'framework', tool: call.name, callId: call.id, error: traced });
       return failure;
     };
     // utils was removed: said whatever the allowlist names (dispatchToolCall).
@@ -33394,11 +33503,10 @@ export class AgentFramework {
     }
     const marked = markedInputRefusal(call);
     if (marked !== undefined) {
-      this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: marked });
+      this.emitTrace({ type: 'tool:failed', agentName: subject, module: 'framework', tool: call.name, callId: call.id, error: marked });
       return { success: false, error: marked, isError: true };
     }
 
-    const subject = origin.kind === 'agent' ? origin.agentName : call.callerAgentName ?? '__ephemeral__';
     const route = this.toolRoute(call, call.callerAgentName);
     switch (route.kind) {
       case 'presentation':
@@ -33604,7 +33712,7 @@ export class AgentFramework {
    *  with the act's id, so its result is the act's. */
   private dispatchHostAct(agentName: string, call: ToolCall, host: HostActTarget, turnId: number | undefined): void {
     if (host.kind === 'refused') {
-      this.emitTrace({ type: 'tool:failed', module: TOOLSETS_MODULE, tool: call.name, callId: call.id, error: host.error });
+      this.emitTrace({ type: 'tool:failed', agentName, module: TOOLSETS_MODULE, tool: call.name, callId: call.id, error: host.error });
       this.pushEvent({
         type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: TOOLSETS_MODULE,
         result: this.refusedResult(agentName, call.id, host.error),
@@ -33629,7 +33737,7 @@ export class AgentFramework {
   private dispatchToolsetAct(agentName: string, call: ToolCall): void {
     const target = this.resolveToolsetAct(call);
     if (!target.ok) {
-      this.emitTrace({ type: 'tool:failed', module: TOOLSETS_MODULE, tool: call.name, callId: call.id, error: this.everyServerRedactor()(target.error) });
+      this.emitTrace({ type: 'tool:failed', agentName, module: TOOLSETS_MODULE, tool: call.name, callId: call.id, error: this.everyServerRedactor()(target.error) });
       this.pushEvent({
         type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: TOOLSETS_MODULE,
         result: this.refusedResult(agentName, call.id, target.error),
@@ -33755,6 +33863,7 @@ export class AgentFramework {
   private dispatchCodeExecutionToolCall(agentName: string, call: ToolCall): void {
     this.emitTrace({
       type: 'tool:started',
+      agentName,
       module: 'code_execution',
       tool: call.name,
       callId: call.id,
@@ -33779,6 +33888,7 @@ export class AgentFramework {
         if (result.isError) {
           this.emitTrace({
             type: 'tool:failed',
+            agentName,
             module: 'code_execution',
             tool: call.name,
             callId: call.id,
@@ -33787,6 +33897,7 @@ export class AgentFramework {
         } else {
           this.emitTrace({
             type: 'tool:completed',
+            agentName,
             module: 'code_execution',
             tool: call.name,
             callId: call.id,
@@ -35315,7 +35426,7 @@ export class AgentFramework {
     const error = denied ? why : `${why}.`;
     const refusal = this.refusedResult(agentName, call.id, error);
     this.emitTrace({
-      type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error,
+      type: 'tool:failed', agentName, module: 'framework', tool: call.name, callId: call.id, error,
     });
     return refusal;
   }
@@ -35323,7 +35434,7 @@ export class AgentFramework {
   private markedInputFailure(agentName: string, call: ToolCall): ToolResult | undefined {
     const error = markedInputRefusal(call);
     if (error === undefined) return undefined;
-    this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error });
+    this.emitTrace({ type: 'tool:failed', agentName, module: 'framework', tool: call.name, callId: call.id, error });
     return this.refusedResult(agentName, call.id, error);
   }
 
@@ -35456,7 +35567,7 @@ export class AgentFramework {
     }
     if (failed.length > 0) console.error(`[skip-reply] agent=${agentName} skip_reply refused once: ${named} failed in the same step`);
     const result = this.refusedResult(agentName, call.id, error);
-    this.emitTrace({ type: 'tool:failed', module: 'channels', tool: call.name, callId: call.id, error });
+    this.emitTrace({ type: 'tool:failed', agentName, module: 'channels', tool: call.name, callId: call.id, error });
     this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'channels', result });
   }
 
@@ -35522,7 +35633,7 @@ export class AgentFramework {
     // whatever the allowlist names, so an old call learns where they went.
     if (call.name === 'utils') {
       const removed = this.utilsRemoved(agentName);
-      this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: removed });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'framework', tool: call.name, callId: call.id, error: removed });
       this.pushEvent({
         type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'framework',
         result: this.refusedResult(agentName, call.id, removed),
@@ -35535,7 +35646,7 @@ export class AgentFramework {
     if (this.deniedAtDispatch(agentName, call.name)) {
       const error = `${call.name} is not available to ${agentName}`;
       const result = this.refusedResult(agentName, call.id, error);
-      this.emitTrace({ type: 'tool:failed', module: 'dendrite', tool: call.name, callId: call.id, error });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'dendrite', tool: call.name, callId: call.id, error });
       this.pushEvent({
         type: 'tool-result',
         callId: call.id,
@@ -35563,6 +35674,7 @@ export class AgentFramework {
     const route = this.toolRoute(enrichedCall, agentName);
     switch (route.kind) {
       case 'presentation': {
+        this.emitTrace({ type: 'tool:started', agentName, module: 'tool-presentation', tool: call.name, callId: call.id, input: call.input });
         const result = this.editToolPresentation(agentName, enrichedCall);
         this.pushEvent({type:'tool-result',callId:call.id,toolName:call.name,agentName,moduleName:'tool-presentation',result});
         return;
@@ -35638,11 +35750,12 @@ export class AgentFramework {
         return;
       }
       case 'subconscious': {
+        this.emitTrace({ type: 'tool:started', agentName, module: 'tune-out', tool: call.name, callId: call.id, input: call.input });
         const routed = this.readerToolCall(agentName, enrichedCall);
         if ('refused' in routed) {
           const error = routed.refused;
           const result = this.refusedResult(agentName, call.id, error);
-          this.emitTrace({ type: 'tool:failed', module: 'tune-out', tool: call.name, callId: call.id, error });
+          this.emitTrace({ type: 'tool:failed', agentName, module: 'tune-out', tool: call.name, callId: call.id, error });
           this.pushEvent({
             type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: 'tune-out', result,
           });
@@ -35703,7 +35816,7 @@ export class AgentFramework {
             const wakeValue = (enrichedCall.input as { wake_in_seconds?: unknown } | null | undefined)?.wake_in_seconds;
             console.error(`[self-wake] agent=${agentName} wake_in_seconds=${logValue(wakeValue)} skip_reply refused: ${logDetail(error)}`);
             const result = this.refusedResult(agentName, enrichedCall.id, error);
-            this.emitTrace({ type: 'tool:failed', module: 'channels', tool: enrichedCall.name, callId: enrichedCall.id, error });
+            this.emitTrace({ type: 'tool:failed', agentName, module: 'channels', tool: enrichedCall.name, callId: enrichedCall.id, error });
             this.pushEvent({ type: 'tool-result', callId: enrichedCall.id, toolName: enrichedCall.name, agentName, moduleName: 'channels', result });
             return;
           }
@@ -35741,10 +35854,10 @@ export class AgentFramework {
       // publish executor, so the result arrives asynchronously.
       case 'drafts': {
         const startedAt = Date.now();
-        this.emitTrace({ type: 'tool:started', module: 'framework', tool: 'drafts', callId: enrichedCall.id, input: enrichedCall.input });
+        this.emitTrace({ type: 'tool:started', agentName, module: 'framework', tool: 'drafts', callId: enrichedCall.id, input: enrichedCall.input });
         void this.draftsToolResult(agentName, enrichedCall.input, this.callingTurnOf(agentName, enrichedCall), enrichedCall.id)
           .then((result) => {
-            this.emitTrace({ type: 'tool:completed', module: 'framework', tool: 'drafts', callId: enrichedCall.id, durationMs: Date.now() - startedAt });
+            this.emitTrace({ type: 'tool:completed', agentName, module: 'framework', tool: 'drafts', callId: enrichedCall.id, durationMs: Date.now() - startedAt });
             this.pushEvent({ type: 'tool-result', callId: enrichedCall.id, toolName: enrichedCall.name, agentName, moduleName: 'framework', result });
           });
         return;
@@ -35754,7 +35867,8 @@ export class AgentFramework {
       // Answered inline — the grammar is a tool RESULT (model-requested), never
       // ambient context (see PROSE_ROUTING_HELP / teach-by-bounce).
       case 'prose-help': {
-        this.emitTrace({ type: 'tool:completed', module: 'framework', tool: 'prose_help', callId: enrichedCall.id, durationMs: 0 });
+        this.emitTrace({ type: 'tool:started', agentName, module: 'framework', tool: 'prose_help', callId: enrichedCall.id, input: enrichedCall.input });
+        this.emitTrace({ type: 'tool:completed', agentName, module: 'framework', tool: 'prose_help', callId: enrichedCall.id, durationMs: 0 });
         this.pushEvent({
           type: 'tool-result',
           callId: enrichedCall.id,
@@ -35769,9 +35883,10 @@ export class AgentFramework {
       // prose_locus: locked prose routing's mover. Answered inline; the move
       // applies to the calling turn's later rounds and to later turns.
       case 'prose-locus': {
+        this.emitTrace({ type: 'tool:started', agentName, module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, input: enrichedCall.input });
         const result = this.proseLocusToolResult(agentName, enrichedCall.input, this.callingTurnOf(agentName, enrichedCall));
-        if (result.success) this.emitTrace({ type: 'tool:completed', module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, durationMs: 0 });
-        else this.emitTrace({ type: 'tool:failed', module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, error: result.error ?? '' });
+        if (result.success) this.emitTrace({ type: 'tool:completed', agentName, module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, durationMs: 0 });
+        else this.emitTrace({ type: 'tool:failed', agentName, module: 'framework', tool: 'prose_locus', callId: enrichedCall.id, error: result.error ?? '' });
         this.pushEvent({
           type: 'tool-result',
           callId: enrichedCall.id,
@@ -35810,6 +35925,7 @@ export class AgentFramework {
     const { call, agentName, moduleName } = event;
     this.emitTrace({
       type: 'tool:started',
+      agentName,
       module: moduleName,
       tool: call.name,
       callId: call.id,
@@ -35824,6 +35940,7 @@ export class AgentFramework {
         const durationMs = Date.now() - startTime;
         this.emitTrace({
           type: 'tool:completed',
+          agentName,
           module: moduleName,
           tool: call.name,
           callId: call.id,
@@ -35845,6 +35962,7 @@ export class AgentFramework {
         this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
         this.emitTrace({
           type: 'tool:failed',
+          agentName,
           module: moduleName,
           tool: call.name,
           callId: call.id,
@@ -38230,7 +38348,7 @@ export class AgentFramework {
     this.featureSetManager = new FeatureSetManager(
       (event) => this.emitTrace(event),
     );
-    this.hookOrchestrator = new HookOrchestrator(this.mcplServerRegistry, this.featureSetManager);
+    this.hookOrchestrator = new HookOrchestrator(this.mcplServerRegistry, this.featureSetManager, this.externalContent);
     this.toolLifecycleEmitter = new ToolLifecycleEmitter({
       observers: () => this.mcplServerRegistry?.getAllServers() ?? [],
       configFor: (serverId) => this.mcplServerConfigs.get(serverId)?.toolLifecycle,
@@ -38304,6 +38422,7 @@ export class AgentFramework {
           }
         },
         shouldTriggerInference: triggerFilter,
+        externalContent: this.externalContent,
         latestInboundLocus: this.speechLocus === 'latest-inbound',
         // A tool close of the channel an all-except hold excepts ends that
         // hold through the cancel flow, since there is nothing left to speak
@@ -38798,7 +38917,36 @@ export class AgentFramework {
         );
       }
       const cm = agent.getContextManager();
-      for (const interval of [...(batch.suppressionIntervals ?? [])].reverse()) {
+      // 12-15 setup (S: "this should take less than a second"): a suppression of thousands of single rows is stored as
+      // one interval per row, and removing them one by one costs ~1 s each (every removal re-runs the window repair).
+      // Coalesce intervals whose rows sit next to each other on the branch into one range: same rows, one removal.
+      let resumeIntervals = [...(batch.suppressionIntervals ?? [])];
+      try {
+        if (resumeIntervals.length > 50) {
+          const ends = new Set<string>();
+          for (const iv of resumeIntervals) { ends.add(String(iv.fromId)); ends.add(String(iv.toId)); }
+          const loc = locateMessageIndices(cm as any, ends);
+          const present = resumeIntervals
+            .filter((iv) => loc.has(String(iv.fromId)) && loc.has(String(iv.toId)))
+            .map((iv) => ({ iv, a: loc.get(String(iv.fromId))!.index, b: loc.get(String(iv.toId))!.index }))
+            .sort((x, y) => x.a - y.a);
+          const absent = resumeIntervals.filter((iv) => !loc.has(String(iv.fromId)) && !loc.has(String(iv.toId)));
+          if (present.length + absent.length !== resumeIntervals.length) throw new Error('an interval is only partially present');
+          const merged: { fromId: unknown; toId: unknown; a: number; b: number }[] = [];
+          for (const r of present) {
+            const last = merged[merged.length - 1];
+            if (last && r.a === last.b + 1) { last.toId = r.iv.toId; last.b = r.b; }
+            else merged.push({ fromId: r.iv.fromId, toId: r.iv.toId, a: r.a, b: r.b });
+          }
+          // process in ascending order here; the loop below reverses, so removals go newest first as before
+          resumeIntervals = [...absent, ...merged.map((m) => ({ ...(present[0]?.iv ?? {}), fromId: m.fromId, toId: m.toId }) as any)];
+          console.error(`[surgery] resume: coalesced ${present.length} present interval(s) into ${merged.length} range(s); ${absent.length} already removed`);
+        }
+      } catch (e) {
+        console.error(`[surgery] resume: coalesce skipped (${e instanceof Error ? e.message : String(e)}); removing one by one`);
+        resumeIntervals = [...(batch.suppressionIntervals ?? [])];
+      }
+      for (const interval of [...resumeIntervals].reverse()) {
         const from = cm.getMessage(interval.fromId as MessageId);
         const to = cm.getMessage(interval.toId as MessageId);
         if (!from && !to) continue; // This interval committed before the crash.
@@ -41766,11 +41914,11 @@ export class AgentFramework {
     });
   }
 
-  private traceToolOutcome(module: string, tool: string, callId: string, result: ToolResult, durationMs: number): void {
+  private traceToolOutcome(agentName: string, module: string, tool: string, callId: string, result: ToolResult, durationMs: number): void {
     if (result.isError) {
-      this.emitTrace({ type: 'tool:failed', module, tool, callId, durationMs, error: result.error ?? 'tool returned an error' });
+      this.emitTrace({ type: 'tool:failed', agentName, module, tool, callId, durationMs, error: result.error ?? 'tool returned an error' });
     } else {
-      this.emitTrace({ type: 'tool:completed', module, tool, callId, durationMs });
+      this.emitTrace({ type: 'tool:completed', agentName, module, tool, callId, durationMs });
     }
   }
 
@@ -42246,7 +42394,7 @@ export class AgentFramework {
     const config = this.mcplServerConfigs.get(serverId);
     if (!isToolAllowed(toolName, config)) {
       const result = this.refusedResult(agentName, call.id, mcplToolDeniedText(serverId, call.name));
-      this.emitTrace({ type: 'tool:failed', module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: 'denied by tool policy' });
+      this.emitTrace({ type: 'tool:failed', agentName, module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: 'denied by tool policy' });
       this.pushEvent({
         type: 'tool-result',
         callId: call.id,
@@ -42262,7 +42410,7 @@ export class AgentFramework {
     const act = this.toolsetActCalls?.get(call);
     const dynamicRefusal = modern || act ? null : this.toolsetHub?.get(serverId)?.dynamicCallRefusal(toolName, call.name) ?? null;
     if (dynamicRefusal) {
-      this.emitTrace({ type: 'tool:failed', module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: 'a dynamic tool, called through toolsets--act' });
+      this.emitTrace({ type: 'tool:failed', agentName, module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: 'a dynamic tool, called through toolsets--act' });
       this.pushEvent({
         type: 'tool-result',
         callId: call.id,
@@ -42274,7 +42422,7 @@ export class AgentFramework {
       return;
     }
 
-    this.emitTrace({ type: 'tool:started', module: `mcpl:${serverId}`, tool: toolName, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: `mcpl:${serverId}`, tool: toolName, callId: call.id, input: call.input });
     const startTime = Date.now();
     const args = (call.input && typeof call.input === 'object') ? call.input as Record<string, unknown> : {};
     // The turn that sends: a send's engaged channel is recorded on it, even
@@ -42300,7 +42448,7 @@ export class AgentFramework {
       // configuration the call was dispatched under.
       const recorded = dispatchRedactor;
       const err = { message: recorded(raw.message), stack: raw.stack === undefined ? undefined : recorded(raw.stack) };
-      this.emitTrace({ type: 'tool:failed', module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: err.message, stack: err.stack });
+      this.emitTrace({ type: 'tool:failed', agentName, module: `mcpl:${serverId}`, tool: toolName, callId: call.id, error: err.message, stack: err.stack });
       // RFC-007: transport error, closed connection or timeout — no result.
       this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
       // A request that couldn't be written is a failure, not a refusal: the
@@ -42330,9 +42478,11 @@ export class AgentFramework {
     const forScript = this.scriptToolWaiters?.has(call.id) ?? false;
     const reading = async (result: { content?: unknown; isError?: boolean; structuredContent?: unknown }, mcpl: boolean): Promise<ToolResult> => {
       if (!forScript || !Object.prototype.hasOwnProperty.call(result, 'structuredContent')) {
-        return this.mcpToolResult(result, call.id, mcpl, serverId, call.name);
+        return this.mcpToolResult(result, call.id, mcpl, serverId, call.name, forScript);
       }
-      const direct = AgentFramework.directToolResult(result, serverId, call.name);
+      const direct = this.externalContent
+        ? this.externalContent.toolResult(serverId, call.name, AgentFramework.directToolResult(result, serverId, call.name), false)
+        : AgentFramework.directToolResult(result, serverId, call.name);
       if (mcpl) {
         if (!Array.isArray(direct.data)) return direct;
         // Each block by the classifier, then what's nested in each, at any
@@ -42412,7 +42562,7 @@ export class AgentFramework {
       modern.callTool(toolName, args)
         .then((result) => reading(result, false))
         .then((result) => {
-          this.traceToolOutcome(`mcpl:${serverId}`, toolName, call.id, result, Date.now() - startTime);
+          this.traceToolOutcome(agentName, `mcpl:${serverId}`, toolName, call.id, result, Date.now() - startTime);
           this.pushEvent({ type: 'tool-result', callId: call.id, toolName: call.name, agentName, moduleName: `mcpl:${serverId}`, result });
         })
         .catch(failDispatch);
@@ -42521,7 +42671,7 @@ export class AgentFramework {
       .then(({ result, toolResult: answer }) => {
         let toolResult = answer;
         const durationMs = Date.now() - startTime;
-        this.traceToolOutcome(`mcpl:${serverId}`, toolName, call.id, toolResult, durationMs);
+        this.traceToolOutcome(agentName, `mcpl:${serverId}`, toolName, call.id, toolResult, durationMs);
 
         // Record checkpoint from stateful tool response (Step 8).
         // Explicit response attribution is authoritative. Otherwise use the
@@ -42666,6 +42816,34 @@ export class AgentFramework {
     return { success: true, data: result.content, ...structured };
   }
 
+  /** Pending writes of externalContent's files, by path, so a rewrite never lands before the one it replaces. */
+  private readonly externalWrites = new Map<string, Promise<void>>();
+
+  /**
+   * Save a text externalContent took out of context (a capped body's full
+   * text, a sender's held messages) under `<first writable mount>/external/`,
+   * where the agent's workspace tools can open it. Returns that path at once;
+   * the write goes on in the background, and a failure is logged. Null when
+   * there is no mount to keep it in.
+   */
+  private saveExternalText(name: string, text: string): string | null {
+    const workspace = this.getWorkspaceModule();
+    const mount = workspace ? this.firstWritableMountName(workspace) : null;
+    if (!workspace || !mount) return null;
+    const path = `${mount}/external/${name}`;
+    const write = (this.externalWrites.get(path) ?? Promise.resolve()).then(async () => {
+      try {
+        const written = await workspace.writeBinary(path, Buffer.from(text, 'utf8'), 'text/plain');
+        if (!written.success) console.error(`[external] saving ${path} failed: ${written.error ?? 'the workspace refused the write'}`);
+      } catch (error) {
+        console.error(`[external] saving ${path} failed:`, error);
+      }
+    });
+    this.externalWrites.set(path, write);
+    void write.then(() => { if (this.externalWrites.get(path) === write) this.externalWrites.delete(path); });
+    return path;
+  }
+
   /**
    * The framework's ToolResult for an MCP tool result on the model path
    * (model dispatch, and scripts, which ride it). A standard peer, meaning an MCP-only legacy
@@ -42682,6 +42860,19 @@ export class AgentFramework {
    * and what's nested in them at any depth (shownToScriptFromServer).
    */
   private async mcpToolResult(
+    result: { content?: unknown; isError?: boolean; structuredContent?: unknown },
+    callId: string,
+    mcplPeer: boolean,
+    serverId: string,
+    callName: string,
+    forScript = false,
+  ): Promise<ToolResult> {
+    const read = await this.readMcpToolResult(result, callId, mcplPeer, serverId, callName);
+    // Marked and capped as the model reads it (FrameworkConfig.externalContent); a script's call isn't capped.
+    return this.externalContent ? this.externalContent.toolResult(serverId, callName, read, !forScript) : read;
+  }
+
+  private async readMcpToolResult(
     result: { content?: unknown; isError?: boolean; structuredContent?: unknown },
     callId: string,
     mcplPeer: boolean,
@@ -43019,7 +43210,7 @@ export class AgentFramework {
         // RFC-007: the guard refuses before the tool runs — no lifecycle events.
         const result = this.refusedResult(agentName, call.id, error);
         this.emitTrace({
-          type: 'tool:failed', module: 'channels', tool: call.name, callId: call.id,
+          type: 'tool:failed', agentName, module: 'channels', tool: call.name, callId: call.id,
           error: `conversation agent ${agentName}: ${error}`,
         });
         this.pushEvent({
@@ -43101,7 +43292,7 @@ export class AgentFramework {
       }
     }
 
-    this.emitTrace({ type: 'tool:started', module: 'channels', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'channels', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     // The turn that called: a channel_open's result records its trigger
     // channel there, however late it arrives, and moves its locus while the
@@ -43135,7 +43326,7 @@ export class AgentFramework {
         const credited = readThrough?.release() ?? null;
         if (publisher && destination) publisher.notePublished(destinationKey(destination), credited);
         const durationMs = Date.now() - startTime;
-        this.traceToolOutcome('channels', call.name, call.id, result, durationMs);
+        this.traceToolOutcome(agentName, 'channels', call.name, call.id, result, durationMs);
         // A successful channel_open plants the agent's feet in the opened
         // channel. The agent's own deliberate open is the strongest "my next
         // words go here" signal in the system — stronger than any injection —
@@ -43221,7 +43412,7 @@ export class AgentFramework {
       .catch((error) => {
         readThrough?.release();
         const err = error instanceof Error ? error : new Error(String(error));
-        this.emitTrace({ type: 'tool:failed', module: 'channels', tool: call.name, callId: call.id, error: err.message });
+        this.emitTrace({ type: 'tool:failed', agentName, module: 'channels', tool: call.name, callId: call.id, error: err.message });
         this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
         this.pushEvent({
           type: 'tool-result',
@@ -43368,7 +43559,7 @@ export class AgentFramework {
    * error and nothing is written.
    */
   private dispatchWakeRuleToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     // What wake_add_rule's input held that does nothing, checkToolInput's notes and
     // then the gate's on a rule it saved: a refusal names it too, so the call that
     // follows doesn't count on it.
@@ -43377,7 +43568,7 @@ export class AgentFramework {
       // Where notes follow an error that doesn't end in a stop, it gets one, so each reads as a sentence of its own.
       const said = given.error && !/[.!?]$/.test(given.error) ? `${given.error}.` : given.error;
       const result = given.isError && ignored.length > 0 ? { ...given, error: [said, ...ignored].join(' ') } : given;
-      this.traceToolOutcome('gate', call.name, call.id, result, 0);
+      this.traceToolOutcome(agentName, 'gate', call.name, call.id, result, 0);
       deliver(result);
     };
 
@@ -43669,6 +43860,7 @@ export class AgentFramework {
    */
   /** tune_out tool (residents): enter or cancel a channel tune-out. */
   private dispatchTuneOutToolCall(agentName: string, call: ToolCall): void {
+    this.emitTrace({ type: 'tool:started', agentName, module: 'tune-out', tool: call.name, callId: call.id, input: call.input });
     const input = (call.input ?? {}) as Record<string, unknown>;
     // Inside the calling turn, a name one of the turn's own channels answers
     // to by its id means that channel, as for the channel tools
@@ -44271,16 +44463,16 @@ export class AgentFramework {
       const error = call.name === 'sleep'
         ? `Nothing was set: a sleep quiets the whole agent, not one ${one}.${comeBack}`
         : `Nothing was changed: a sleep is the agent's, so this ${one} can't end one.`;
-      this.emitTrace({ type: 'tool:failed', module: 'gate', tool: call.name, callId: call.id, error: `${agentName}: ${error}` });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'gate', tool: call.name, callId: call.id, error: `${agentName}: ${error}` });
       deliver(this.refusedResult(agentName, call.id, error));
       return;
     }
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const gate = this.eventGate!;
     const input = (call.input ?? {}) as { seconds?: number; announce?: boolean; message?: string };
 
     const finish = (result: ToolResult) => {
-      this.emitTrace({ type: 'tool:completed', module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
+      this.emitTrace({ type: 'tool:completed', agentName, module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
       deliver(result);
     };
 
@@ -44412,7 +44604,7 @@ export class AgentFramework {
   /** RFC-005 on-demand dereference: [ref id] → workspace file, via the
    *  origin-bound, ceiling-bounded, digest-verified host fetcher. */
   private dispatchFetchReferenceToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'workspace')): void {
-    this.emitTrace({ type: 'tool:started', module: 'workspace', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'workspace', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     void (async () => {
       let result: { success: boolean; data?: string; error?: string; isError?: boolean };
@@ -44440,15 +44632,15 @@ export class AgentFramework {
       } catch (error) {
         result = { success: false, isError: true, error: `fetch_reference couldn't answer: ${thrownText(error)}` };
       }
-      this.traceToolOutcome('workspace', call.name, call.id, result, Date.now() - startTime);
+      this.traceToolOutcome(agentName, 'workspace', call.name, call.id, result, Date.now() - startTime);
       deliver({ ...result, isError: result.isError ?? false });
     })();
   }
 
   private dispatchReadImageToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'workspace')): void {
-    this.emitTrace({ type: 'tool:started', module: 'workspace', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'workspace', tool: call.name, callId: call.id, input: call.input });
     const finish = (result: ToolResult): void => {
-      this.traceToolOutcome('workspace', call.name, call.id, result, 0);
+      this.traceToolOutcome(agentName, 'workspace', call.name, call.id, result, 0);
       deliver(result);
     };
     void (async (): Promise<void> => {
@@ -44583,9 +44775,9 @@ export class AgentFramework {
    * authenticate bytes from another surface.
    */
   private dispatchSaveImageToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'workspace')): void {
-    this.emitTrace({ type: 'tool:started', module: 'workspace', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'workspace', tool: call.name, callId: call.id, input: call.input });
     const finish = (result: ToolResult): void => {
-      this.traceToolOutcome('workspace', call.name, call.id, result, 0);
+      this.traceToolOutcome(agentName, 'workspace', call.name, call.id, result, 0);
       deliver(result);
     };
     type Candidate =
@@ -45055,6 +45247,7 @@ export class AgentFramework {
   private dispatchAgentSettingsToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'agent')): void {
     this.emitTrace({
       type: 'tool:started',
+      agentName,
       module: 'agent',
       tool: call.name,
       callId: call.id,
@@ -45242,7 +45435,7 @@ export class AgentFramework {
         isError: true,
       };
     }
-    this.traceToolOutcome('agent', call.name, call.id, result, 0);
+    this.traceToolOutcome(agentName, 'agent', call.name, call.id, result, 0);
     deliver(result);
   }
 
@@ -45281,14 +45474,14 @@ export class AgentFramework {
   }
 
   private dispatchEventTagsToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     let result: import('./types/events.js').ToolResult;
     try {
       result = { success: true, data: this.buildEventTagsResult() };
-      this.emitTrace({ type: 'tool:completed', module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
+      this.emitTrace({ type: 'tool:completed', agentName, module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      this.emitTrace({ type: 'tool:failed', module: 'gate', tool: call.name, callId: call.id, error: err.message });
+      this.emitTrace({ type: 'tool:failed', agentName, module: 'gate', tool: call.name, callId: call.id, error: err.message });
       this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
       result = { success: false, error: err.message, isError: true };
     }
@@ -45296,18 +45489,18 @@ export class AgentFramework {
   }
 
   private dispatchGateToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
 
     this.eventGate!.handleToolCall()
       .then((result) => {
         const durationMs = Date.now() - startTime;
-        this.emitTrace({ type: 'tool:completed', module: 'gate', tool: call.name, callId: call.id, durationMs });
+        this.emitTrace({ type: 'tool:completed', agentName, module: 'gate', tool: call.name, callId: call.id, durationMs });
         deliver(result);
       })
       .catch((error) => {
         const err = error instanceof Error ? error : new Error(String(error));
-        this.emitTrace({ type: 'tool:failed', module: 'gate', tool: call.name, callId: call.id, error: err.message });
+        this.emitTrace({ type: 'tool:failed', agentName, module: 'gate', tool: call.name, callId: call.id, error: err.message });
         this.toolLifecycleEmitter?.markDispatchFailure(agentName, call.id);
         deliver({ success: false, error: err.message, isError: true });
       });
@@ -45320,10 +45513,10 @@ export class AgentFramework {
    * listed, with what it suppressed since start (the gate's matchCount).
    */
   private dispatchSuppressionStatsToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     const finish = (result: ToolResult) => {
-      this.traceToolOutcome('gate', call.name, call.id, result, Date.now() - startTime);
+      this.traceToolOutcome(agentName, 'gate', call.name, call.id, result, Date.now() - startTime);
       deliver(result);
     };
     try {
@@ -45385,10 +45578,10 @@ export class AgentFramework {
    * write.
    */
   private dispatchDumpSuppressedToolCall(agentName: string, call: ToolCall, deliver = this.pushToolResult(agentName, call, 'gate')): void {
-    this.emitTrace({ type: 'tool:started', module: 'gate', tool: call.name, callId: call.id, input: call.input });
+    this.emitTrace({ type: 'tool:started', agentName, module: 'gate', tool: call.name, callId: call.id, input: call.input });
     const startTime = Date.now();
     const finish = (result: ToolResult) => {
-      this.traceToolOutcome('gate', call.name, call.id, result, Date.now() - startTime);
+      this.traceToolOutcome(agentName, 'gate', call.name, call.id, result, Date.now() - startTime);
       deliver(result);
     };
     const refuse = (error: string) => finish({ success: false, error: `dump_suppressed: ${error}`, isError: true });

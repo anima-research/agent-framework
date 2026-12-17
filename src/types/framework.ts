@@ -7,6 +7,7 @@ import type { McplServerConfig, InferenceRoutingPolicy } from '../mcpl/types.js'
 import type { ConversationRouterConfig } from '../mcpl/conversation-router.js';
 import type { GateOptions } from '../gate/types.js';
 import type { InferenceBoundsOptions } from '../inference-bounds.js';
+import type { ExternalContentConfig } from '../external-content.js';
 
 // Re-export trace types
 export type { TraceEvent, TraceEventListener } from './trace.js';
@@ -212,6 +213,17 @@ export interface FrameworkConfig {
   speech?: {
     locus?: 'delivery' | 'latest-inbound';
   };
+
+  /**
+   * Mark what the named MCPL servers bring in as outside content: their
+   * channel messages, pushes, `channel_open` backscroll and context
+   * injections (`sources`), and the tool results of `toolServers`. Optional
+   * size cap (`cap`, `capToolResults`), with full texts saved in the agent's
+   * workspace, and a per-sender flood hold (`flood`) that never holds a
+   * message addressed to the agent (external-content.ts). Off when absent:
+   * everything reaches the agent as the server sent it.
+   */
+  externalContent?: ExternalContentConfig;
 
   /**
    * IANA zone of the agent's wall clock: it renders wall-clock times for the

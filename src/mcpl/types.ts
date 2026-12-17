@@ -448,6 +448,18 @@ export interface McplServerConfig {
   reconnect?: boolean;
 
   /**
+   * For a server whose tool calls are safe to repeat (one that answers a
+   * repeated call as it answered the first): a tool call whose connection
+   * closed before the server answered is sent once more when this host has
+   * reconnected, instead of failing with "whether the request took effect
+   * is unknown". The call waits for the reconnect at most the server's
+   * `requestTimeoutMs`, and fails as before if it doesn't come. Needs
+   * `reconnect`. A legacy MCPL server's calls only; a modern server ignores
+   * it. Default false.
+   */
+  resendUnansweredCalls?: boolean;
+
+  /**
    * Base interval between reconnection attempts in milliseconds.
    * The actual delay doubles with each consecutive failure (with ±25% jitter)
    * up to `reconnectMaxIntervalMs`, and resets after a successful handshake
