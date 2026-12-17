@@ -676,6 +676,16 @@ export class AgentRegistry {
     return { record, deliverable };
   }
 
+  /** A live agent's `tool-result` route becomes `message`: nobody awaits its result any more. */
+  returnResultAsMessage(name: AgentName): void {
+    this.requested(() => {
+      const route = this.live.get(name)?.relationships.resultTo;
+      if (route?.as !== 'tool-result') return;
+      route.as = 'message';
+      this.persist();
+    });
+  }
+
   /**
    * An ended agent's held mail finds a new recipient: every item it produced
    * for a recipient that is gone (a result or a message, as `reparent`
