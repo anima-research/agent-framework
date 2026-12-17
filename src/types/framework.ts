@@ -467,6 +467,9 @@ export interface FrameworkConfig {
    */
   mcplStartupWaitMs?: number;
 
+  /** Whether the host resumes this run, which its restart cut off, by itself. The run's recipient is then told so, and gets no turn for it. */
+  resumesInterrupted?: (record: import('../dendrite/types.js').AgentRecord) => boolean;
+
   /**
    * Client-side programmatic tool calling (`code_execution` tool). Omitted or
    * `enabled: false` → tool absent, and no script's process is ever started. At runtime,

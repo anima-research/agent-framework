@@ -6484,7 +6484,7 @@ export class AgentFramework {
     framework.presentation?.repairAndRest({ restExcept: unreadAtBoot });
     framework.presentation?.retractAbsentRows();
     const unpassed = await framework.passOnInterruptedNotices(interruptedAgents);
-    framework.reconcileAgentRegistry(interruptedAgents, unpassed);
+    framework.reconcileAgentRegistry(interruptedAgents, unpassed, config.resumesInterrupted);
 
     if (config.mcplServers && config.mcplServers.length > 0) {
       // Check every server's config before any is brought up: its boolean
@@ -14488,7 +14488,7 @@ export class AgentFramework {
    * recipient of an interrupted job's result is told so. Results held from
    * before the restart are delivered now, exactly once.
    */
-  private reconcileAgentRegistry(interrupted: AgentRecord[], unpassed: readonly AgentRecord[]): void {
+  private reconcileAgentRegistry(interrupted: AgentRecord[], unpassed: readonly AgentRecord[], resumes: (record: AgentRecord) => boolean = () => false): void {
     for (const outcome of this.registry.reconcile().unconfigured) this.settleEndedAgent(outcome);
 
     const byRecipient = new Map<string, AgentRecord[]>();
@@ -14543,13 +14543,17 @@ export class AgentFramework {
       if (records.length === 0) continue;
       const noticeKey = records.map(keyOf).sort().join(',');
       const names = records.map((record) => `"${record.name}"`).join(', ');
+      // A run the host resumes needs no turn of its recipient's, in which it might start the same work again.
+      const resumed = records.filter(resumes);
+      const resuming = resumed.length === 0 ? '' : ` The host resumes ${resumed.map((record) => `"${record.name}"`).join(', ')} shortly, from where ` +
+        `${resumed.length === 1 ? 'it was' : 'they were'} cut off, so don't start that work again; you're told if that fails.`;
       this.lifecycleNotice(
         recipient,
         `[${NOTICE_TAG.agentLifecycle}: the host restarted while ${names} ${records.length === 1 ? 'was' : 'were'} ` +
-          `still working for you. ${records.length === 1 ? 'It was' : 'They were'} ended without a result.]`,
+          `still working for you. ${records.length === 1 ? 'It was' : 'They were'} ended without a result.${resuming}]`,
         { event: 'interrupted', agents: records.map((record) => record.name), reason: 'host-restart', noticeKey },
       );
-      this.pendingRequests.push({
+      if (resumed.length < records.length) this.pendingRequests.push({
         agentName: recipient,
         reason: 'agent-interrupted',
         source: 'dendrite',
