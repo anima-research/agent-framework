@@ -39007,9 +39007,8 @@ export class AgentFramework {
         );
       }
       const cm = agent.getContextManager();
-      // 12-15 setup (S: "this should take less than a second"): a suppression of thousands of single rows is stored as
-      // one interval per row, and removing them one by one costs ~1 s each (every removal re-runs the window repair).
-      // Coalesce intervals whose rows sit next to each other on the branch into one range: same rows, one removal.
+      // A removal of thousands of single rows is stored as one interval per row, and each removal runs the window repair
+      // again, about 1 s each. Intervals whose rows lie next to each other on the branch are removed as one: the same rows, one removal.
       let resumeIntervals = [...(batch.suppressionIntervals ?? [])];
       try {
         if (resumeIntervals.length > 50) {
