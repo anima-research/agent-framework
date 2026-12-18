@@ -910,6 +910,8 @@ export interface TuneOutFrameworkHooks {
    * write was kept in memory; nothing for mail, which the registry keeps.
    */
   deliverFromReader?: (reader: string, content: ContentBlock[], metadata: Record<string, unknown>) => string | void;
+  /** Whether the server is configured, connected or not; a removed one or a closed tab isn't. Left out, every server counts. */
+  serverConfigured?: (serverId: string) => boolean;
   /** The primary resident's registry name. */
   primaryName: () => string | null;
   /**
@@ -1353,7 +1355,7 @@ export class TuneOutCoordinator {
   private resumeHolds(occasion: ResumeOccasion): void {
     const moved = occasion === 'branch-move';
     const meanwhile = moved ? 'by the end of the branch move' : 'while the process was down';
-    for (const { serverId, channelId, params } of this.listActive()) {
+    for (const { serverId, channelId, params } of this.tuneOutsKnown()) {
       const key = this.key(serverId, channelId);
       const kept = moved && (this.cadenceTimers.has(key) || this.expiryTimers.has(key));
       // An epoch whose deadline passed while the process was down cancels
@@ -1497,9 +1499,11 @@ export class TuneOutCoordinator {
     return this.activeStarts().map((e) => e.epochId);
   }
 
-  /** The tune-outs active now, a channel's and the all-except hold, with where each started in the record. */
+  /** The tune-outs active now, a channel's and the all-except hold, with where each started in the record.
+   *  One on a removed server isn't counted: with no end time, it would hold the window start back for good. */
   private activeStarts(): Array<{ epochId: string; sequence: number }> {
-    const starts = this.listActive().map(({ params }) => ({ epochId: params.epochId, sequence: params.startedAtSequence }));
+    const starts = this.tuneOutsKnown().filter(({ serverId }) => this.hooks.serverConfigured?.(serverId) ?? true)
+      .map(({ params }) => ({ epochId: params.epochId, sequence: params.startedAtSequence }));
     const scope = this.getAllExcept();
     if (scope) starts.push({ epochId: scope.params.epochId, sequence: scope.params.startedAtSequence });
     return starts;
@@ -1755,6 +1759,23 @@ export class TuneOutCoordinator {
       channelId,
       error: thrownReason(err),
     });
+  }
+
+  /** The registry's record of each channel's tune-out, whether or not the channel is registered yet, as at
+   *  boot it may not be (the registered ones, listActive, where the registry has no such list). May throw. */
+  private tuneOutsOnRecord(): Array<{ serverId: string; channelId: string; params: TuneOutParams }> {
+    const registry = this.channelRegistry as Partial<Pick<ChannelRegistry, 'tuneOutsOnRecord'>>;
+    return registry.tuneOutsOnRecord?.call(this.channelRegistry) ?? this.listActive();
+  }
+
+  /** The tune-outs on record, or only the registered channels' where the record can't be read. */
+  private tuneOutsKnown(): Array<{ serverId: string; channelId: string; params: TuneOutParams }> {
+    try {
+      return this.tuneOutsOnRecord();
+    } catch (err) {
+      console.error(`[tune-out] the tune-outs on record could not be read, so only those of registered channels are known: ${thrownReason(err)}`);
+      return this.listActive();
+    }
   }
 
   private listActive(): Array<{ serverId: string; channelId: string; params: TuneOutParams }> {
@@ -2747,16 +2768,10 @@ export class TuneOutCoordinator {
 
   /**
    * The holds on record, a channel's and the all-except hold (its excepted
-   * channel, with `scope`): the registry's record of each channel's, whether
-   * or not the channel is registered yet, as at boot it isn't
-   * (tuneOutsOnRecord; the registered ones, listActive, where the registry
-   * has no such list). May throw.
+   * channel, with `scope`). May throw.
    */
   private holdsOnRecord(): HoldOnRecord[] {
-    const registry = this.channelRegistry as Partial<Pick<ChannelRegistry, 'tuneOutsOnRecord'>>;
-    const channels = typeof registry.tuneOutsOnRecord === 'function'
-      ? registry.tuneOutsOnRecord.call(this.channelRegistry)
-      : this.listActive();
+    const channels = this.tuneOutsOnRecord();
     const held = this.getAllExcept();
     return [
       ...channels.filter(({ params }) => typeof params.epochId === 'string')
