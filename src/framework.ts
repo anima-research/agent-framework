@@ -1,4 +1,5 @@
 import type { MainRefusal, MainRefusalOrigin, MainRefusalHandler, MainRefusalBridge } from './main-refusal.js';
+import { FrameworkStartRefusal } from './framework-start-refusal.js';
 import { admittedRefusalOrigin, refusalOriginMark, refusalOriginOf, mergeRefusalOrigins } from './main-refusal-origin.js';
 import { isReasoningLoss } from './reasoning-loss.js';
 export { residentViewFilter, subconsciousViewFilter } from './context-options.js';
@@ -5835,7 +5836,7 @@ export class AgentFramework {
         routerGenerations = (store.getStateJson(CONVERSATION_ROUTER_STATE_ID) as
           { generations?: Record<string, number> } | null)?.generations;
       } catch (error) {
-        throw new Error(
+        throw new FrameworkStartRefusal(
           `the conversation router's generation counters (${CONVERSATION_ROUTER_STATE_ID}) could not be read: ${thrownText(error)}`,
           { cause: error },
         );
@@ -10204,7 +10205,7 @@ export class AgentFramework {
    *  as no setting, the agent would take its recipe's guard, and the next
    *  guard change would store over a toolResultGuards that isn't an object. */
   private adoptToolResultGuard(agent: Agent): void {
-    const refuse = (problem: string, cause?: unknown): Error => new Error(
+    const refuse = (problem: string, cause?: unknown): Error => new FrameworkStartRefusal(
       `the tool-result guards (${FRAMEWORK_STATE_ID}, toolResultGuards) ${problem}. Agent "${agent.name}" isn't ` +
         `created, since without them it would take its recipe's guard` +
         (cause === undefined
@@ -10227,7 +10228,10 @@ export class AgentFramework {
       ? (guards as Record<string, unknown>)[agent.name]
       : undefined;
     if (enabled !== undefined && typeof enabled !== 'boolean') {
-      throw new Error(`Invalid persisted tool_result_guard for ${agent.name}: expected a boolean`);
+      throw new FrameworkStartRefusal(
+        `Invalid persisted tool_result_guard for ${agent.name}: expected a boolean. The framework doesn't start on it, ` +
+          `since the next guard change would store over it. It's unchanged, and starting again won't help until it's repaired.`,
+      );
     }
     agent.toolResultGuard.setOverride(enabled);
     const guard = agent.toolResultGuard;
@@ -11335,7 +11339,7 @@ export class AgentFramework {
     try {
       landed = this.landedDeferredWriteIds(new Set(queue.entries.map((m) => m.id)), queue.scanFrom);
     } catch (error) {
-      throw new Error(
+      throw new FrameworkStartRefusal(
         `the deferred context writes (${file ?? DEFERRED_WRITES_ID}) can't be checked for writes that already landed: ` +
           `${thrownText(error)}. The framework doesn't start without that check, since a write that landed ` +
           `before its ack would land a second time. The queue is unchanged, and the framework starts once ` +
@@ -12112,7 +12116,7 @@ export class AgentFramework {
    *  resident's or a conversation agent's namespace (agents/<name>,
    *  conversations/<name>). */
   private restoreUsageState(configured: readonly string[]): void {
-    const refuse = (problem: string, cause?: unknown): Error => new Error(
+    const refuse = (problem: string, cause?: unknown): Error => new FrameworkStartRefusal(
       `the usage totals (${FRAMEWORK_STATE_ID}, usage) ${problem}. The framework doesn't start without them, ` +
         `since the next inference would store fresh totals over them. ` +
         (cause === undefined
@@ -12128,7 +12132,7 @@ export class AgentFramework {
     }
     if (data === null || data === undefined) return;
     if (typeof data !== 'object' || Array.isArray(data)) {
-      throw new Error(
+      throw new FrameworkStartRefusal(
         `${FRAMEWORK_STATE_ID} holds ${jsonKind(data)}, not an object. The framework doesn't start on it, since its ` +
           `first write would replace it and everything it keeps, such as the usage totals and each agent's settings. ` +
           `It's unchanged, and starting again won't help until it's repaired.`,
@@ -12214,13 +12218,15 @@ export class AgentFramework {
       overrides.sameRoundThinkTextPolicy !== 'public' &&
       overrides.sameRoundThinkTextPolicy !== 'private'
     ) {
-      throw new Error(
-        `Invalid persisted sameRoundThinkTextPolicy for agent "${agentName}": ${JSON.stringify(overrides.sameRoundThinkTextPolicy)}`,
+      throw new FrameworkStartRefusal(
+        `Invalid persisted sameRoundThinkTextPolicy for agent "${agentName}": ${JSON.stringify(overrides.sameRoundThinkTextPolicy)}. ` +
+          `The framework doesn't start on it, since the next settings change would store over it. It's unchanged, and starting again won't help until it's repaired.`,
       );
     }
     if (overrides.sendSilencing !== undefined && typeof overrides.sendSilencing !== 'boolean') {
-      throw new Error(
-        `Invalid persisted sendSilencing for agent "${agentName}": ${JSON.stringify(overrides.sendSilencing)}`,
+      throw new FrameworkStartRefusal(
+        `Invalid persisted sendSilencing for agent "${agentName}": ${JSON.stringify(overrides.sendSilencing)}. ` +
+          `The framework doesn't start on it, since the next settings change would store over it. It's unchanged, and starting again won't help until it's repaired.`,
       );
     }
     if (
@@ -12228,8 +12234,9 @@ export class AgentFramework {
       overrides.sameRoundSkipReplyTextPolicy !== 'private' &&
       overrides.sameRoundSkipReplyTextPolicy !== 'ask'
     ) {
-      throw new Error(
-        `Invalid persisted sameRoundSkipReplyTextPolicy for agent "${agentName}": ${JSON.stringify(overrides.sameRoundSkipReplyTextPolicy)}`,
+      throw new FrameworkStartRefusal(
+        `Invalid persisted sameRoundSkipReplyTextPolicy for agent "${agentName}": ${JSON.stringify(overrides.sameRoundSkipReplyTextPolicy)}. ` +
+          `The framework doesn't start on it, since the next settings change would store over it. It's unchanged, and starting again won't help until it's repaired.`,
       );
     }
     return overrides;
@@ -12494,7 +12501,7 @@ export class AgentFramework {
    *  quiesced", a host that stopped mid-maintenance would boot serving. */
   private readHostMode(): { quiesced: boolean; reason?: string; since?: number } | null {
     let file = this.hostModePath;
-    const refuse = (problem: string, cause?: unknown): Error => new Error(
+    const refuse = (problem: string, cause?: unknown): Error => new FrameworkStartRefusal(
       `the host mode (${file ?? `${FRAMEWORK_STATE_ID}, hostMode`}) ${problem}. The framework doesn't start without it, ` +
         `since a host quiesced for maintenance would boot serving. ` +
         (file
@@ -14137,7 +14144,7 @@ export class AgentFramework {
    * ran would be overwritten by this boot's first registration.
    */
   private restoreAgentRegistry(): AgentRecord[] {
-    const refuse = (what: string, problem: string, cause?: unknown): Error => new Error(
+    const refuse = (what: string, problem: string, cause?: unknown): Error => new FrameworkStartRefusal(
       `the agent registry (${what}) ${problem}. The framework doesn't start without it: taken as empty, the results ` +
         'it holds for delivery and the records of the work it ran would be overwritten at this boot. ' +
         (cause === undefined
@@ -14160,7 +14167,9 @@ export class AgentFramework {
         absent = snapshot === null;
       }
     } catch (error) {
-      throw refuse(snapshotFrom, "can't be read", error);
+      // The read's own error is in the sentence, as the other refusals carry it: without a stack it is the only
+      // place an operator sees why (an empty file, a directory, no permission) (#1109 R1-1 on the host).
+      throw refuse(snapshotFrom, `can't be read: ${thrownText(error)}`, error);
     }
     if (!absent && (snapshot === null || typeof snapshot !== 'object' || (snapshot as { version?: unknown }).version !== 1)) {
       const read = snapshot === null ? 'null' : `version ${JSON.stringify((snapshot as { version?: unknown }).version)}`;
@@ -14188,7 +14197,7 @@ export class AgentFramework {
         ended = tail ? JSON.parse(tail.toString('utf8')) : [];
       }
     } catch (error) {
-      throw refuse(endedFrom, "has an ended log that can't be read", error);
+      throw refuse(endedFrom, `has an ended log that can't be read: ${thrownText(error)}`, error);
     }
     if (!Array.isArray(ended)) throw refuse(endedFrom, 'has an ended log that reads as something other than a list of records');
     this.endedRecovery = (ended as AgentRecord[]).slice(-AGENT_REGISTRY_ENDED_RELOAD);
@@ -19602,7 +19611,7 @@ export class AgentFramework {
       // Booted at the recipe's, the agent would serve settings it didn't
       // choose (a private think-text policy as public), and its next
       // persisting change would store over the record this read skipped.
-      throw new Error(
+      throw new FrameworkStartRefusal(
         `the persisted settings of agent "${config.name}" (${FRAMEWORK_STATE_ID}, agentRuntimeSettings) can't be ` +
           `restored: ${thrownText(error)}. The framework doesn't start without them, since the agent would boot at ` +
           `its recipe's settings and the next settings change would store over them. ` +
@@ -22446,7 +22455,7 @@ export class AgentFramework {
       `first connectMcplServer(), since the next coalesced push or message would replace them.`;
     const unchanged = `They're unchanged, and starting again won't help until they're repaired.`;
     const refuse = (stateId: string, problem: string, remedy: string, cause?: unknown): Error =>
-      new Error(`${what(stateId)} ${problem}. ${stops} ${remedy}`, cause === undefined ? undefined : { cause });
+      new FrameworkStartRefusal(`${what(stateId)} ${problem}. ${stops} ${remedy}`, cause === undefined ? undefined : { cause });
     const read = (stateId: string): unknown => {
       try {
         return this.store.getStateJson(stateId);
@@ -22571,7 +22580,7 @@ export class AgentFramework {
         run();
       } catch (error) {
         if (unreadable) {
-          throw new Error(
+          throw new FrameworkStartRefusal(
             `${what(stateId)} can't be checked for occurrences already delivered: ${unreadable.agent}'s context ` +
               `could not be read: ${thrownText(unreadable.error)}. MCPL doesn't start without that check, and neither ` +
               `does create() with MCPL servers configured, nor a first connectMcplServer(), since an occurrence ` +

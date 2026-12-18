@@ -24,6 +24,7 @@
  * per id, and orders them as they arrived.
  */
 import { randomUUID } from 'node:crypto';
+import { FrameworkStartRefusal } from './framework-start-refusal.js';
 import type { ContentBlock } from '@animalabs/membrane';
 import type { MessageMetadata } from '@animalabs/context-manager';
 
@@ -96,7 +97,7 @@ function jsonKind(value: unknown): string {
  */
 export function deferredWritesRefusal(record: DeferredWritesRecord, problem: string, cause?: unknown): Error {
   const { file, slotId } = record;
-  return new Error(
+  return new FrameworkStartRefusal(
     `the deferred context writes (${file ?? slotId}) ${problem}. The framework doesn't start without them: an earlier ` +
       `version left them queued, and they are stored at boot, ahead of anything written once the modules have ` +
       `started. ` +
