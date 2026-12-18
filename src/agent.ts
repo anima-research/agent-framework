@@ -214,6 +214,11 @@ export function assertThinkingBinding(setting: string, value: AgentConfig['think
 export function assertAgentSwitches(config: AgentConfig): void {
   const agent = `Agent "${config.name}"`;
   assertBooleanSetting(
+    `${agent} compressionSystemPrompt`,
+    config.compressionSystemPrompt,
+    'true serves the agent\'s own compressor its current system prompt, false serves it none, and leaving it out changes nothing',
+  );
+  assertBooleanSetting(
     `${agent} promptCaching`,
     config.promptCaching,
     'true or leaving it out marks requests for prompt caching, and false leaves the markers off, for transports that refuse them',
@@ -515,6 +520,7 @@ export class Agent {
   /** Told when that changes (the framework records it beside the persisted budget). */
   private compiledBudgetListener?: (budget: number, fit: boolean) => boolean;
   private contextManager: ContextManager;
+  private readonly compressionSystemPrompt: boolean;
   private membrane: Membrane;
 
   constructor(
@@ -563,6 +569,11 @@ export class Agent {
     this.configuredContextBudgetTokens = config.contextBudgetTokens;
     this.contextManager = contextManager;
     this.membrane = membrane;
+    this.compressionSystemPrompt = config.compressionSystemPrompt === true;
+    // For compressions before the first request. A derived manager starts with its parent's prompt, which false takes off.
+    if (typeof config.compressionSystemPrompt === 'boolean') {
+      this.serveCompressor(config.compressionSystemPrompt ? this.systemPrompt : undefined);
+    }
     const hot = this.getHotContextSettings();
     this.configuredTailTokens = hot?.tailTokens;
     this.configuredTransitionPaceTokens = hot?.transitionPaceTokens;
@@ -1909,6 +1920,9 @@ export class Agent {
     injections?: ContextInjection[],
     opts?: { kvUnifiedImmutablePrefixHash?: string; dryRun?: boolean } & BindingCompileOptions,
   ): Promise<CompileResult> {
+    if (this.compressionSystemPrompt && !opts?.dryRun) {
+      this.serveCompressor(this.buildSystemPrompt((injections ?? []).filter((i) => i.position === 'system').flatMap((i) => i.content)));
+    }
     // A dry run is a compile that will never be sent. The context manager
     // persists no fold resolutions for it and queues none of the compression
     // or merge work its fold plan calls for, and, with the thinking binding
@@ -2813,6 +2827,13 @@ export class Agent {
   /** Tell the sink of own rows just stored (storeOwnRow calls it, once each add has returned). */
   ownRowsStored(ids: readonly MessageId[]): void {
     this.ownRowSink?.(ids);
+  }
+
+  /** Serve the compressor this system prompt. A context-manager without `replaceSystemPrompt` can take one but not clear it. */
+  private serveCompressor(prompt: string | undefined): void {
+    const manager = this.contextManager as ContextManager & { replaceSystemPrompt?: ContextManager['setSystemPrompt'] };
+    if (manager.replaceSystemPrompt) manager.replaceSystemPrompt(prompt);
+    else manager.setSystemPrompt(prompt);
   }
 
   /**
