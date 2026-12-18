@@ -5433,7 +5433,7 @@ export class AgentFramework {
   // dispatchScriptToolCall that passes no route gets one left false, the
   // reading that withholds more.
   private codeExecution: { settings: IsolateSettings; scripts: AgentScripts } | null = null;
-  private scriptToolWaiters: Map<string, { resolve: (result: ToolResult) => void; route: { toServer: boolean } }> = new Map();
+  private scriptToolWaiters: Map<string, { resolve: (result: ToolResult) => void; route: { toServer: boolean }; script?: ToolCall['script'] }> = new Map();
   /** A script's call being dispatched, by its call id: what its script was
    *  started with, its words' turn and reading. `turnId` is the turn the
    *  script was started in, if one was (callingTurnOf); `readThrough` is the
@@ -33216,7 +33216,10 @@ export class AgentFramework {
   }
 
   private async executeToolCallFrom(given: ToolCall, origin: ChannelToolOrigin): Promise<ToolResult> {
-    const call = asCalled(given);
+    // Only the script bridge names a call's script (ToolCall.script); one a
+    // module or the host passes on doesn't keep it.
+    const { script: _script, ...unscripted } = given;
+    const call = asCalled(unscripted);
     // A programmatic call, off the dispatcher: no RFC-007 call opened, so a
     // denial here is a failure. It's this call's end, so it's traced here.
     const failed = (failure: ToolResult, traced = failure.error ?? ''): ToolResult => {
@@ -33785,6 +33788,7 @@ export class AgentFramework {
           r = await ce.scripts.run(agentName, fields.code, yieldMs, {
             ...(origin ? { origin } : {}), watch,
             startReadThrough: this.agents.get(agentName)?.getConsumedWatermark() ?? null,
+            runCallId: call.id,
           });
           break;
         case 'wait':
@@ -34381,7 +34385,7 @@ export class AgentFramework {
     const result = await this.dispatchScriptToolCall(
       agentName, toolName, input as Record<string, unknown>,
       context.origin as ScriptCallOrigin | undefined, context.watch?.turnId,
-      { turnId: context.startTurnId, readThrough: context.startReadThrough ?? null }, route,
+      { turnId: context.startTurnId, readThrough: context.startReadThrough ?? null }, route, context.script,
     );
     if (sent && roundCalls) {
       const reach = this.sendReachOf(result);
@@ -34624,6 +34628,7 @@ export class AgentFramework {
     turnId?: number,
     start: { turnId?: number; readThrough: ReadMark | null } = { readThrough: null },
     route: { toServer: boolean } = { toServer: false },
+    script?: { id: string; runCallId?: string },
   ): Promise<ToolResult> {
     return new Promise<ToolResult>((resolve) => {
       const callId = `pytc-${randomUUID()}`;
@@ -34657,9 +34662,10 @@ export class AgentFramework {
           resolve(result);
         },
         route,
+        ...(script ? { script } : {}),
       });
 
-      const call = { id: callId, name: toolName, input: args };
+      const call = { id: callId, name: toolName, input: args, ...(script ? { script } : {}) };
       if (origin) this.toolLifecycleEmitter?.registerScriptCall(agentName, origin, call);
       // The dispatch reads the call's own channels, and what a publish it
       // makes is credited with, as it goes (callingTurnOf,
@@ -37211,6 +37217,11 @@ export class AgentFramework {
    * take. Listeners never get it with the event.
    */
   private emitTrace(event: TraceEventInput, exhausted?: { carried: ReadonlySet<MessageId> }): void {
+    // A script's call names its script on its start, whatever route takes it.
+    if (event.type === 'tool:started') {
+      const script = this.scriptToolWaiters.get(event.callId)?.script;
+      if (script) event = { ...event, script };
+    }
     // Centralized inference-health observability. Every terminal failure path
     // funnels through an `inference:exhausted` trace and every successful model
     // response through `inference:completed`, so intercepting here is the one
