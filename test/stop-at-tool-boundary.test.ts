@@ -5,10 +5,11 @@
  * Agent.cancelStream() (what every connectome-host stop calls), stop(),
  * abortInference(), a quiesce's abandon and an ephemeral run's disposal end
  * the turn there as they do while the round's tools run: the stream is
- * cancelled, the round isn't resumed, restarted or stored, and the turn's
- * teardown runs. A quiesce's abandon does so whether or not driveStream has
- * read the stream's end before the write returns. A round nobody stops is
- * stored whole once its write is done.
+ * cancelled, the round isn't resumed or restarted, and the turn's teardown
+ * runs. A quiesce's abandon does so whether or not driveStream has read the
+ * stream's end before the write returns. stop() and an abandon write the agent
+ * no note, so their teardown stores the round; the others leave it out. A
+ * round nobody stops is stored whole once its write is done.
  */
 
 import { describe, it } from 'node:test';
@@ -23,6 +24,7 @@ import {
   type ProviderAdapter,
   type ProviderRequest,
   type ProviderResponse,
+  type StreamEvent,
   type YieldingStream,
   type YieldingStreamOptions,
 } from '@animalabs/membrane';
@@ -32,6 +34,7 @@ import type {
   Module,
   ModuleContext,
   ProcessEvent,
+  ToolCall,
   ToolDefinition,
   ToolResult,
   TraceEvent,
@@ -428,6 +431,86 @@ function droppedOnce(traces: TraceEvent[], agentName: string): void {
   );
 }
 
+/** Two tools: `send` returns at once, and `hang` never does. */
+class SendAndHangModule extends OversizedResultModule {
+  override getTools(): ToolDefinition[] {
+    return ['send', 'hang'].map((name) => ({ name, description: name, inputSchema: { type: 'object', properties: {} } }));
+  }
+  override async handleToolCall(call?: ToolCall): Promise<ToolResult> {
+    if (call!.name.endsWith('hang')) await new Promise(() => {});
+    return { success: true, data: 'sent' };
+  }
+}
+
+/** The stream as XML tool mode gives it: no `roundContent`, so the round's words wait for the turn's end to be posted. */
+function inXmlMode(mock: MockMembrane, roundPreamble: string): void {
+  const native = mock.streamYielding.bind(mock);
+  mock.streamYielding = (request) => {
+    const stream = native(request);
+    const events = stream[Symbol.asyncIterator].bind(stream);
+    stream[Symbol.asyncIterator] = async function* () {
+      for await (const event of { [Symbol.asyncIterator]: events }) {
+        yield event.type !== 'tool-calls' ? event
+          : { ...event, context: { ...event.context, roundContent: undefined, roundPreamble } } as unknown as StreamEvent;
+      }
+    };
+    return stream;
+  };
+}
+
+describe("a host stopped while a round's tools run", () => {
+  /** Stops a host while `hang` runs beside a finished `send`, and returns the next request after a restart on its store. */
+  async function requestAfterRestart(xmlWords?: string): Promise<NormalizedRequest> {
+    const tempDir = mkdtempSync(join(tmpdir(), 'stop-mid-round-'));
+    const start = async (message: string, response: ContentBlock[]): Promise<{ framework: AgentFramework; mock: MockMembrane }> => {
+      const mock = new MockMembrane();
+      mock.pushResponse(createMockResponse(response, response.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn'));
+      if (xmlWords) inXmlMode(mock, xmlWords);
+      const framework = await AgentFramework.create({
+        storePath: join(tempDir, 'store'),
+        membrane: mock.asMembrane(),
+        agents: [{ name: 'prime', model: 'test-model', systemPrompt: 'You are prime.', allowedTools: 'all' }],
+        modules: [new SendAndHangModule()],
+        syncIntervalMs: 0,
+      });
+      framework.start();
+      framework.pushEvent({
+        type: 'external-message', source: 'test', content: [{ type: 'text', text: message }], metadata: {}, triggerInference: true,
+      } as unknown as ProcessEvent);
+      return { framework, mock };
+    };
+    try {
+      const before = await start('send it', [
+        { type: 'tool_use', id: 'call_send', name: 'canned--send', input: {} },
+        { type: 'tool_use', id: 'call_hang', name: 'canned--hang', input: {} },
+      ]);
+      await waitFor('the first call to finish', () => before.framework.getAgent('prime')!.getPendingToolIds().join() === 'call_hang');
+      await within('stop() to finish', before.framework.stop());
+
+      const after = await start('did you send it?', [{ type: 'text', text: 'I did.' }]);
+      await waitFor('the next request', () => after.mock.calls.length > 0);
+      await within('stop() to finish', after.framework.stop());
+      return after.mock.calls[0];
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  it("shows the agent, after the restart, the call that finished and the one whose outcome is unknown", async () => {
+    const results = (await requestAfterRestart()).messages.flatMap((m) => m.content).filter((b) => b.type === 'tool_result');
+    assert.deepEqual(results.map((b) => [b.toolUseId, b.content]), [
+      ['call_send', 'sent'],
+      ['call_hang', 'This call was stopped before its result came back, so whether it took effect is unknown. Check before making it again.'],
+    ]);
+  });
+
+  it('says that the words beside the calls were not posted, in XML tool mode', async () => {
+    const request = JSON.stringify((await requestAfterRestart('Sending it now.')).messages);
+    assert.match(request, /Sending it now\./);
+    assert.match(request, /Nothing you wrote before your tool calls .* was posted/);
+  });
+});
+
 describe('a stop at a tool boundary', () => {
   it("a host's cancelStream ends the turn: the stream is cancelled, and the round isn't resumed or stored", async () => {
     const b = await holdAtToolBoundary();
@@ -545,7 +628,7 @@ describe('a stop at a tool boundary', () => {
       droppedOnce(b.traces, 'prime');
       await waitFor('the turn to end', b.turnEnded);
       assert.equal(b.requests(), 1, 'no restart request was made');
-      assert.deepEqual(b.roundRows(), [], 'the abandoned round is not in the window');
+      assert.deepEqual(b.roundRows(), ['tool_use', 'tool_result'], 'the agent keeps the call that ran, with its result');
       await b.stop();
     } finally {
       await b.cleanup();
@@ -580,7 +663,7 @@ describe('a stop at a tool boundary', () => {
         );
         await waitFor('the turn to end', b.turnEnded);
         assert.equal(b.requests(), 1, 'no other request was made');
-        assert.deepEqual(b.roundRows(), [], 'the abandoned round is not in the window');
+        assert.deepEqual(b.roundRows(), ['tool_use', 'tool_result'], 'the agent keeps the call that ran, with its result');
         await b.stop();
       } finally {
         aborted.resolve();
