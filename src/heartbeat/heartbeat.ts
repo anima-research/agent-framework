@@ -111,6 +111,11 @@ export interface HeartbeatOptions {
    * reminders. They're left as they are.
    */
   importFrom?: { configPath?: string; remindersPath?: string };
+  /** Text for each scheduled tick to bring below its message, asked for as the
+   *  tick falls due, and again when its delivery fails. The tick waits up to 30
+   *  seconds for a promise, and goes without the text after that, or when this
+   *  throws or rejects. A silent tick has no message, so it doesn't ask. */
+  tickInput?: () => string | undefined | Promise<string | undefined>;
 }
 
 /** One of the heartbeat's scheduled wakes: its next tick or a pending reminder. */
@@ -143,6 +148,8 @@ const MIN_REMINDER_SECONDS = 5;
 const START_GRACE_MS = 10_000;
 /** A delivery that throws is tried again this much later. */
 const RETRY_MS = 60_000;
+/** How long a tick waits for the host's text. */
+const TICK_INPUT_MS = 30_000;
 /** A reminder delivered this late or later says when it was due. */
 const LATE_MS = 60_000;
 /** The longest wait a timer holds; longer ones are re-armed. */
@@ -264,6 +271,7 @@ export class Heartbeat {
   private readonly importFrom: HeartbeatOptions['importFrom'];
   private readonly timeZone: string;
   private readonly deliver: (wake: HeartbeatWake) => void;
+  private readonly tickInput: HeartbeatOptions['tickInput'];
   private readonly now: () => number;
   private readonly tools: ToolDefinition[];
   private state: HeartbeatState;
@@ -283,12 +291,14 @@ export class Heartbeat {
     deliver: (wake: HeartbeatWake) => void;
     defaults?: Partial<HeartbeatSettings>;
     importFrom?: HeartbeatOptions['importFrom'];
+    tickInput?: HeartbeatOptions['tickInput'];
     now?: () => number;
   }) {
     this.statePath = opts.statePath;
     this.timeZone = opts.timeZone;
     this.deliver = opts.deliver;
     this.importFrom = opts.importFrom;
+    this.tickInput = opts.tickInput;
     this.now = opts.now ?? Date.now;
     this.defaults = { ...DEFAULT_HEARTBEAT, ...readSettings(opts.defaults ?? {}, DEFAULT_HEARTBEAT, (note) => log(`defaults: ${note}`)) };
     this.tools = toolDefinitions(this.timeZone);
@@ -569,17 +579,25 @@ export class Heartbeat {
     const at = this.state.nextFireAt;
     if (!this.started || this.state.settings.paused || at === null) return;
     this.cancelTick = callAt(Math.max(at, this.notBefore), this.now, () => {
-      this.cancelTick = null;
-      // A tick whose delivery threw is tried again shortly, not a whole interval later.
-      const delivered = this.fireTick('schedule');
-      this.state.nextFireAt = this.now() + (delivered ? this.state.settings.intervalSeconds * 1000 : RETRY_MS);
-      this.save();
-      this.armTick();
+      if (!this.tickInput || this.state.settings.deliveryMode === 'silent') return this.scheduledTick();
+      // While the host's text is awaited, a pause, a new schedule or a stop cancels the tick as it would its timer.
+      let cancelled = false;
+      this.cancelTick = () => { cancelled = true; };
+      void this.hostText().then((text) => { if (!cancelled) this.scheduledTick(text); });
     });
   }
 
+  private scheduledTick(hostText = ''): void {
+    this.cancelTick = null;
+    // A tick whose delivery threw is tried again shortly, not a whole interval later.
+    const delivered = this.fireTick('schedule', hostText);
+    this.state.nextFireAt = this.now() + (delivered ? this.state.settings.intervalSeconds * 1000 : RETRY_MS);
+    this.save();
+    this.armTick();
+  }
+
   /** Deliver one tick; false when delivery threw. */
-  private fireTick(reason: 'schedule' | 'manual'): boolean {
+  private fireTick(reason: 'schedule' | 'manual', hostText = ''): boolean {
     const now = this.now();
     const s = this.state.settings;
     const silent = s.deliveryMode === 'silent';
@@ -588,7 +606,7 @@ export class Heartbeat {
         kind: 'heartbeat',
         reason,
         silent,
-        text: tickText(now, s.message, this.timeZone),
+        text: tickText(now, s.message, this.timeZone) + hostText,
         eventId: `heartbeat_${now}_${Math.random().toString(36).slice(2, 8)}`,
       });
       log(`fired heartbeat (${reason}${silent ? ', silent' : ''})`);
@@ -596,6 +614,22 @@ export class Heartbeat {
     } catch (err) {
       log(`heartbeat (${reason}) couldn't be delivered: ${(err as Error).message}`);
       return false;
+    }
+  }
+
+  private async hostText(): Promise<string> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`no answer in ${TICK_INPUT_MS / 1000} s`)), TICK_INPUT_MS);
+      });
+      const text = await Promise.race([this.tickInput?.(), late]);
+      return text?.trim() ? `\n${text}` : '';
+    } catch (err) {
+      log(`tickInput failed, so the tick goes without it: ${err instanceof Error ? err.message : String(err)}`);
+      return '';
+    } finally {
+      clearTimeout(timer);
     }
   }
 

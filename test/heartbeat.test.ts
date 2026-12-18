@@ -41,6 +41,8 @@ function heartbeat(opts: Partial<ConstructorParameters<typeof Heartbeat>[0]> = {
   return { hb, wakes };
 }
 const call = (hb: Heartbeat, tool: string, input: Record<string, unknown> = {}) => hb.handleToolCall(`heartbeat--${tool}`, input);
+/** Once the promises that are ready have run; the mocked timers leave setImmediate alone. */
+const settled = () => new Promise((resolve) => setImmediate(resolve));
 const saved = () => JSON.parse(readFileSync(join(dir, 'heartbeat.json'), 'utf-8'));
 
 const plainNote = (seconds: number) => `Turn ended; nothing sent. Self-wake in ~${seconds}s unless something wakes you first.`;
@@ -115,6 +117,101 @@ describe('heartbeat: the tick', () => {
     assert.equal(saved().nextFireAt, T0 + 2 * 14400_000);
     mock.timers.tick(14400_000);
     assert.equal(wakes.length, 2);
+    hb.stop();
+  });
+
+  it("brings the host's tickInput below each scheduled tick's message, and goes without it when there is none or it fails", async () => {
+    const answers = [() => '2 jobs ended', async () => 'fresh', () => undefined, () => { throw new Error('zz no status'); }, async () => { throw new Error('zz rejected'); }];
+    const { hb, wakes } = heartbeat({ tickInput: () => answers.shift()!() });
+    hb.start();
+    call(hb, 'heartbeat_trigger');
+    while (answers.length > 0) {
+      mock.timers.tick(14400_000);
+      await settled();
+    }
+    const texts = wakes.map((w) => w.text.split('\n').slice(1));
+    assert.deepEqual(texts, [[], ['2 jobs ended'], ['fresh'], [], [], []]);
+    const logged = errors.map((args) => args.join(' '));
+    for (const why of ['zz no status', 'zz rejected']) assert.equal(logged.filter((line) => line.includes(why)).length, 1);
+    hb.stop();
+  });
+
+  it('a tick waiting for tickInput holds back the next one, and a pause, a new schedule or a stop drops it', async () => {
+    const cancels: Record<string, (hb: Heartbeat) => void> = {
+      pause: (hb) => { call(hb, 'heartbeat_configure', { paused: true }); },
+      schedule: (hb) => { call(hb, 'heartbeat_configure', { intervalMinutes: 1 }); },
+      stop: (hb) => hb.stop(),
+    };
+    for (const [name, cancel] of Object.entries(cancels)) {
+      const waiting: Array<(text: string) => void> = [];
+      const { hb, wakes } = heartbeat({
+        statePath: join(dir, `${name}.json`),
+        tickInput: () => new Promise<string>((resolve) => { waiting.push(resolve); }),
+      });
+      hb.start();
+      mock.timers.tick(14400_000);
+      mock.timers.tick(29_000);
+      await settled();
+      assert.equal(waiting.length, 1, `${name}: one tick waits`);
+      cancel(hb);
+      waiting[0]!('late');
+      await settled();
+      assert.equal(wakes.length, 0, `${name}: the waiting tick is dropped`);
+      mock.timers.tick(60_000);
+      waiting[1]?.('on the new schedule');
+      await settled();
+      assert.deepEqual(wakes.map((w) => w.text.split('\n')[1]), name === 'schedule' ? ['on the new schedule'] : []);
+      hb.stop();
+    }
+  });
+
+  it('waits 30 seconds for tickInput, then goes without it; a later answer fires nothing, and the next tick comes on time', async () => {
+    const waiting: Array<(text: string) => void> = [];
+    const { hb, wakes } = heartbeat({ tickInput: () => new Promise<string>((resolve) => { waiting.push(resolve); }) });
+    const texts = () => wakes.map((w) => w.text.split('\n').slice(1));
+    hb.start();
+    mock.timers.tick(14400_000);
+    mock.timers.tick(30_000 - 1);
+    await settled();
+    assert.deepEqual(texts(), []);
+    mock.timers.tick(1);
+    await settled();
+    assert.deepEqual(texts(), [[]]);
+    assert.equal(errors.filter((args) => args.join(' ').includes('no answer in 30 s')).length, 1);
+    waiting[0]!('late');
+    await settled();
+    mock.timers.tick(14400_000);
+    waiting[1]!('in time');
+    await settled();
+    assert.deepEqual(texts(), [[], ['in time']]);
+    hb.stop();
+  });
+
+  it('a silent tick does not ask tickInput', () => {
+    let asked = 0;
+    const { hb, wakes } = heartbeat({ defaults: { deliveryMode: 'silent' }, tickInput: () => { asked++; return 'unseen'; } });
+    hb.start();
+    mock.timers.tick(14400_000);
+    assert.deepEqual([wakes.length, asked], [1, 0]);
+    hb.stop();
+  });
+
+  it('asks tickInput again for a tick whose delivery failed', async () => {
+    const texts: string[] = [];
+    let asked = 0;
+    const { hb } = heartbeat({
+      tickInput: async () => `asked ${++asked}`,
+      deliver: (w) => {
+        if (asked === 1) throw new Error('zz not yet');
+        texts.push(w.text.split('\n')[1]!);
+      },
+    });
+    hb.start();
+    for (const ms of [14400_000, 60_000]) {
+      mock.timers.tick(ms);
+      await settled();
+    }
+    assert.deepEqual(texts, ['asked 2']);
     hb.stop();
   });
 
