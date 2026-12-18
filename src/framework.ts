@@ -38355,15 +38355,19 @@ export class AgentFramework {
       featureSets: true,
     } as McplHostCapabilities;
 
-    for (const config of serverConfigs) {
+    // Every startup connection runs at once: each is staged with both planes
+    // closed, and they open together once all are staged, so startup depends
+    // neither on server order nor on the sum of the handshakes — a server
+    // that doesn't answer initialize costs its own timeout, not every server
+    // after it its wait too (#1128).
+    // (With no servers nothing is awaited, as before: a start with none stays synchronous through here.)
+    const settled = serverConfigs.length === 0 ? [] : await Promise.allSettled(serverConfigs.map(async (config) => {
       try {
-        // Stage every startup connection with both planes closed, and open
-        // them together once all are staged, so startup does not depend on
-        // server order.
         await this.connectMcplServerInternal(config, true);
       } catch (error) {
-        // An accounting failure ends startup. create()'s release closes every
-        // server connected so far, within its deadline.
+        // An accounting failure ends startup, once the other connections have
+        // settled (below). create()'s release closes every server connected so
+        // far, within its deadline.
         if (error instanceof DiscordAwarenessAccountingError) throw error;
         // Fail-open: log and continue with remaining servers
         const err = error instanceof Error ? error : new Error(String(error));
@@ -38392,7 +38396,9 @@ export class AgentFramework {
           this.opsAlert('mcpl-down', config.id, `MCPL server not connected at startup, and this host won't retry it on its own: ${message}`);
         }
       }
-    }
+    }));
+    const accounting = settled.find((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
+    if (accounting) throw accounting.reason;
 
     // Every startup connection is staged with its grant established: open
     // them together (a quiesced boot keeps data planes held). Awareness marks
