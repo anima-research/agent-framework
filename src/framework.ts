@@ -8464,6 +8464,23 @@ export class AgentFramework {
       ? Math.min(remaining, MAX_TIMER_DELAY_MS)
       : this.providerWaits?.retryReadMs ?? MAX_TIMER_DELAY_MS;
   }
+
+  /**
+   * Ask the `providerHold` hook again now about every running host hold, as
+   * at the end of its slice, for a host whose reason to hold just changed.
+   * Wait holds are left alone. Returns the agents asked.
+   */
+  reconsultHostProviderHolds(): string[] {
+    const asked: string[] = [];
+    for (const [agentName, cooldown] of [...this.providerAccelerationCooldowns]) {
+      if (!cooldown.hostHoldError || cooldown.waitModel !== undefined || cooldown.until <= Date.now()) continue;
+      cooldown.until = Date.now();
+      asked.push(agentName);
+      this.releaseProviderAccelerationCooldown(agentName);
+    }
+    return asked;
+  }
+
   private releaseProviderAccelerationCooldown(agentName: string): void {
     const cooldown = this.providerAccelerationCooldowns.get(agentName); if (!cooldown) return;
     // A wait hold lasts exactly as long as its wait binds: longer once the

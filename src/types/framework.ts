@@ -383,7 +383,9 @@ export interface FrameworkConfig {
    * Holds are served in slices of at most 10 minutes. When a slice expires
    * the hook is consulted again with the same error, before any inference is
    * attempted; it extends the hold by returning another, or releases it by
-   * returning undefined. Must be synchronous and cheap; a throwing hook is
+   * returning undefined. A host whose reason to hold changes sooner asks
+   * again at once with `AgentFramework.reconsultHostProviderHolds()`. Must
+   * be synchronous and cheap; a throwing hook is
    * treated as "no hold".
    */
   providerHold?: ProviderHoldHook;
