@@ -20,8 +20,29 @@ interface Data {
 }
 const { sab, thresholdMs, checkMs, action, reportPath } = workerData as Data;
 
-const hb = new Float64Array(sab, 0, 1);
+const beats = new Int32Array(sab, 0, 1);
 const phaseBuf = new Uint8Array(sab, 16, 48);
+// The count this thread last saw, and how long it has stayed the same, as
+// measured here, on this thread's clock, from a count the main thread bumps:
+// no clock crosses the thread boundary. A Date.now() stamped on
+// the main thread and compared with Date.now() here read a wall-clock step
+// between the two as silence (a step forward of thresholdMs at a fresh VM's
+// first NTP sync killed a healthy process; a step back hid a wedge for that
+// long), and performance.now() can't be shared, since each thread has its own
+// timeOrigin (#1090). The main thread beats once before it starts this
+// worker, so the count is already past 0 here.
+let seen = Atomics.load(beats, 0);
+// Only silence this thread was awake to see counts. Each check adds at most
+// 2 * checkMs: a gap much longer than that means this thread wasn't running
+// either (the process paused in a container or a debugger, a Mac asleep: on
+// macOS performance.now() counts time asleep), so it says nothing about the
+// main thread, and on resume both threads are overdue together; measured
+// from the last change alone, a healthy process paused past the threshold
+// was killed when it resumed, whichever thread ran first (#1097 R1-1). The
+// cost is that a check that runs late on a loaded host sees a real wedge
+// later, by the delay.
+let silentMs = 0;
+let checkedAt = performance.now();
 const dec = new TextDecoder();
 
 function currentPhase(): string {
@@ -29,9 +50,18 @@ function currentPhase(): string {
 }
 
 function check(): void {
-  const last = hb[0];
-  const age = Date.now() - last;
-  if (last > 0 && age > thresholdMs) {
+  const now = performance.now();
+  const gap = Math.min(now - checkedAt, 2 * checkMs);
+  checkedAt = now;
+  const count = Atomics.load(beats, 0);
+  if (count !== seen) {
+    seen = count;
+    silentMs = 0;
+  } else {
+    silentMs += gap;
+  }
+  const age = silentMs;
+  if (seen !== 0 && age > thresholdMs) {
     const phase = currentPhase();
     const report = {
       ts: new Date().toISOString(),
