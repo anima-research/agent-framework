@@ -61,6 +61,7 @@ import type {
 
 import { McplMethod } from './types.js';
 import type { ToolLifecycleParams, ToolObserveRule } from './tool-lifecycle.js';
+import type { ToolInputAbortParams, ToolInputChunkParams } from './tool-input-stream.js';
 
 /**
  * Payload of the connection `'close'` event (third argument; the first two
@@ -1806,6 +1807,16 @@ export class McplServerConnection extends EventEmitter {
     }
     const timeoutMs = this.requestTimeoutMs > 0 ? this.requestTimeoutMs : this.publishDeadlineMs;
     return this.sendRequest(McplMethod.ChannelsPublish, params as unknown as Record<string, unknown>, { timeoutMs }) as Promise<ChannelsPublishResult>;
+  }
+
+  /** Send `tools/input/chunk` notification (RFC-017). Best-effort. */
+  sendToolInputChunk(params: ToolInputChunkParams): void {
+    this.sendNotification(McplMethod.ToolsInputChunk, params as unknown as Record<string, unknown>);
+  }
+
+  /** Send `tools/input/abort` notification (RFC-017). Best-effort. */
+  sendToolInputAbort(params: ToolInputAbortParams): void {
+    this.sendNotification(McplMethod.ToolsInputAbort, params as unknown as Record<string, unknown>);
   }
 
   /** Send `channels/outgoing/chunk` notification. */

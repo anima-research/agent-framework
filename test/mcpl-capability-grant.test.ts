@@ -25,7 +25,7 @@ const caps = (o: Record<string, unknown>): McplCapabilities =>
 
 // ── §6.2 vocabulary ─────────────────────────────────────────────────────────
 
-test('vocabulary is exactly the 19 §6.2 paths (17 + RFC-007\'s two toolLifecycle leaves)', () => {
+test('vocabulary is exactly the 20 §6.2 paths (17 + RFC-007\'s two toolLifecycle leaves + RFC-017\'s toolInput.streaming)', () => {
   assert.deepEqual([...ALL_CAPABILITY_PATHS].sort(), [
     'channels.acknowledge',
     'channels.incoming',
@@ -43,6 +43,7 @@ test('vocabulary is exactly the 19 §6.2 paths (17 + RFC-007\'s two toolLifecycl
     'inferenceRequest.streaming',
     'modelInfo',
     'pushEvents',
+    'toolInput.streaming',
     'toolLifecycle.inputs',
     'toolLifecycle.observe',
     'tools',
