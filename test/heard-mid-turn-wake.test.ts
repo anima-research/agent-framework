@@ -14,9 +14,10 @@
  * wake then starts no turn of its own once nothing is left for the agent to
  * do: a request that carried the write was answered and, for a wake that
  * carries a channel, unless its message's server marked it ambient, the agent
- * has since published into that channel having read it. Hearing a message
- * isn't answering it, so such a wake whose channel the agent hasn't spoken in
- * since reading still starts its turn.
+ * has since published into that channel (or ended a turn there with
+ * skip_reply) having read it. Hearing a message isn't answering it, so such a
+ * wake whose channel the agent hasn't spoken in since reading still starts its
+ * turn.
  */
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
@@ -133,8 +134,9 @@ function stubChannelRegistry(
     publish?: 'delivered' | 'refused';
     publishes?: Array<[string, 'delivered' | 'refused']>;
     holdSpeech?: (text: string) => Promise<void> | undefined;
-    speech?: 'delivered' | 'undelivered' | 'reported-undelivered';
+    speech?: 'delivered' | 'undelivered' | 'reported-undelivered' | 'unknown';
     speechAttempts?: string[];
+    onSkipReply?: () => void;
   } = {},
 ) {
   const posted: Array<[string, string]> = [];
@@ -160,6 +162,10 @@ function stubChannelRegistry(
       _origin: unknown,
       seen?: { outcome?: unknown },
     ) => {
+      if (name === 'skip_reply') {
+        opts.onSkipReply?.();
+        return { success: true, data: { skipped: true }, endTurn: true };
+      }
       if (name !== 'channel_publish') return { success: false, error: `${name} isn't stubbed`, isError: true };
       const destination = { serverId: 'chat', channelId: input.channelId };
       opts.publishes?.push([input.channelId, opts.publish ?? 'delivered']);
@@ -175,6 +181,7 @@ function stubChannelRegistry(
     resolveProseTarget: (target: string) => ({ serverId: 'chat', channelId: target === '#room' ? ROOM : GENERAL }),
     deliverSpeech: async (_agent: string, body: string, channel: { channelId: string } | string) => {
       const channelId = channelIdOf(channel)!;
+      if (opts.speech === 'unknown') return { status: 'unknown', destination: { serverId: 'chat', channelId }, reason: 'timed out', at: Date.now() };
       posted.push([body, channelId]);
       return { status: 'delivered', destination: { serverId: 'chat', channelId }, at: Date.now() };
     },
@@ -346,7 +353,7 @@ describe('a wake for a write heard mid-turn', () => {
 
   const droppedOne = () => assert.ok(drops.length === 1 && drops[0]!.includes('dropped 1 wake(s)'), `its marked wake was dropped: ${JSON.stringify(drops)}`);
 
-  async function createFramework(opts: { gate?: GateConfig; proseRouting?: 'hybrid' | 'explicit'; noRetries?: boolean } = {}): Promise<AgentFramework> {
+  async function createFramework(opts: { gate?: GateConfig; proseRouting?: 'hybrid' | 'explicit' | 'disabled'; noRetries?: boolean } = {}): Promise<AgentFramework> {
     const { gate, proseRouting, noRetries } = opts;
     const framework = await AgentFramework.create({
       storePath: join(tempDir, 'test.chronicle'),
@@ -432,6 +439,154 @@ describe('a wake for a write heard mid-turn', () => {
     assert.equal(membrane.calls.length, 2, 'its wake started the turn: the agent never spoke in room after hearing it');
     assert.deepEqual(drops, []);
     assert.deepEqual(posted.slice(0, 2), [['checking', GENERAL], ['done over here', GENERAL]]);
+    await framework.stop();
+  });
+
+  // skip_reply is the agent's answer of nothing, in the channel its turn
+  // speaks in, to what it had read there.
+  it('a message the turn heard in its own channel, then a skip_reply that ends the turn, starts no turn of its own', async () => {
+    const streams = scheduleTurns(membrane, [
+      heardThen(createMockResponse([call('k1', 'skip_reply', { reason: 'nothing to add' })], 'tool_use')),
+      [createMockResponse([text('now, about room')])],
+    ]);
+    const framework = await createFramework();
+    const posted = stubChannelRegistry(framework, ROOM);
+    module.during = () => framework.pushEvent({ ...channelMessage(ROOM, 'm-mid', 'a word in room'), tags: undefined } as unknown as ProcessEvent);
+
+    framework.pushEvent(go());
+    await framework.runUntilIdle();
+
+    assert.ok(heardIn(streams[0]).includes('a word in room'), 'the turn heard the message at its tool boundary');
+    assert.equal(membrane.calls.length, 1, 'its wake started no turn: the agent declined it with skip_reply');
+    droppedOne();
+    assert.match(drops[0]!, /in the channel of a turn it then ended with skip_reply/);
+    assert.deepEqual(posted, [['checking', ROOM]]);
+    assert.equal(internals(framework).pendingRequests.length, 0);
+    await framework.stop();
+  });
+
+  // The agent answered in plain text, so the skip_reply after it declines nothing if that answer never landed.
+  for (const when of ['before', 'after'] as const) {
+    it(`a message the turn heard and answered keeps its wake when the post fails ${when} a skip_reply ends the turn`, async () => {
+      const streams = scheduleTurns(membrane, [
+        heardThen(
+          createMockResponse([text('on it'), call('c2', 'hold--wait')], 'tool_use'),
+          createMockResponse([call('k1', 'skip_reply', {})], 'tool_use'),
+        ),
+        [createMockResponse([text('now, about room')])],
+      ]);
+      const framework = await createFramework();
+      let ended!: () => void;
+      const turnEnded = new Promise<void>((resolve) => { ended = resolve; });
+      framework.onTrace((event) => { if (event.type === 'inference:turn_ended') ended(); });
+      const speech: Parameters<typeof stubChannelRegistry>[2] = {
+        holdSpeech: async (t) => {
+          if (t === 'on it' && when === 'after') await turnEnded;
+          speech!.speech = t === 'on it' ? 'undelivered' : 'delivered';
+        },
+      };
+      const posted = stubChannelRegistry(framework, ROOM, speech);
+      module.during = () => framework.pushEvent(channelMessage(ROOM, 'm-mid', 'also this'));
+
+      framework.pushEvent(go());
+      await framework.runUntilIdle();
+
+      assert.ok(heardIn(streams[0]).includes('also this'), 'the turn heard the message at its tool boundary');
+      assert.equal(membrane.calls.length, 2, 'its wake started the turn: nobody had been answered');
+      assert.deepEqual(drops, []);
+      assert.deepEqual(posted, [['checking', ROOM], ['now, about room', ROOM]]);
+      await framework.stop();
+    });
+  }
+
+  // Neither mode has a locus: the turn's channel is the one that woke it. Disabled mode's plain text is never
+  // posted, so none can fail; explicit mode's post can end unknown, which wakes nobody.
+  for (const [proseRouting, said, turns] of [['disabled', 'thinking aloud', 1], ['explicit', '>>#room on it', 2]] as const) {
+    it(`in ${proseRouting} mode, a message the turn heard before it ended with skip_reply ${turns === 1 ? 'starts no turn of its own' : 'keeps its wake'}`, async () => {
+      const streams = scheduleTurns(membrane, [
+        [
+          createMockResponse([call('c1', 'hold--wait')], 'tool_use'),
+          createMockResponse([text(said), call('c2', 'hold--wait')], 'tool_use'),
+          createMockResponse([call('k1', 'skip_reply', {})], 'tool_use'),
+        ],
+        [createMockResponse([])],
+      ]);
+      const framework = await createFramework({ proseRouting });
+      stubChannelRegistry(framework, ROOM, { speech: 'unknown' });
+      module.during = () => framework.pushEvent(channelMessage(ROOM, 'm-mid', 'also this'));
+
+      framework.pushEvent(channelMessage(ROOM, 'm-first', 'hello'));
+      await framework.runUntilIdle();
+
+      assert.ok(heardIn(streams[0]).includes('also this'), 'the turn heard the message at its tool boundary');
+      assert.equal(membrane.calls.length, turns);
+      assert.equal(drops.length, 2 - turns, JSON.stringify(drops));
+      await framework.stop();
+    });
+  }
+
+  // A due clock row moved to the store's head would put a legacy-mode mark past what the model saw (R1-4).
+  it('a skip_reply whose answered mark is a legacy-mode one answers nothing: the wake stays', async () => {
+    scheduleTurns(membrane, [
+      heardThen(createMockResponse([call('k1', 'skip_reply', {})], 'tool_use')),
+      [createMockResponse([text('now, about room')])],
+    ]);
+    const framework = await createFramework();
+    stubChannelRegistry(framework, ROOM);
+    const agent = framework.getAgent('assistant')!;
+    const answered = agent.getAnsweredWatermark.bind(agent);
+    agent.getAnsweredWatermark = () => { const mark = answered(); return mark && legacyMarkFrom(mark, 0); };
+    module.during = () => framework.pushEvent({ ...channelMessage(ROOM, 'm-mid', 'a word in room'), tags: undefined } as unknown as ProcessEvent);
+
+    framework.pushEvent(go());
+    await framework.runUntilIdle();
+
+    assert.equal(membrane.calls.length, 2, 'its wake started the turn');
+    assert.deepEqual(drops, []);
+    await framework.stop();
+  });
+
+  // Declining the turn's own conversation answers nothing heard elsewhere (R1-1).
+  for (const [how, ending] of [
+    ['ends with skip_reply', [call('k1', 'skip_reply', {})]],
+    ['publishes elsewhere and then ends with skip_reply', [call('p1', 'channel_publish', { channelId: GENERAL, content: 'done over here' }), call('k1', 'skip_reply', {})]],
+  ] as const) {
+    it(`a channel message heard mid-turn in another channel keeps its wake when the turn ${how}`, async () => {
+      scheduleTurns(membrane, [
+        heardThen(createMockResponse([...ending], 'tool_use')),
+        [createMockResponse([text('now, about room')])],
+      ]);
+      const framework = await createFramework();
+      stubChannelRegistry(framework, GENERAL);
+      module.during = () => framework.pushEvent({ ...channelMessage(ROOM, 'm-mid', 'a word in room'), tags: undefined } as unknown as ProcessEvent);
+
+      framework.pushEvent(go());
+      await framework.runUntilIdle();
+
+      assert.equal(membrane.calls.length, 2, "room's wake started its turn");
+      assert.deepEqual(drops, []);
+      await framework.stop();
+    });
+  }
+
+  // The decline is the answered mark of the skip_reply round's request, so a
+  // message stored while that round runs, which no request carried, keeps
+  // its wake.
+  it('a channel message stored while the skip_reply round runs keeps its wake', async () => {
+    scheduleTurns(membrane, [
+      [createMockResponse([call('k1', 'skip_reply', {})], 'tool_use')],
+      [createMockResponse([text('now, about room')])],
+    ]);
+    const framework = await createFramework();
+    stubChannelRegistry(framework, ROOM, {
+      onSkipReply: () => framework.pushEvent({ ...channelMessage(ROOM, 'm-during', 'a word during'), tags: undefined } as unknown as ProcessEvent),
+    });
+
+    framework.pushEvent(go());
+    await framework.runUntilIdle();
+
+    assert.equal(membrane.calls.length, 2, 'no request the agent answered carried it');
+    assert.deepEqual(drops, []);
     await framework.stop();
   });
 
