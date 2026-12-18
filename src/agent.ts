@@ -256,8 +256,8 @@ export function assertAgentSwitches(config: AgentConfig): void {
   assertBooleanSetting(
     `${agent} primaryWaitsForAuxiliary`,
     config.primaryWaitsForAuxiliary,
-    'true holds a turn\'s start until the agent\'s compression call in flight ends, ' +
-      'and false or leaving it out starts the turn beside it',
+    'true keeps the agent\'s turns and its compression calls from running at once, ' +
+      'and false or leaving it out lets them',
   );
   assertBooleanSetting(
     `${agent} sendSilencing`,
@@ -386,7 +386,7 @@ export class Agent {
   readonly proseLock: string | undefined;
   /** Exact whole-response known-tool wrapper containment (default off). */
   readonly toolWrapperProseGuard: boolean;
-  /** A turn's start waits for an auxiliary call in flight (see
+  /** Turns and auxiliary calls wait for each other (see
    *  AgentConfig.primaryWaitsForAuxiliary). Default off. */
   readonly primaryWaitsForAuxiliary: boolean;
   /** Continuation after a turn the model ends itself (see
