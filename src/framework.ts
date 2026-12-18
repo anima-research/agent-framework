@@ -1118,6 +1118,7 @@ import type {
 } from './mcpl/types.js';
 import type { ContextInjection, ContextStrategy, ThinkingBinding } from '@animalabs/context-manager';
 import { formatZonedDateTime, resolveTimeZone } from './timezone.js';
+import { storeBlobCacheSize } from './store-blob-cache.js';
 import { CLOCK_ROW_KIND, clockStampOf, planClock, takesClockBefore } from './clock-rows.js';
 import { firstFreeBranchName } from './branch-names.js';
 import {
@@ -5718,7 +5719,10 @@ export class AgentFramework {
       store = config.store;
       ownsStore = false;
     } else if (config.storePath) {
-      store = JsStore.openOrCreate({ path: config.storePath });
+      const blobCacheSize = storeBlobCacheSize(config.blobCacheSize);
+      store = JsStore.openOrCreate(
+        blobCacheSize === undefined ? { path: config.storePath } : { path: config.storePath, blobCacheSize },
+      );
       ownsStore = true;
     } else {
       throw new Error('Either storePath or store must be provided');

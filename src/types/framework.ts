@@ -225,6 +225,22 @@ export interface FrameworkConfig {
   storePath?: string;
 
   /**
+   * How many blobs the store opened at `storePath` keeps in memory, as
+   * chronicle's `blobCacheSize`: a count of blobs, not bytes, so its memory
+   * is that many of the most recently read blobs, whatever their size (at
+   * 0, chronicle still keeps the one it read last). Unset, it is
+   * `AGENT_FRAMEWORK_BLOB_CACHE_SIZE` when that is
+   * set, and otherwise chronicle's default (1,000). context-manager already
+   * keeps the base64 form of the media it resolves in a cache of its own
+   * (`CONTEXT_MANAGER_BLOB_CACHE_BYTES`), so chronicle's copy of the same
+   * bytes mostly answers reads that one would answer anyway; an agent whose
+   * history holds large images can hold hundreds of MB in it. Applies only
+   * to a store the framework opens: an app-owned `store` keeps the cache it
+   * was opened with.
+   */
+  blobCacheSize?: number;
+
+  /**
    * Branch-independent Discord awareness ledger. Defaults to
    * `<storePath>/recovery/discord-awareness-outbox.json`. Set explicitly when
    * providing an app-owned `store` without `storePath`; with neither, the
