@@ -548,9 +548,10 @@ export class DiscordModule implements Module {
     // Restart cleanly if one is already running for this agent.
     this.stopTypingLoop(agentName);
 
-    const deadline = Date.now() + TYPING_MAX_MS;
+    // A duration on the monotonic clock: a wall-clock step neither cuts the cap short nor stretches it.
+    const deadline = performance.now() + TYPING_MAX_MS;
     const fire = () => {
-      if (Date.now() >= deadline) {
+      if (performance.now() >= deadline) {
         this.stopTypingLoop(agentName);
         return;
       }
