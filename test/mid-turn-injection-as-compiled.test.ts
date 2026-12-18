@@ -24,6 +24,7 @@ import type {
   ToolResult,
 } from '../src/index.js';
 import { AgentFramework } from '../src/index.js';
+import * as contextManagerModule from '@animalabs/context-manager';
 import { AutobiographicalStrategy, WindowedPassthroughStrategy, type ContextInjection, type MessageId } from '@animalabs/context-manager';
 import { MockMembrane, createMockResponse } from './helpers/mock-membrane.js';
 import { covers } from '../src/read-marks.js';
@@ -454,5 +455,40 @@ describe('a message injected at a tool boundary', () => {
     }
     assert.deepEqual(JSON.parse(holding(injected, 'THROWNMSG')), [text('THROWNMSG and more')]);
     assert.ok(logged.some((l) => l.includes('[injection]') && l.includes('render broke')), 'the failure is logged');
+  });
+
+  // R1-1 of the strategy view filter: a row the strategy's own view hides
+  // (a host's dream) written mid-turn is no boundary's to present.
+  const seam = (contextManagerModule as Record<string, unknown>).STRATEGY_VIEW_FILTER === true;
+  it("a row the strategy's view hides, written mid-turn, is not injected; it waits for the turn's end and the prefix holds (R1-1)", { skip: seam ? false : 'context-manager has no STRATEGY_VIEW_FILTER seam' }, async () => {
+    const strategy = new WindowedPassthroughStrategy({});
+    (strategy as { viewFilter?: unknown }).viewFilter = (m: { metadata?: Record<string, unknown> }) => m.metadata?.kind !== 'dream';
+    await create(strategy);
+    const traces: Array<{ type: string }> = [];
+    framework.onTrace((t) => { traces.push(t as { type: string }); });
+    // A dream first, then a plain interjection, so the boundary has both.
+    module.interjectionMetadata = [{ kind: 'dream' }, undefined];
+    module.participant = 'Dream';
+    const injected = await turnWith([[text('I DREAMT THE OFFICE FLOODED')], [text('PLAINCHAT')]]);
+    assert.equal(holding(injected, 'DREAMT'), '', 'the hidden row is not in the live stream');
+    assert.notEqual(holding(injected, 'PLAINCHAT'), '', 'a row the view keeps still goes in');
+    assert.deepEqual(traces.filter((t) => t.type === 'presentation:hand-off-mismatch'), [], 'no hand-off mismatch');
+    const cm = framework.getAgent('assistant')!.getContextManager();
+    assert.ok(cm.getAllMessages().some((m) => JSON.stringify(m.content).includes('DREAMT')), 'the row is stored');
+    const next = await nextRequest();
+    assert.equal(next('DREAMT'), '', 'the next compile does not send it');
+    assert.notEqual(next('PLAINCHAT'), '');
+    assert.notEqual(next('Moved.'), '', 'the reply stays in the prefix');
+  });
+
+  it("a hidden row alone does not count as input to the agent: no mid-turn signal", { skip: seam ? false : 'context-manager has no STRATEGY_VIEW_FILTER seam' }, async () => {
+    const strategy = new WindowedPassthroughStrategy({});
+    (strategy as { viewFilter?: unknown }).viewFilter = (m: { metadata?: Record<string, unknown> }) => m.metadata?.kind !== 'dream';
+    await create(strategy);
+    module.interjectionMetadata = [{ kind: 'dream' }];
+    module.participant = 'Dream';
+    const injected = await turnWith([[text('ONLYADREAM')]]);
+    assert.deepEqual(injected, []);
+    assert.equal((framework as unknown as { midTurnInputSignals: Set<string> }).midTurnInputSignals.has('assistant'), false);
   });
 });

@@ -409,6 +409,14 @@ export interface PresentationHost {
    * it (the framework's `frozen`, where the host is built).
    */
   frozen(): boolean;
+  /**
+   * Whether the agent's strategy view keeps a row with this metadata (the
+   * strategy's viewFilter, as a host's filter on an agent's dreams). A
+   * boundary presents no body the view leaves out: it waits for the turn's
+   * end, so the live stream never carries what the next compile hides.
+   * Must not throw; a host with no such view answers true.
+   */
+  viewKeeps(agent: AgentName, metadata: MessageMetadata | undefined): boolean;
   emitTrace(event: PresentationTrace): void;
 }
 
@@ -950,7 +958,12 @@ export class AgentPresentation {
       this.failedOwn.delete(cm);
       if (missing.length > 0 && this.present(agent, missing, 'tool-boundary').error !== undefined) return { heard: [] };
       if (this.host.frozen() || !options.injects) return { heard: [] };
-      const bodies = this.pending(agent, true);
+      // A body the strategy's own view leaves out is no boundary's to
+      // present: the stream would carry what the next compile drops, and the
+      // reply's thinking would follow a row no longer in the request. It
+      // waits for the turn's end.
+      const bodies = this.pending(agent, true)
+        .filter((body) => this.viewKeeps(agent, body.shards[0]!.metadata));
       const cut = bodies.findIndex((body) => body.shards.some((shard) => !isInjectableMidTurn(shard, agent)));
       const prefix = cut === -1 ? bodies : bodies.slice(0, cut);
       const cutAt = cut === -1 ? undefined : bodies[cut]!.shards[0]!.id;
@@ -973,6 +986,14 @@ export class AgentPresentation {
     } catch (error) {
       this.failed(agent, 'tool-boundary', error);
       return { heard: [] };
+    }
+  }
+
+  private viewKeeps(agent: PresentedAgent, metadata: MessageMetadata | undefined): boolean {
+    try {
+      return this.host.viewKeeps(agent.name, metadata);
+    } catch {
+      return true;
     }
   }
 

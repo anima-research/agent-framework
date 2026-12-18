@@ -18,6 +18,7 @@ import { MembraneError } from '@animalabs/membrane';
 import { classifyFailure, retryDecision, MEMBRANE_RETRY_SETTINGS, type RetryClass, type RetrySettings } from '@animalabs/membrane/retry';
 import { deadlineCut, isDeadlineExpiry, resolveInferenceBounds, wholeCallMs, type InferenceBounds } from './inference-bounds.js';
 import { boundFailureText, compileRefusalType, failureWords, FAILURE_TEXT_MAX_CHARS, houseReason, isMembraneError, PROVIDER_ERROR_CODE_MAX_CHARS } from './failure-text.js';
+import * as contextManagerModule from '@animalabs/context-manager';
 import { ContextManager, PassthroughStrategy, WindowedPassthroughStrategy, stripUnpairedToolBlocks, continuesBody, MalformedContentError, malformedContentPlaces, CompressionWithdrawn } from '@animalabs/context-manager';
 // Not named imports from context-manager: 0.24.0 has neither, and a named
 // import of either would fail this package's load there before create()
@@ -3543,7 +3544,8 @@ interface HostCommandParams {
    *  `returnedToArrivals`, and those it presented with the tail,
    *  `keptInWindowAfterTarget`).
    *  Counted in the agent's window once it is presented (#291), over the
-   *  rows of the agent's own slot. Mutually exclusive with `turns`. */
+   *  rows of the agent's own slot, as raw rows: a row its strategy's
+   *  viewFilter hides from the compile still counts. Mutually exclusive with `turns`. */
   messages?: number;
   /** Message-granular undo: awareness marks on the removed Discord
    *  messages, `none` (the default), `addressed` or `all`. Any other value
@@ -4666,6 +4668,34 @@ const JUDGE_PARAMETER: ToolParameter = {
   },
   required: ['debounceMs'],
 };
+
+/**
+ * Whether a manager's strategy's own view (ContextStrategy.viewFilter in
+ * context-manager) keeps a row with this metadata: true
+ * when its strategy has none, and true whenever the installed
+ * context-manager doesn't compose a strategy's viewFilter into its compile
+ * (it exports no `STRATEGY_VIEW_FILTER === true`): a filter the compile
+ * ignores must not hide a row the request still carries. Read through a
+ * namespace import, as a named import of a missing export fails at load.
+ * Asked with the metadata alone, as the views
+ * agentSees records are (a host's filter on its residents' dreams reads
+ * `metadata.kind`); one that throws on that keeps the row.
+ */
+function strategyKeeps(contextManager: ContextManager, metadata: unknown): boolean {
+  if ((contextManagerModule as Record<string, unknown>).STRATEGY_VIEW_FILTER !== true) return true;
+  let filter: unknown;
+  try {
+    filter = (contextManager as { getStrategy?: () => { viewFilter?: unknown } | undefined }).getStrategy?.()?.viewFilter;
+  } catch {
+    return true;
+  }
+  if (typeof filter !== 'function') return true;
+  try {
+    return (filter as (message: Pick<StoredMessage, 'metadata'>) => boolean)({ metadata: metadata as StoredMessage['metadata'] }) !== false;
+  } catch {
+    return true;
+  }
+}
 
 /** Whether a server's configuration resolves to the MCPL (legacy) family,
  *  the one that can negotiate RFC-014 tool hints. A configuration that names
@@ -5926,6 +5956,10 @@ export class AgentFramework {
     framework.presentation = new AgentPresentation({
       liveAgents: () => framework.agents.values(),
       registry: framework.registry,
+      viewKeeps: (name, metadata) => {
+        const agent = framework.agents.get(name);
+        return !agent || strategyKeeps(agent.getContextManager(), metadata);
+      },
       turnAlive: (name) => {
         const agent = framework.agents.get(name);
         return !!agent && framework.logicalTurnAlive(agent);
@@ -13051,7 +13085,8 @@ export class AgentFramework {
    *
    * The returned manager uses a passthrough strategy, so nothing is
    * folded: its compile is the agent's window as the agent's view shows it
-   * (the rows the window holds, through its view filter), and in legacy
+   * (the rows the window holds, through its view filter and, on a live
+   * agent's snapshot, the filter its strategy declares), and in legacy
    * mode, where the window is the record, the record so. These compiled
    * views omit legacy reasoning-loss notices. getAllMessages()
    * lists the record. An ended agent's context is the real one — treat it as
@@ -13069,11 +13104,24 @@ export class AgentFramework {
       const taken = new Set(this.store.listBranches().map((branch) => branch.name));
       let n = 1;
       while (taken.has(`dendrite/inspect/${name}/${n}`)) n++;
+      // The snapshot's own strategy is a bare passthrough, and context-manager
+      // doesn't carry the source strategy's own viewFilter to a derived
+      // manager, so the live agent's view would show rows its compile leaves
+      // out. The view goes to derive explicitly (it replaces the parent's, so
+      // the recorded view it composes with is the parent's own), as the
+      // shared forks' does. Only when the strategy has a filter in force.
+      const sourceSees = this.storeSees.get(source);
+      const strategyHas = typeof (source.getStrategy?.() as { viewFilter?: unknown } | undefined)?.viewFilter === 'function'
+        && (contextManagerModule as Record<string, unknown>).STRATEGY_VIEW_FILTER === true;
+      const view = sourceSees && strategyHas
+        ? (message: StoredMessage) => sourceSees(message.metadata) && strategyKeeps(source, message.metadata)
+        : undefined;
       return source.derive({
         branch: `dendrite/inspect/${name}/${n}`,
         strategy: new PassthroughStrategy(),
         membrane: this.membrane,
         solve: 'fresh',
+        ...(view ? { viewFilter: view } : {}),
         ...(options.atSequence !== undefined ? { atSequence: options.atSequence } : {}),
       });
     }
@@ -16493,9 +16541,11 @@ export class AgentFramework {
       }
       const n = Math.max(1, Math.min(50, Math.floor(params.messages)));
       const cm = agent.getContextManager();
-      // Counted in what the agent is shown: its window's rows on a presented
+      // Counted on the raw rows, not through the strategy's own view: its
+      // window's rows on a presented
       // window (#291), whose order isn't the record's, and the record's rows
-      // on one that is still the record. Only the rows of the agent's own
+      // on one that is still the record. A row the strategy's viewFilter
+      // hides (a dream) still counts as one of the n. Only the rows of the agent's own
       // slot count, as the record's did: a window can merge a slot the agent
       // observes (the residents' rows in a persistent subconscious's), and a
       // rollback finds its target in the agent's own slot alone.
@@ -19680,6 +19730,9 @@ export class AgentFramework {
       // Mirror the principal's per-message truncation ceiling so both see
       // oversized tool results / attachments under the same policy.
       maxMessageTokens: primaryConfig.strategy?.maxMessageTokens,
+      // The host's own filter, as its residents' strategies take one
+      // (PersistentReaderConfig.viewFilter).
+      ...(cfg.viewFilter ? { viewFilter: cfg.viewFilter } : {}),
     });
     const strategy = options.strategy as WindowedPassthroughStrategy;
     const contextManager = await ContextManager.open({
@@ -20341,11 +20394,13 @@ export class AgentFramework {
           // to one (one stored before audience stamps stays in a window
           // written down from the record; the view still leaves it out), nor
           // heard (#232 gap 5), and neither is another agent's
-          // stored context injection: what the agent's own view leaves out
-          // (agentSees, main's #853) is never its arrival (bearingOf reads the
-          // same facts: a resident's hidesHeld, isAnotherAgentsInjection, an
-          // observe edge's includeHeld), so injecting it can't put in the live
-          // turn what the next compile hides. The mail a message carries was
+          // stored context injection (bearingOf reads those facts: a
+          // resident's hidesHeld, isAnotherAgentsInjection, an observe edge's
+          // includeHeld). What the strategy's own view leaves out
+          // (PresentationHost.viewKeeps) is left out of the boundary's bodies
+          // before they are presented, so it waits for the turn's end:
+          // injecting it would put in the live turn what the next compile
+          // hides. The mail a message carries was
           // released when it was stored. Only a stream that declares it
           // carries injected messages (supportsInjectedMessages true:
           // membrane's native path) hears what arrived. Membrane's XML prefill
@@ -20412,9 +20467,9 @@ export class AgentFramework {
             // cap reaches it. And a body the strategy stored in parts goes in
             // whole, joined as the store reads it back, where the next
             // compile sends it in more than one piece.
-            // That rests on two things. A message the agent's own view filter
-            // leaves out is never its arrival (bearingOf, above), so it is
-            // never heard, and no null here means a message the view hides.
+            // That rests on two things. A message the strategy's own view filter
+            // leaves out is never presented at a boundary (viewKeeps, above), so
+            // it is never heard, and no null here means a message the view hides.
             // And the presentation and the render run with nothing between
             // them, so nothing can put a summary in place of what this
             // boundary presented, or move windowed passthrough's anchor past
@@ -26803,9 +26858,22 @@ export class AgentFramework {
     return { newestRowAt, lastClockAt: undefined };
   }
 
+  /**
+   * Whether `agent` sees a row with this metadata (#853: one rule
+   * everywhere): not a reasoning-loss row, kept by the view its manager was
+   * opened with (storeSees), and kept by its strategy's own view
+   * (context-manager's ContextStrategy.viewFilter, such
+   * as a host's filter keeping an agent's dreams out of its conversation),
+   * which its compiles AND in. The strategy's is read live, from the
+   * strategy the manager holds now, and asked with the metadata alone, as
+   * the recorded views are; one that throws on that is taken as keeping
+   * the row.
+   */
   private agentSees(agent: Agent, metadata: unknown): boolean {
-    const sees = this.storeSees.get(agent.getContextManager());
-    return !isReasoningLoss(metadata) && (!sees || sees(metadata));
+    const cm = agent.getContextManager();
+    const sees = this.storeSees.get(cm);
+    if (isReasoningLoss(metadata) || (sees && !sees(metadata))) return false;
+    return strategyKeeps(cm, metadata);
   }
 
   /**
@@ -36924,7 +36992,9 @@ export class AgentFramework {
    *  what arrived (an observed co-resident's round among it), and what
    *  arrives from here waits for the next request. A window still in legacy
    *  mode (its write-down failed) is the slot's record, read from its newest
-   *  row, through the agent's view (agentSees). */
+   *  row, through the agent's view (agentSees). Either way a row the
+   *  strategy's own view leaves out (strategyKeeps: a host's dreams) isn't
+   *  the request's, so it isn't the newest. */
   private batchIsNewest(agent: Agent, rows: readonly string[]): boolean {
     const cm = agent.getContextManager();
     const presented = cm.windowMode() === 'presented';
@@ -36932,7 +37002,7 @@ export class AgentFramework {
       ? cm.getPresentedMessages().slice(-AgentFramework.NEWEST_SCAN_ROWS).reverse()
       : cm.queryMessages({ limit: AgentFramework.NEWEST_SCAN_ROWS, reverse: true }).messages;
     const newest = tail.find((m) => (m.metadata as { kind?: unknown } | undefined)?.kind !== CLOCK_ROW_KIND
-      && !storedInjectionMarkOf(m.metadata) && (presented || this.agentSees(agent, m.metadata))
+      && !storedInjectionMarkOf(m.metadata) && (presented ? strategyKeeps(cm, m.metadata) : this.agentSees(agent, m.metadata))
       && !(isGateLine(m) && rows.includes(m.id)));
     return newest !== undefined && rows.includes(newest.id);
   }
@@ -36941,7 +37011,12 @@ export class AgentFramework {
    *  for a window still in legacy mode, stored and seen by the agent's view. */
   private windowHolds(agent: Agent, id: string): boolean {
     const cm = agent.getContextManager();
-    if (cm.windowMode() === 'presented') return cm.windowStatusOf(id as MessageId) === 'in';
+    if (cm.windowMode() === 'presented') {
+      if (cm.windowStatusOf(id as MessageId) !== 'in') return false;
+      // A row the strategy's own view leaves out (strategyKeeps) is in the
+      // window and not in the request.
+      return strategyKeeps(cm, cm.getMessage(id as MessageId)?.metadata);
+    }
     const row = cm.getMessage(id as MessageId);
     return row != null && this.agentSees(agent, row.metadata);
   }
@@ -37112,8 +37187,8 @@ export class AgentFramework {
    *  store (the primary's, or the first agent's when none is primary), or
    *  the named agent's, which must be registered: an unknown name, or the
    *  empty one, throws, naming the registered ones, as a write's does. The
-   *  rows come in store order, each marked `held` where it isn't in that
-   *  agent's window (#291: stored and not yet presented to it, or taken out
+   *  rows come in store order (newest first with `reverse`), each marked
+   *  `held` where it isn't in that agent's window (#291: stored and not yet presented to it, or taken out
    *  of it as an undone turn's), and the count is the store's. Where the
    *  framework keeps a module's changes in memory, the rows show them, and
    *  the count leaves out the rows that a kept removal takes. */
@@ -37128,11 +37203,21 @@ export class AgentFramework {
       return { messages: [], totalCount: 0 };
     }
     const cm = agent.getContextManager();
-    const stored = cm.queryMessages(filter);
     const held = this.heldMutationsFor(agent);
-    if (!held) return { ...stored, messages: stored.messages.map((row) => asModuleRow(row, cm)) };
-    const rows = stored.messages.flatMap((row) => this.heldView(row, held) ?? []);
-    return { ...stored, messages: rows.map((row) => asModuleRow(row, cm)), totalCount: stored.totalCount - (stored.messages.length - rows.length) };
+    if (!held) {
+      const stored = cm.queryMessages(filter);
+      return { ...stored, messages: stored.messages.map((row) => asModuleRow(row, cm)) };
+    }
+    // The removals kept in memory leave the rows before `limit` cuts the
+    // page and before the count: the page is the newest (or oldest) `limit`
+    // rows that remain, not the page the store gave less the kept removals.
+    // So the store is asked for every match, in store order, and `reverse`
+    // and `limit` apply after.
+    const { limit, reverse, ...match } = filter;
+    const all = cm.queryMessages(match).messages.flatMap((row) => this.heldView(row, held) ?? []);
+    const ordered = reverse ? all.reverse() : all;
+    const page = limit === undefined ? ordered : ordered.slice(0, Math.max(0, limit));
+    return { messages: page.map((row) => asModuleRow(row, cm)), totalCount: all.length };
   }
 
   /** A module's window lookup (ModuleContext.windowStatusOf, #291): where
@@ -37167,8 +37252,11 @@ export class AgentFramework {
    * through the agent a shared derivation's view came from): a resident's
    * leaves out held traffic, the other agents' stored context injections
    * and what a suppress rule hid, the subconscious's those injections and
-   * suppressed rows, and an agent opened with no view keeps every row. An agent the registry has no
-   * record of is read through a resident's view, the one that keeps least.
+   * suppressed rows, and an agent opened with no view keeps every row. On top
+   * of it, its strategy's own viewFilter (a host's dreams, say), when
+   * context-manager composes one (strategyKeeps), asked with the row's
+   * metadata alone. An agent the registry has no record of is read through a
+   * resident's view, the one that keeps least.
    */
   private viewKeepsFor(row: StoredMessage, opts?: { forAgent?: string }): boolean {
     const named = opts?.forAgent;

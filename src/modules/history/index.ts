@@ -907,6 +907,23 @@ export class HistoryModule implements Module {
     };
   }
 
+  /**
+   * A subclass's own filter on the rows `extract` (a range, not aroundId)
+   * and `search` read, from the call's input (a host's history
+   * with dreams, say, takes a `dreams` argument). Applied as the author
+   * filter is, before the page is cut: extract pages through the filtered
+   * sequence (offset/limit, `resume`), search's candidates are the rows it
+   * keeps. `maxScan` counts raw rows before it, as with the author filter,
+   * so a page can be short (even empty, `truncated`) before the window's
+   * end: resume it. Default none.
+   */
+  protected rowFilter(
+    _tool: 'extract' | 'search',
+    _input: Readonly<Record<string, unknown>>,
+  ): ((message: StoredMessage) => boolean) | null {
+    return null;
+  }
+
   async handleToolCall(call: ToolCall): Promise<ToolResult> {
     try {
       if (!this.cm) {
@@ -1127,17 +1144,22 @@ export class HistoryModule implements Module {
     const limit = clampCount(input.limit, EXTRACT_DEFAULT_LIMIT, EXTRACT_MAX_LIMIT, 'limit', 'read');
     const offset = clampCount(input.offset, 0, NATIVE_OFFSET_MAX, 'offset', 'read');
     const format = input.format ?? 'text';
-    const authorFilter = buildAuthorFilter(input.author, input.excludeAuthor);
+    // A subclass's own filter (rowFilter) is applied with the author filter,
+    // before the page is cut, so offset/limit and resume count what it keeps.
+    const authorFilter = bothFilters(
+      buildAuthorFilter(input.author, input.excludeAuthor),
+      this.rowFilter('extract', input as unknown as Readonly<Record<string, unknown>>),
+    );
 
     const cm = this.cm as ContextManager;
     const resumeOnly = (['windowOffset', 'afterId', 'seqMark'] as const).filter((k) => input[k] !== undefined);
     if (!authorFilter && resumeOnly.length > 0) {
       const one = resumeOnly.length === 1;
       throw new Error(
-        `Nothing was read: ${quotedList(resumeOnly, 'and')} ${one ? 'resumes' : 'resume'} an author-filtered ` +
-          `extract, so ${one ? 'it goes' : 'they go'} with the "author" or "excludeAuthor" of the call that returned ` +
-          `${one ? 'it' : 'them'}: repeat that call with the fields of its "resume". To page through a range without an ` +
-          'author filter, use "offset".',
+        `Nothing was read: ${quotedList(resumeOnly, 'and')} ${one ? 'resumes' : 'resume'} a filtered ` +
+          `extract, so ${one ? 'it goes' : 'they go'} with the same arguments (the filter, such as "author" or "excludeAuthor") ` +
+          `of the call that returned ${one ? 'it' : 'them'}: repeat that call with the fields of its "resume". To page ` +
+          'through a range without a filter, use "offset".',
       );
     }
 
@@ -1566,7 +1588,14 @@ export class HistoryModule implements Module {
           'expression, write \\b around the pattern instead, or set "regex" to false.',
       );
     }
-    const authorFilter = buildAuthorFilter(input.author, input.excludeAuthor);
+    // A subclass's own filter (rowFilter) narrows the candidates with the
+    // author filter, before `limit` counts them. `maxScan` counts raw rows of
+    // the range, before either filter: it cuts the pool first, so a pool of
+    // rows the filters leave out comes back empty and truncated.
+    const authorFilter = bothFilters(
+      buildAuthorFilter(input.author, input.excludeAuthor),
+      this.rowFilter('search', input as unknown as Readonly<Record<string, unknown>>),
+    );
 
     // Validate regex SYNTAX up front — an invalid pattern is a clean tool
     // error, not a crash mid-scan. This does NOT bound match TIME (a
@@ -3063,6 +3092,16 @@ function toAuthorSet(spec: AuthorSpec | undefined, field: string): Set<string> |
     );
   }
   return set;
+}
+
+/** Both filters, or the one given, or null for neither. */
+function bothFilters(
+  a: ((m: StoredMessage) => boolean) | null,
+  b: ((m: StoredMessage) => boolean) | null | undefined,
+): ((m: StoredMessage) => boolean) | null {
+  if (!b) return a;
+  if (!a) return b;
+  return (m) => a(m) && b(m);
 }
 
 /**

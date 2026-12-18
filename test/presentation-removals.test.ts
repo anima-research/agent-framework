@@ -88,6 +88,7 @@ async function rig() {
   const traces: PresentationTrace[] = [];
   const host: PresentationHost = {
     liveAgents: () => live.values(),
+    viewKeeps: () => true,
     registry,
     turnAlive: () => false,
     frozen: () => false,

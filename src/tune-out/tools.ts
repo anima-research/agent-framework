@@ -284,6 +284,28 @@ export interface PersistentReaderConfig extends SubconsciousConfigBase {
    * the provider's.
    */
   foreignRounds?: 'transcript' | 'raw';
+  /**
+   * Rows the host keeps out of the reader's window, past the framework's own
+   * view (subconsciousViewFilter): a row is compiled only where this returns
+   * true. It's set as the reader's strategy's own `viewFilter`
+   * (context-manager's ContextStrategy.viewFilter, which the manager ANDs
+   * with its own filter in every read of the strategy's view), so it's the
+   * same seam a host's strategies for its residents take: a host that keeps
+   * some rows out of its residents' conversation (rows it shows in a block of
+   * their own, an agent's dreams say) keeps them out of the reader's too.
+   * It changes what the reader's arrivals read too: the reader's agentSees
+   * asks it, so noteArrival, noteSpokenTo and defaultAudience treat a row it
+   * leaves out as one the reader doesn't see (a held row addressed to the
+   * reader gets no audience, say). A context-manager that doesn't compose a
+   * strategy's own viewFilter (it exports no `STRATEGY_VIEW_FILTER`) ignores
+   * it, and so does the framework: nothing is hidden then.
+   *
+   * The framework asks it with the row's `metadata` alone, as
+   * `residentViewFilter` is, so it must decide on `metadata` (a row's
+   * `participant` or content aren't there for it): a filter that reads
+   * more answers wrongly, not by throwing.
+   */
+  viewFilter?: (message: Pick<import('@animalabs/context-manager').StoredMessage, 'metadata'>) => boolean;
 }
 
 export interface ForkReaderConfig extends SubconsciousConfigBase {
