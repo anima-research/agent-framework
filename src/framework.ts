@@ -1783,6 +1783,12 @@ interface TurnRouting {
   addressedElsewhere: Set<string>;
   heard?: Map<MessageId, number>;
   inputsPin?: { agent: Agent; id: string };
+  /**
+   * The turn checkpoint recorded when this logical turn's first start began
+   * (`recordTurnCheckpoint`), kept so an exhausted end that wrote no rows
+   * (`!gotPartway(routing)`) can drop it and restore any evicted entry.
+   */
+  checkpoint?: RecordedTurnCheckpoint;
 }
 
 /** A message that would re-pin its turn's locus (TurnRouting.arrivals). */
@@ -7990,6 +7996,7 @@ export class AgentFramework {
     if (checkpoint !== undefined) {
       try {
         this.dropTurnCheckpoint(agent.name, checkpoint);
+        if (routing.checkpoint === checkpoint) routing.checkpoint = undefined;
       } catch (error) {
         console.error(`[budget-hold] agent=${agent.name}: its refused start's checkpoint could not be dropped, so the refusal takes the error policy's path:`, error);
         return false;
@@ -25561,6 +25568,16 @@ export class AgentFramework {
         roundsRan: routing.roundsRan === true, callsCutOff, liveSpeech: routing.liveSpeech === true,
         deliveries: [...routing.deliveries], speechRouting: (routing.speechRouting ?? 0) > 0,
       });
+    } else if (routing.checkpoint !== undefined) {
+      const recorded = routing.checkpoint;
+      routing.checkpoint = undefined;
+      if (this.agents.get(agent.name) === agent) {
+        try {
+          this.dropTurnCheckpoint(agent.name, recorded);
+        } catch (error) {
+          console.error(`[turn-checkpoint] agent=${agent.name}: could not drop exhausted start's checkpoint:`, error);
+        }
+      }
     }
   }
 
@@ -29331,6 +29348,9 @@ export class AgentFramework {
         this.openLogical.set(agent.name, routing);
         opensTurn = true;
       }
+    }
+    if (checkpoint !== undefined && routing.checkpoint === undefined) {
+      routing.checkpoint = checkpoint;
     }
     if (released && !(released.turn as MarkedRequest)[RELEASED_ROUTING]) {
       const wasRetry = isTurnRetry(released.turn);

@@ -1576,3 +1576,132 @@ test("a provider hold that folds a wake into an equal re-arm keeps it re-armed o
   assert.equal(second.length, 1, 'premise: the hold folds the equal re-arm into the wake');
   assert.equal(second[0]![key], undefined, "not re-armed, since the wake it folded into wasn't");
 });
+
+type CheckpointInternal = {
+  getTurnCheckpoints(agentName: string): Array<{ turnIndex: number; sequenceBefore: number }>;
+  saveTurnCheckpoints(agentName: string, checkpoints: Array<{ turnIndex: number; sequenceBefore: number }>): void;
+  turnCounters: Map<string, number>;
+};
+
+for (const failsAt of ['event', 'setup', 'throw'] as const) {
+  test(`exhausted starts and re-arms that fail before any round drop their checkpoints and restore evicted ones (#1132, failure ${failsAt})`, async (t) => {
+    let failOutage = false;
+    const membrane = new ScriptedMembrane(() => (failOutage ? serverError : undefined), failsAt);
+    const r = await resident(t, membrane);
+    const internal = r.fw as unknown as CheckpointInternal;
+
+    // Seed one real turn, then fill the stack to MAX_TURN_CHECKPOINTS = 20.
+    r.say('zz-first');
+    await waitFor(() => r.count('inference:completed') === 1, 'initial real turn to complete');
+    const [first] = internal.getTurnCheckpoints('resident');
+    assert.ok(first, 'premise: initial turn recorded a checkpoint');
+    internal.saveTurnCheckpoints(
+      'resident',
+      Array.from({ length: 20 }, (_, turnIndex) => ({ ...first, turnIndex })),
+    );
+    internal.turnCounters.set('resident', 20);
+
+    // Outage: initial start (with retries) + 3 re-arms all fail before any round.
+    failOutage = true;
+    r.say('zz-outage');
+    await waitFor(() => r.count('inference:exhausted') === 4, 'initial start and all 3 re-arms to exhaust');
+
+    assert.deepEqual(
+      internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex),
+      Array.from({ length: 20 }, (_, i) => i),
+      'all 20 real checkpoints survive and none were evicted by empty failed starts',
+    );
+    assert.equal(internal.turnCounters.get('resident'), 20, 'turn counter did not advance for empty failed starts');
+
+    // Recovery: a succeeding turn adds exactly one checkpoint (turnIndex 20).
+    failOutage = false;
+    r.say('zz-after-outage');
+    await waitFor(() => r.count('inference:completed') === 2, 'post-outage turn to complete');
+    assert.deepEqual(
+      internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex),
+      Array.from({ length: 20 }, (_, i) => i + 1),
+      'one checkpoint added for the turn that actually ran',
+    );
+    assert.equal(internal.turnCounters.get('resident'), 21);
+  });
+}
+
+for (const terminal of ['aborted', 'silent'] as const) {
+  test(`an exhausted start ending via ${terminal} before any round drops its checkpoint (#1132)`, async (t) => {
+    let mode: 'ok' | 'aborted' | 'silent' = 'ok';
+    const membrane = new ScriptedMembrane(() => (mode === 'ok' ? undefined : mode));
+    const r = await resident(t, membrane, { exhaustedTurnRearmMs: false });
+    const internal = r.fw as unknown as CheckpointInternal;
+
+    r.say('zz-real');
+    await waitFor(() => r.count('inference:completed') === 1, 'real turn to complete');
+    const [first] = internal.getTurnCheckpoints('resident');
+    internal.saveTurnCheckpoints(
+      'resident',
+      Array.from({ length: 20 }, (_, turnIndex) => ({ ...first!, turnIndex })),
+    );
+    internal.turnCounters.set('resident', 20);
+
+    mode = terminal;
+    r.say('zz-fail-before-round');
+    await waitFor(() => r.count('inference:exhausted') === 1, `${terminal} start to exhaust`);
+
+    assert.deepEqual(
+      internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex),
+      Array.from({ length: 20 }, (_, i) => i),
+      `${terminal} failure before any round drops its checkpoint and restores evicted entry`,
+    );
+    assert.equal(internal.turnCounters.get('resident'), 20);
+  });
+}
+
+for (const mode of ['tool round, then a server error', 'tool calls cut off by a server error'] as const) {
+  test(`an exhausted start that got partway (${mode}) keeps its checkpoint (#1132)`, async (t) => {
+    let failing = false;
+    const membrane = new ScriptedMembrane(() => (failing ? mode : undefined));
+    const r = await resident(t, membrane, { exhaustedTurnRearmMs: false });
+    const internal = r.fw as unknown as CheckpointInternal;
+
+    r.say('zz-real');
+    await waitFor(() => r.count('inference:completed') === 1, 'real turn to complete');
+    assert.deepEqual(internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex), [0]);
+
+    failing = true;
+    r.say('zz-partway');
+    await waitFor(() => r.count('inference:exhausted') === 1, 'partway turn to exhaust');
+
+    assert.deepEqual(
+      internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex),
+      [0, 1],
+      'checkpoint is kept when the exhausted turn wrote rows',
+    );
+    assert.equal(internal.turnCounters.get('resident'), 2);
+  });
+}
+
+test('undoLastTurn after an outage of failed re-arms undoes the last real turn instead of an empty start (#1132)', async (t) => {
+  let failing = false;
+  const membrane = new ScriptedMembrane(() => (failing ? serverError : undefined), 'event');
+  const r = await resident(t, membrane);
+
+  r.say('zz-turn-1');
+  await waitFor(() => r.count('inference:completed') === 1, 'first turn to complete');
+  r.say('zz-turn-2');
+  await waitFor(() => r.count('inference:completed') === 2, 'second turn to complete');
+
+  failing = true;
+  r.say('zz-outage');
+  await waitFor(() => r.count('inference:exhausted') === 4, 'initial start and three re-arms to exhaust');
+
+  const windowTexts = () =>
+    r.fw.getAgent('resident')!.getContextManager().getPresentedMessages()
+      .flatMap((m) => m.content)
+      .map((b) => (b as { text?: string }).text ?? '');
+  assert.ok(windowTexts().some((s) => s.includes('zz-answer-2')), 'premise: second turn reply is in the window');
+
+  const undone = r.fw.undoLastTurn('resident');
+  assert.equal(undone.undone, true);
+  assert.equal(undone.turnIndex, 1, 'undid the second real turn (turnIndex 1)');
+  assert.ok(!windowTexts().some((s) => s.includes('zz-answer-2')), 'single undo removes the second real turn directly');
+  assert.ok(windowTexts().some((s) => s.includes('zz-answer-1')), 'first real turn remains');
+});
