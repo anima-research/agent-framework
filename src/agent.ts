@@ -2639,8 +2639,9 @@ export class Agent {
    * Transition to waiting_for_tools when stream yields tool calls.
    * Called by framework's driveStream, with what the stream declared about
    * carrying injected messages with this round's results (see AgentState).
+   * Returns the list the round's results are added to as they come back.
    */
-  enterWaitingForTools(calls: ToolCall[], stream: YieldingStream, supportsInjectedMessages?: boolean): void {
+  enterWaitingForTools(calls: ToolCall[], stream: YieldingStream, supportsInjectedMessages?: boolean): readonly CompletedToolCall[] {
     const pending = new Map<ToolCallId, PendingToolCall>();
     for (const call of calls) {
       pending.set(call.id, {
@@ -2650,7 +2651,9 @@ export class Agent {
         startedAt: Date.now(),
       });
     }
-    this._state = { status: 'waiting_for_tools', pending, completed: [], stream, supportsInjectedMessages };
+    const completed: CompletedToolCall[] = [];
+    this._state = { status: 'waiting_for_tools', pending, completed, stream, supportsInjectedMessages };
+    return completed;
   }
 
   /**

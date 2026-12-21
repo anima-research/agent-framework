@@ -333,7 +333,7 @@ const past = await framework.inspectAgentContext('mira', { atSequence });
 const left = await framework.inspectAgentContext('fork-1');
 ```
 
-- `resumeAgent` brings an ended bounded job back as a new incarnation, on the context it left: its own namespace, or its own branch. Nothing is derived again. It continues from the end of its last complete round. Configuration is not stored with an agent, so the caller supplies it; a fork's role mapping is restored from its record. Use it for a job that was stopped, failed, or was interrupted by a restart.
+- `resumeAgent` brings an ended bounded job back as a new incarnation, on the context it left: its own namespace, or its own branch. Nothing is derived again. It continues from the end of its last complete round, or of the round a `stop()` cut off, where each call without a result says its outcome is unknown. Configuration is not stored with an agent, so the caller supplies it; a fork's role mapping is restored from its record. Use it for a job that was stopped, failed, or was interrupted by a restart.
 - `inspectAgentContext` on a live agent returns a snapshot on its own branch, at the head or at an earlier sequence. The agent is not affected by anything done to the snapshot.
 - `inspectAgentContext` on an ended agent returns the context it left. This is the real context: treat it as read-only unless you intend to change what a resume starts from.
 
