@@ -3265,6 +3265,14 @@ export function setAbandonGraceForTests(framework: AgentFramework, ms: number): 
   testAbandonGraces.set(framework, ms);
 }
 
+const testMonotonicClocks = new WeakMap<AgentFramework, () => number>();
+/** Tests hold or step the monotonic clock the withheld-spill deadline and the
+ *  save_recent_image barrier read (performance.now() otherwise), as they hold
+ *  Date for the rest: Node's mock timers can't stand in for performance.now(). */
+export function setMonotonicNowForTests(framework: AgentFramework, now: () => number): void {
+  testMonotonicClocks.set(framework, now);
+}
+
 /** The version of @animalabs/chronicle this package loads, as its package.json says, or undefined where that can't be read. */
 function chronicleVersion(): string | undefined {
   try {
@@ -8454,6 +8462,14 @@ export class AgentFramework {
     return 'kicking';
   }
 
+  /** Monotonic milliseconds, for a duration (a batch's spill deadline, the
+   *  save barrier): a wall-clock step moves neither. performance.now(), or
+   *  the clock a test set. */
+  private monotonicNow(): number {
+    const held = testMonotonicClocks.get(this);
+    return held ? held() : performance.now();
+  }
+
   /** When a hold's timer next fires: at its deadline, stepped past what one
    *  timer can hold. A hold with no deadline (a wait held until released, or
    *  the stand-in for unreadable records) asks again as often as unreadable
@@ -10233,7 +10249,7 @@ export class AgentFramework {
     const guard = agent.toolResultGuard;
     guard.setHost({
       spill: (label, text, branch, deadline) => this.spillWithheld(label, text, branch, deadline),
-      deadline: () => Date.now() + this.withheldSpillDeadlineMs,
+      deadline: () => this.monotonicNow() + this.withheldSpillDeadlineMs,
       track: (annotation) => {
         this.guardAnnotations.add(annotation);
         void annotation.finally(() => this.guardAnnotations.delete(annotation));
@@ -34107,10 +34123,10 @@ export class AgentFramework {
    * The inline cap's spills use writeToolResultFile without this deadline.
    */
   private async spillWithheld(label: string, text: string, branch: string,
-    deadline = Date.now() + this.withheldSpillDeadlineMs): Promise<WithheldSpill> {
+    deadline = this.monotonicNow() + this.withheldSpillDeadlineMs): Promise<WithheldSpill> {
     // A batch with no finite deadline (a host whose deadline() threw) gets
     // this write's own, rather than a timer Node would cut to 1 ms.
-    if (!Number.isFinite(deadline)) deadline = Date.now() + this.withheldSpillDeadlineMs;
+    if (!Number.isFinite(deadline)) deadline = this.monotonicNow() + this.withheldSpillDeadlineMs;
     if (this.guardSpillsClosed) return null;
     const place = this.toolResultFilePlace(label);
     if (!place) return null;
@@ -34122,7 +34138,7 @@ export class AgentFramework {
       }
       return { skipped: 'workspace_unanswered' };
     }
-    const remaining = deadline - Date.now();
+    const remaining = deadline - this.monotonicNow();
     // The guard says once per batch that it used its deadline.
     if (remaining <= 0) return { skipped: 'batch_deadline' };
     const write = this.writeToolResultFile(label, text, branch);
@@ -44272,7 +44288,7 @@ export class AgentFramework {
   private async awaitSiblingToolCalls(agent: Agent, call: ToolCall): Promise<void> {
     const BARRIER_MS = 120_000;
     const POLL_MS = 20;
-    const startedAt = Date.now();
+    const startedAt = this.monotonicNow();
     for (;;) {
       const state = agent.state;
       // Idle (puppet path) or the round was torn down: nothing to wait on.
@@ -44280,7 +44296,7 @@ export class AgentFramework {
       if (!state.pending.has(call.id)) return;
       const open = [...state.pending.values()].filter((p) => p.id !== call.id && p.name !== 'save_recent_image');
       if (open.length === 0) return;
-      if (Date.now() - startedAt > BARRIER_MS) {
+      if (this.monotonicNow() - startedAt > BARRIER_MS) {
         throw new Error(
           `save_recent_image: ${open.length} sibling tool call(s) in this batch still pending after ` +
           `${Math.round(BARRIER_MS / 1000)}s (${open.map((p) => `${suppliedValue(p.name)} (call ${p.id})`).join(', ')}) — their results ` +
