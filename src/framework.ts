@@ -30131,8 +30131,9 @@ export class AgentFramework {
       logStream(response
         ? {
             success: true,
-            request: compiledRequest ?? { note: 'streaming request' },
-            response: response.raw ?? { note: 'streaming response' },
+            // `raw.request` is the last request sent: the compiled one and every round since.
+            request: response.raw?.request ?? compiledRequest ?? { note: 'streaming request' },
+            response: response.raw ? { ...response.raw, request: undefined } : { note: 'streaming response' },
             durationMs,
             tokenUsage,
             stopReason: response.stopReason,
@@ -31256,7 +31257,9 @@ export class AgentFramework {
                 countUsage(abandoned);
                 logStream({
                   success: false, error: 'Tool output withheld by the guard', errorWords: 'Tool output withheld by the guard',
-                  request: compiledRequest ?? {}, response, durationMs, tokenUsage, stopReason: 'refusal',
+                  request: response.raw?.request ?? compiledRequest ?? {},
+                  response: { ...response, raw: { ...response.raw, request: undefined } },
+                  durationMs, tokenUsage, stopReason: 'refusal',
                 });
                 console.error(`[tool-result-guard] agent=${agent.name} withheld ${withheld.length} result(s); retrying inference`);
                 this.emitTrace({
