@@ -1620,6 +1620,17 @@ interface TurnRouting {
   /** The turn's answer, enriched only by matching admission provenance. */
   answers?: { channel: ChannelRef; messageId?: string; origin?: MainRefusalOrigin };
   /**
+   * The message the turn replies to since a re-pin (#1100 R1-3): the last
+   * message that qualified to move its locus (repinChannel), at a tool
+   * boundary or as an arrival its next start weighed, in whichever channel,
+   * the one the turn is already in included. Its origin is its admitted
+   * provenance (thread, endpoint binding), absent where the message has
+   * none. Servers are told it in place of the turn's answer
+   * (turnIncoming); `answers` is left as it is, for a refusal's mark. Never
+   * set in an ephemeral run, nor in a locked turn, which no re-pin moves.
+   */
+  repliesTo?: { channel: ChannelRef; origin?: MainRefusalOrigin };
+  /**
    * The turn was woken for a channel that names no one registered channel (a
    * host's id, given without its server, that two servers' channels answer
    * to, or that none does), so it has no channel and takes no fallback, in
@@ -1792,6 +1803,8 @@ interface Arrival {
   channel: ChannelRef;
   /** It addressed the agent (`chat:addressed`), rather than following up in an engaged channel. */
   addressed: boolean;
+  /** Its admitted provenance (TurnRouting.repliesTo), where it has one. */
+  origin?: MainRefusalOrigin;
 }
 
 /** The last TurnRouting.turnId given out: ids increase, and are unique within the process. */
@@ -4847,7 +4860,7 @@ export class AgentFramework {
         const agent = this.agents.get(refusal.agentName);
         return agent !== undefined && this.refusalInstances.get(agent) === refusal.agentInstanceId;
       },
-      serverBinding: (id) => this.mcplServerConfigs.has(id) ? this.coalescingBinding(id) : undefined,
+      serverBinding: (id) => this.currentBinding(id),
       serverEpoch: (id) => {
         const config = this.mcplServerConfigs.get(id);
         const connection = this.modernServers().get(id) ?? this.mcplServerRegistry?.getServer(id);
@@ -20587,11 +20600,21 @@ export class AgentFramework {
             // The last injection that qualifies wins (repinChannel).
             const routing = this.routingOf(agent.name);
             let newLocus: ChannelRef | undefined;
-            for (const inj of midTurnInjections) newLocus = this.repinChannel(inj.metadata, routing) ?? newLocus;
+            let repliesTo: MainRefusalOrigin | undefined;
+            for (const inj of midTurnInjections) {
+              const channel = this.repinChannel(inj.metadata, routing);
+              if (!channel) continue;
+              newLocus = channel;
+              repliesTo = this.repinOrigin(inj.metadata, channel);
+            }
             if (newLocus) {
               // What this boundary just stored is newer than any arrival the
               // turn holds, so the arrivals can't move the locus back.
               routing.arrivals = [];
+              // The message the turn now replies to, even where the locus
+              // stays: a follow-up in another thread of the same channel
+              // (#1100 R1-3).
+              this.noteRepliesTo(agent.name, routing, newLocus, repliesTo);
               const notice = this.repinTurnLocus(agent, routing, newLocus, 'mid-turn addressed');
               if (notice) midTurnInjections.push(notice);
             }
@@ -21169,7 +21192,8 @@ export class AgentFramework {
    */
   /**
    * A delivered inbound message becomes the latest delivered inbound (the
-   * channel context's reply anchor; the legacy speech fallback) through the
+   * channel context's fallback reply anchor, where a turn names no message
+   * of its own (turnIncoming); the legacy speech fallback) through the
    * registry's noteDelivered — at once for a plain channels/incoming, whose
    * acceptance the registry answers synchronously; parked for a coalesced one
    * until its acceptance is acknowledged (see parkedAnchors).
@@ -21351,8 +21375,9 @@ export class AgentFramework {
         // The stored copy carries the author as the fork reads them (presentAuthor), and its digest is of that copy.
         this.writeToFork(target, content, AgentFramework.withStoredDigest(metadata, content), event.mayBeStored, placement);
         // Delivered to the fork, so it is the latest delivered inbound too
-        // (the channel context's `incoming`; the fallback locus under the
-        // legacy rule), as a resident's delivery is below.
+        // (the channel context's fallback `incoming`, where a turn names no
+        // message of its own; the fallback locus under the legacy rule), as
+        // a resident's delivery is below.
         if (decision.locus) this.noteDeliveredOrPark(event);
         // A correction may target an older engagement. Refresh only the
         // binding whose agent actually received the message.
@@ -21419,8 +21444,9 @@ export class AgentFramework {
 
     // Captured where it arrived: a held message is stored with its admission
     // record and never enters a resident's view; a delivered one is also
-    // the latest delivered inbound (the channel context's `incoming`, and
-    // the fallback locus under the legacy rule) — a held one never is.
+    // the latest delivered inbound (the channel context's fallback
+    // `incoming`, where a turn names no message of its own, and the fallback
+    // locus under the legacy rule) — a held one never is.
     // A suppressed one is stored with its record (suppressedRow) and rendered
     // nowhere, and is never the latest delivered inbound either.
     // The row is for the recipients admission delivered it to, and for none
@@ -21566,8 +21592,9 @@ export class AgentFramework {
     }
     this.writeToFork(agent, event.content, AgentFramework.withStoredDigest(messageMetadata, event.content), event.mayBeStored, placement);
     // Delivered to the channel's fork: the latest delivered inbound, as for a
-    // resident (the channel context's `incoming`; the fallback locus under
-    // the legacy rule). A held or dropped message never is.
+    // resident (the channel context's fallback `incoming`, where a turn names
+    // no message of its own; the fallback locus under the legacy rule). A
+    // held or dropped message never is.
     if (admission.locus) this.noteDeliveredOrPark(event as Parameters<AgentFramework['noteDeliveredOrPark']>[0]);
     router.touch(channel);
     // A write kept in memory (no id yet: a surgery's hold, or the wait for
@@ -25666,6 +25693,59 @@ export class AgentFramework {
   }
 
   /**
+   * The message the agent's current turn replies to, as servers are told it
+   * (ChannelRegistry.incomingFor, #1100): the one message that woke the turn
+   * (TurnRouting.answers), with the thread admission recorded for it in its
+   * origin; or, once a message re-pinned the turn, that message
+   * (TurnRouting.repliesTo), whether or not it moved the locus. Kept on the
+   * turn as its locus is, so a message delivered while the agent answers,
+   * in another thread or channel, that didn't re-pin it doesn't take its
+   * place. Only while the turn is still in that message's channel: a
+   * channel_open that moved the turn elsewhere leaves it to the latest
+   * delivered inbound message, as before, and so does a re-pin by a message
+   * with no admitted origin to name.
+   * Nothing moves a locked turn off its message: its lock is where it
+   * speaks, which prose_locus moves, not what it answers, and its
+   * channel_open moves neither. That open still rewrites the turn's trigger
+   * channel for its other readers (the turn's own channels, a
+   * continuation's or re-arm's wake), so the locked turn's message is read
+   * from its answer, never compared with that trigger channel. Undefined
+   * for a turn no one message woke or re-pinned (a batch's, a timer's) and
+   * for an ephemeral run, which has neither.
+   *
+   * Null where the message came from an endpoint its server no longer
+   * connects to (#1100 R1-4): its origin's binding isn't the server's
+   * current one, as after a restart onto another url or command, so its
+   * message and thread mean nothing there. Servers are told no message
+   * then, not the latest delivered one.
+   */
+  private turnIncoming(agentName: string): { channel: ChannelRef; messageId: string; threadId?: string } | null | undefined {
+    const routing = this.turnRouting.get(agentName);
+    if (!routing) return undefined;
+    const at = routing.locus ?? routing.triggerChannel;
+    let target: { channel: ChannelRef; messageId: string; origin?: MainRefusalOrigin };
+    if (routing.repliesTo) {
+      const { channel, origin } = routing.repliesTo;
+      if (!origin || !sameChannel(at, channel)) return undefined;
+      target = { channel, messageId: origin.messageRef, origin };
+    } else {
+      const answers = routing.answers;
+      if (!answers?.messageId) return undefined;
+      if (!routing.locked && !sameChannel(at, answers.channel)) return undefined;
+      target = { channel: answers.channel, messageId: answers.messageId, ...(answers.origin ? { origin: answers.origin } : {}) };
+    }
+    const origin = target.origin;
+    if (origin && origin.binding !== this.currentBinding(origin.serverId)) return null;
+    const threadId = origin?.threadId;
+    return { channel: target.channel, messageId: target.messageId, ...(threadId ? { threadId } : {}) };
+  }
+
+  /** The endpoint binding a server id is configured with now (MainRefusalBridge.serverBinding), or none. */
+  private currentBinding(serverId: string): string | undefined {
+    return this.mcplServerConfigs.has(serverId) ? this.coalescingBinding(serverId) : undefined;
+  }
+
+  /**
    * The prose routing an agent's turns run under: its configured mode, except
    * for a locked agent's conversation fork and ephemeral run, which have no
    * lock of their own. A fork is bound to its home channel, so it routes as
@@ -25997,6 +26077,29 @@ export class AgentFramework {
     if (!channel) return undefined;
     if (isAddressedMessage(m.tags as string[] | undefined)) return channel;
     return routing.engaged.has(destinationKey(channel)) ? channel : undefined;
+  }
+
+  /**
+   * The admitted provenance of a message that re-pins its turn to `channel`
+   * (repinChannel), as a turn's answer takes it from its waking message
+   * (admittedRefusalOrigin): its message ref, thread and endpoint binding.
+   * Undefined for a message without one, or whose provenance names another
+   * channel.
+   */
+  private repinOrigin(metadata: MessageMetadata | undefined, channel: ChannelRef): MainRefusalOrigin | undefined {
+    const m = metadata as Record<string, unknown> | undefined;
+    const origin = refusalOriginOf(admittedRefusalOrigin(readInboundSource(metadata), m?.tags, m?.firstView === true));
+    return origin && origin.serverId === channel.serverId && origin.channelId === channel.channelId ? origin : undefined;
+  }
+
+  /**
+   * Record the message a re-pin's message makes the one the turn replies to
+   * (TurnRouting.repliesTo), whether or not it moves the locus. Not for an
+   * ephemeral run, which is told no message (takesGlobalFallback).
+   */
+  private noteRepliesTo(agentName: string, routing: TurnRouting, channel: ChannelRef, origin: MainRefusalOrigin | undefined): void {
+    if (this.usedEphemeralAgentNames.get(agentName) === 'run') return;
+    routing.repliesTo = { channel, ...(origin ? { origin } : {}) };
   }
 
   /**
@@ -26842,7 +26945,8 @@ export class AgentFramework {
     const channel = this.repinChannel(metadata, open);
     if (!channel) return;
     const tags = (metadata as Record<string, unknown> | undefined)?.tags as string[] | undefined;
-    open.arrivals.push({ messageId, channel, addressed: isAddressedMessage(tags) });
+    const origin = this.repinOrigin(metadata, channel);
+    open.arrivals.push({ messageId, channel, addressed: isAddressedMessage(tags), ...(origin ? { origin } : {}) });
   }
 
   /**
@@ -26905,21 +27009,21 @@ export class AgentFramework {
   }
 
   /**
-   * The channel of the turn's newest arrival whose message is still in the
+   * The turn's newest arrival whose message is still in the
    * agent's store (TurnRouting.arrivals). A message removed since it was
    * stored, such as an unread coalesced message its server retracted, moves
    * nothing, and an earlier one that remains still does. Compression keeps a
    * message in the store; the last compile can't be the test, since an
    * arrival between the turn's streams isn't in it yet.
    */
-  private remainingArrival(agent: Agent, routing: TurnRouting): ChannelRef | undefined {
+  private remainingArrival(agent: Agent, routing: TurnRouting): Arrival | undefined {
     const cm = agent.getContextManager();
     for (let i = routing.arrivals.length - 1; i >= 0; i--) {
-      const { messageId, channel } = routing.arrivals[i]!;
+      const arrival = routing.arrivals[i]!;
       // The store answers null for a message that isn't there. A store that
       // can't be read throws here, as anywhere else in the start, rather
       // than have its candidates read as withdrawn.
-      if (cm.getMessage(messageId)) return channel;
+      if (cm.getMessage(arrival.messageId)) return arrival;
     }
     return undefined;
   }
@@ -29492,7 +29596,10 @@ export class AgentFramework {
         ? this.remainingArrival(agent, routing)
         : undefined;
       routing.arrivals = [];
-      if (arrival) this.repinTurnLocus(agent, routing, arrival, 'arrival');
+      if (arrival) {
+        this.noteRepliesTo(agent.name, routing, arrival.channel, arrival.origin);
+        this.repinTurnLocus(agent, routing, arrival.channel, 'arrival');
+      }
       else if ((routesLocus && this.speechLocus === 'delivery') || turnProseRouting === 'locked') {
         // Which start this is, since from inside they look alike and the
         // reason says whether the earlier prose landed (Linn, 2026-10-14).
@@ -38230,6 +38337,9 @@ export class AgentFramework {
         // channel that names none) is replying to no message. A locked
         // turn's null locus (drafts) is where it speaks, not what it answers.
         channellessTurn: (agentName) => this.channellessTurn(agentName),
+        // The message the turn replies to, and its thread, kept per turn
+        // (#1100): servers are told it rather than whatever arrived last.
+        turnIncoming: (agentName) => this.turnIncoming(agentName),
         activeChannelResolver: (agentName) => {
           const routing = this.turnRouting.get(agentName);
           // A locked turn's channel is its lock, or none: the channel that

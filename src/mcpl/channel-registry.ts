@@ -1192,10 +1192,24 @@ interface ChannelRegistryOptions {
    */
   channellessTurn?: (agentName: string) => boolean;
   /**
+   * The message the agent's current turn replies to, with its channel and
+   * thread (#1100): the one message that woke the turn, or the last one that
+   * re-pinned it since, kept on the turn as its locus is, so a message
+   * delivered while the agent answers doesn't become the one servers are
+   * told it replies to (incomingFor). Undefined where the turn has no such
+   * message (a batch's, a timer's, no turn yet) or has moved to another
+   * channel since, and the latest delivered inbound message stands in, as
+   * it always did. Null where the turn's message came from an endpoint its
+   * server no longer connects to (a restart onto another url or command):
+   * no message is told then, not the latest delivered one.
+   */
+  turnIncoming?: (agentName: string) => { channel: ChannelRef; messageId: string; threadId?: string } | null | undefined;
+  /**
    * Whether a conversation takes the process-global fallback, the channel of
    * the most recent delivered inbound message: as where its plain speech lands
    * when it has no home and no channel of its own this turn, as its channel
-   * context's `incoming` and default outgoing channel, and as
+   * context's `incoming` where its turn names no message of its own
+   * (incomingFor) and its default outgoing channel, and as
    * `channel_publish`'s target when it names none. False for an ephemeral run
    * (a subagent): its prose is its caller's result, so a channel that only the
    * latest inbound message picked is never its destination, and its plain
@@ -1318,6 +1332,7 @@ export class ChannelRegistry {
   private homeChannelResolver?: (agentName: string) => ChannelRef | undefined;
   private activeChannelResolver?: (agentName: string) => ChannelRef | null | undefined;
   private channellessTurn?: (agentName: string) => boolean;
+  private turnIncoming?: ChannelRegistryOptions['turnIncoming'];
   private takesGlobalFallback?: (conversationId: string) => boolean;
   private serverConnecting?: (serverId: string) => boolean;
   private unpromptedChannel?: string;
@@ -1759,6 +1774,7 @@ export class ChannelRegistry {
     this.homeChannelResolver = options?.homeChannelResolver;
     this.activeChannelResolver = options?.activeChannelResolver;
     this.channellessTurn = options?.channellessTurn;
+    this.turnIncoming = options?.turnIncoming;
     this.takesGlobalFallback = options?.takesGlobalFallback;
     this.unpromptedChannel = options?.unpromptedChannel;
     this.takesUnpromptedChannel = options?.takesUnpromptedChannel;
@@ -2558,8 +2574,9 @@ export class ChannelRegistry {
    * becomes "the latest inbound" (issue #232 gap 2), and never for a marker
    * (a reaction, reaction removal, edit or deletion, apart from an edit the
    * coalescer delivered as the agent's first view: isMarkerTagged). Read as
-   * the `incoming` reference in the channel context and, under
-   * `speech.locus: 'latest-inbound'`, as the fallback speech locus. The
+   * the fallback for the `incoming` reference in the channel context, where
+   * the agent's turn names no message of its own (incomingFor, #1100), and,
+   * under `speech.locus: 'latest-inbound'`, as the fallback speech locus. The
    * channel is on the server the message came from. A message whose server
    * no longer registers its channel sets nothing, as one the coalescer admits
    * after its server was removed: the removal cleared that server's message,
@@ -2759,13 +2776,16 @@ export class ChannelRegistry {
   // ==========================================================================
 
   /**
-   * The message servers are told the agent is replying to, with its channel:
-   * the most recent delivered inbound message (noteDelivered) that isn't a reaction, reaction removal, edit or deletion
+   * The message servers are told the agent is replying to, with its channel
+   * and thread. For a turn one message woke, that message, or the last one
+   * that re-pinned the turn since, while the turn still speaks in its
+   * channel (turnIncoming, #1100): a message delivered meanwhile, in another
+   * thread or channel, doesn't take its place. Where the turn's message is
+   * in a channel no longer registered, or came from an endpoint its server
+   * no longer connects to, none.
+   * Otherwise the most recent delivered inbound message (noteDelivered) that isn't a reaction, reaction removal, edit or deletion
    * marker, apart from an edit the coalescer delivers on acceptance as the
-   * agent's first view. It isn't always the message a turn answers
-   * (TurnRouting.answers), which a refusal's mark reads. Left process-global: per-channel inbound tracking
-   * (the right messageId for a fork's own channel) is a separate concern from
-   * the outbound routing fix. An ephemeral run has none (takesGlobalFallback).
+   * agent's first view. An ephemeral run has none (takesGlobalFallback).
    * Nor has a turn that deliberately has no channel (activeChannelResolver's
    * null): woken for a channel id two servers register, it isn't replying to the latest inbound
    * message, which may be anywhere. A fork's turn always has a channel, its
@@ -2778,6 +2798,20 @@ export class ChannelRegistry {
       : this.channellessTurn ? this.channellessTurn(agentName) : this.activeChannelResolver?.(agentName) === null;
     if (channelless && !this.homeChannelResolver?.(agentName!)) {
       return undefined;
+    }
+    // The turn's own message, kept on the turn as its locus is. One whose
+    // channel is gone, or whose endpoint is (turnIncoming's null), isn't
+    // replaced by the latest inbound message, which may be anywhere (as
+    // removeServer leaves none for a server that's gone).
+    const own = agentName !== undefined ? this.turnIncoming?.(agentName) : undefined;
+    if (own === null) return undefined;
+    if (own) {
+      if (!this.entryAt(own.channel)) return undefined;
+      return {
+        channel: { serverId: own.channel.serverId, channelId: own.channel.channelId },
+        messageId: own.messageId,
+        ...(own.threadId ? { threadId: own.threadId } : {}),
+      };
     }
     // The latest delivered inbound itself, not the speech fallback
     // (globalFallbackFor), which under `speech.locus: 'delivery'` is the
