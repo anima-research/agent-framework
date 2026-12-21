@@ -237,7 +237,7 @@ import { stampThinkingTokenEstimates } from './thinking-token-stamp.js';
 import { splitThinkingDrops, ThinkingLossIncidents, type PlacedDrop, type StreamThinkingDrops } from './thinking-drops.js';
 import { asNextRequestCarries, roundRows, type RoundRow, type SentRow } from './sent-rows.js';
 import { AgentPresentation, asCompiled, bearingOf, heldFromResidents, suppressedRow, isInjectableMidTurn, observesOwnRows, readerFacts, recordedReaderFacts, type PresentationOccasion, type ReaderFacts } from './presentation.js';
-import { coverTest, covers, readMarkThrough, type MarkedRow, type ReadMark } from './read-marks.js';
+import { coverTest, covers, coversByOrdinal, readMarkThrough, type MarkedRow, type ReadMark } from './read-marks.js';
 import { contentAsStored, nameAsStored } from './text-as-stored.js';
 import { STORED_INJECTION_KEY, STORED_INJECTION_KIND, asStoredRow, hasRenderedContent, isAnotherAgentsInjection, isOwnInjection, isStoredKind, storedInjectionMarkOf, unitHash, type StoredInjectionMark } from './stored-injections.js';
 import { appendAll } from './append-all.js';
@@ -1726,6 +1726,8 @@ interface TurnRouting {
   silent?: true;
   liveSpeech?: true;
   speechRouting?: number;
+  /** A post of the turn's plain speech didn't land, so its skip_reply answers nothing. */
+  postFailed?: true;
   /**
    * Explicit mode: the turn's latest envelope was `>>skip_reply`, so it
    * ended on a deliberate skip and autoContinue leaves it paused. (Hybrid
@@ -20622,6 +20624,19 @@ export class AgentFramework {
             // The stream goes on, so the turn hasn't ended: nothing of the
             // end below runs.
           } else if (shouldEndTurn) {
+            // A skip_reply that ended the turn answers what it had read in the
+            // turn's channel. A legacy-mode mark isn't noted: a due clock row
+            // moved to the store's head would cover what the model never saw. Nor
+            // is a turn whose own answer failed to post, or is still on its way:
+            // a failed post wakes nobody, so the message's wake has to stay.
+            // Explicit mode's posts aren't followed that closely: it notes none.
+            const declinedIn = this.turnRouting.get(agent.name);
+            const declinedAt = boundaryMode === 'explicit' ? undefined : declinedIn?.locus ?? declinedIn?.triggerChannel;
+            const declinedThrough = agent.getAnsweredWatermark();
+            if (declinedAt && !declinedIn?.postFailed && !declinedIn?.speechRouting && coversByOrdinal(declinedThrough)
+              && currentState.toolResults.some((tc) => bareToolName(tc.name) === 'skip_reply' && tc.result.endTurn)) {
+              agent.noteDeclined(destinationKey(declinedAt), declinedThrough);
+            }
             // endTurn: what this boundary stored stays; the stream is
             // cancelled (above), and the agent resets to idle.
             agent.reset();
@@ -23930,16 +23945,22 @@ export class AgentFramework {
       // arrived, has nothing left to do once a request that carried that row
       // was answered and, if the wake carries a channel and isn't marked
       // ambient (for readsRows, if the row's replyTo names one), the agent
-      // has published there since, or once the row is gone from the store's
-      // current branch: it starts no turn (rowDone). A wake is marked ambient when its
+      // has published there since, or ended a turn whose speech went there
+      // with skip_reply, or once the row is gone from the store's current
+      // branch: it starts no turn (rowDone). A wake is marked ambient when its
       // message's server tagged it chat:ambient, or for a render, every
       // notice the render stands for: such a message asked nothing of the
       // agent, so reading it was all its wake was for, as for a chat:system
       // notice. One with neither tag is judged as addressed.
+      const why = new Set<string>();
       const read = requests.filter((r) => {
         const kept = keptWritesOf(r);
-        if (kept !== undefined) return kept.every((p) => this.withdrawnPlacements.has(p));
-        if (r.readsRows !== undefined) return r.readsRows.every(({ row, replyTo }) => this.rowDone(agent, row, replyTo));
+        if (kept !== undefined) {
+          const withdrawn = kept.every((p) => this.withdrawnPlacements.has(p));
+          if (withdrawn) why.add('writes withdrawn');
+          return withdrawn;
+        }
+        if (r.readsRows !== undefined) return r.readsRows.every(({ row, replyTo }) => this.rowDone(agent, row, replyTo, why));
         if (r.readsRow === undefined) return false;
         // A chat:system notice asks nothing either, ambient or not, and no
         // speech is routed by it, so waiting for one in its channel would
@@ -23947,13 +23968,13 @@ export class AgentFramework {
         // wake names one (a gate's routed wake, whose source is 'gate').
         const to = r.channelId === undefined || r.ambient === true || r.systemNotice === true
           ? undefined : { serverId: r.channelServerId ?? r.source, channelId: r.channelId };
-        return this.rowDone(agent, r.readsRow, to);
+        return this.rowDone(agent, r.readsRow, to, why);
       });
       if (read.length > 0) {
         const left = requests.filter((r) => !read.includes(r));
         requests.length = 0;
         appendAll(requests, left);
-        console.error(`[wake] ${agentName}: dropped ${read.length} wake(s) for writes an answered request carried, and that it spoke after in the channel a reply was owed in, where one was, or that were removed or withdrawn` +
+        console.error(`[wake] ${agentName}: dropped ${read.length} wake(s) for ${[...why].join('; ')}` +
           (requests.length === 0 ? '; no turn starts' : ''));
         if (requests.length === 0) {
           this.endPendingPrimary(agentName);
@@ -25361,12 +25382,15 @@ export class AgentFramework {
     });
   }
 
-  /** Record a successful plain-prose delivery for this turn's receipt. */
+  /** Record a plain-prose delivery for this turn's receipt, or that it didn't land. */
   private recordProseDelivery(
     routing: TurnRouting,
     outcome: { delivered: boolean; serverId: string; channelId: string } | null | undefined,
   ): void {
-    if (!outcome?.delivered) return;
+    if (!outcome?.delivered) {
+      routing.postFailed = true;
+      return;
+    }
     routing.deliveries.push({ serverId: outcome.serverId, channelId: outcome.channelId });
   }
 
@@ -36738,17 +36762,21 @@ export class AgentFramework {
    * it is gone from the agent's store on its current branch
    * (removed, or left on a branch the agent has switched from, where a turn
    * now would find nothing of it), or once an answered request's consumed
-   * watermark covers it and the agent has spoken where the wake asks
-   * (answeredCovers). A row stored and not yet presented to the agent isn't
+   * watermark covers it and the agent has spoken, or declined with
+   * skip_reply, where the wake asks (answeredCovers). A row stored and not yet presented to the agent isn't
    * covered, so its wake stays: its turn presents the row. Any doubt keeps
-   * the wake, such as a store that can't be read.
+   * the wake, such as a store that can't be read. The rule that said it's
+   * done is added to `why`, for the scheduler's line.
    */
-  private rowDone(agent: Agent, readsRow: string, to: PublishDestination | undefined): boolean {
+  private rowDone(agent: Agent, readsRow: string, to: PublishDestination | undefined, why?: Set<string>): boolean {
     try {
       const cm = agent.getContextManager();
       const row = cm.getMessage(readsRow as MessageId);
-      if (!row) return true;
-      return this.answeredCovers(agent, cm, row, to);
+      if (!row) {
+        why?.add('rows removed from the store or left on another branch');
+        return true;
+      }
+      return this.answeredCovers(agent, cm, row, to, why);
     } catch (error) {
       console.error(`[wake] ${agent.name}: could not read whether row ${readsRow} was read, so its wake stays:`, error);
       return false;
@@ -36760,13 +36788,19 @@ export class AgentFramework {
    *  covers it, read in the agent's context (covers), and, for a wake that
    *  carries a channel and wasn't marked ambient (`to`, that channel on the
    *  wake's server), the agent has since published there having read the
-   *  row (Agent.publishedAfterReading): hearing a message isn't answering
+   *  row (Agent.publishedAfterReading), or ended a turn whose speech went
+   *  there by skip_reply having read it (Agent.declinedAfterReading): hearing
+   *  a message isn't answering
    *  it, and the wake's turn is the agent's chance to answer there. A mark
    *  that can't say (none, or one a branch switch or an undo left on another
    *  branch) says no. */
-  private answeredCovers(agent: Agent, cm: ContextManager, row: MarkedRow, to: PublishDestination | undefined): boolean {
+  private answeredCovers(agent: Agent, cm: ContextManager, row: MarkedRow, to: PublishDestination | undefined, why?: Set<string>): boolean {
     if (covers(agent.getAnsweredWatermark(), cm, row) !== 'covered') return false;
-    return to === undefined || agent.publishedAfterReading(destinationKey(to), row, cm);
+    const reason = to === undefined ? 'that asked for no reply'
+      : agent.publishedAfterReading(destinationKey(to), row, cm) ? 'that it spoke after in the channel a reply was owed in'
+      : agent.declinedAfterReading(destinationKey(to), row, cm) ? 'in the channel of a turn it then ended with skip_reply' : undefined;
+    if (reason) why?.add(`rows an answered request carried ${reason}`);
+    return reason !== undefined;
   }
 
   /**
