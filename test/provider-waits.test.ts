@@ -607,11 +607,11 @@ class WaitingMembrane extends MockMembrane {
   primary = 0;
   auxiliary: NormalizedRequest[] = [];
   auxiliaryFailure: Error | undefined;
-  constructor(private failures: number, private readonly retryAfterMs: number | undefined) { super(); }
+  constructor(private failures: number, private readonly retryAfterMs: number | undefined, private readonly errors: Error[] = []) { super(); }
   override streamYielding(request: NormalizedRequest): YieldingStream {
     this.calls.push(request);
     this.primary++;
-    if (this.primary <= this.failures) return new ErrorStream(rateLimited(this.retryAfterMs, request));
+    if (this.primary <= this.failures) return new ErrorStream(this.errors[(this.primary - 1) % this.errors.length] ?? rateLimited(this.retryAfterMs, request));
     return new MockYieldingStream([createMockResponse([{ type: 'text', text: 'zz-recovered' }])]);
   }
   override async complete(request: NormalizedRequest): Promise<NormalizedResponse> {
@@ -719,6 +719,53 @@ test('a primary 429 with retry-after holds the turn, without a failure marker, a
     } finally { await fw.stop(); log.restore(); }
   });
 });
+
+for (const [what, types, sent, ends] of [
+  ['a spent balance that only the text names', ['unknown'], 3, 'a release'],
+  ['a spent balance that only the text names', ['unknown'], 3, 'a restart'],
+  ['a revoked token', ['auth'], 3, 'an /unstick'],
+  ['a revoked token', ['auth'], 3, 'a nudge'],
+  ['failures that differ', ['unknown', 'auth'], 5, ''],
+  ['a request too long', ['context_length'], 5, ''],
+  ['a safety refusal', ['safety'], 5, ''],
+] as const) {
+  test(`five wakes at ${what}, no wait stated, send ${sent} requests${ends ? `, then one turn per growing pause, which ${ends} ends at once` : ''}`, async (t) => {
+    await withStoreDir(async (path) => {
+      const [clock, log] = [holdClock(t), silence()];
+      const membrane = new WaitingMembrane(ends ? 4 : 5, undefined, types.map((type) => new MembraneError({
+        type, message: 'zz: Payment Required', providerErrorCode: 'upstream_error', retryable: false, rawError: undefined,
+        httpStatus: type === 'auth' ? 401 : type === 'context_length' ? 400 : undefined,
+      })));
+      let { fw, internal } = await framework(path, membrane);
+      internal.providerAccelerationDefaultCooldownMs = 1_000;
+      const wake = async (n: number) => {
+        clock.advance(1);
+        fw.pushEvent({ type: 'external-message', source: 'test', content: `zz-wake-${n}`, metadata: {} });
+        await fw.runUntilIdle();
+      };
+      try {
+        for (const n of [1, 2, 3, 4, 5]) await wake(n);
+        assert.equal(membrane.primary, sent, 'requests sent for five wakes');
+        if (!ends) return;
+        clock.pass(1_000);
+        await waitFor(fw, () => internal.consecutiveInferenceFailures.get('resident') === 4, 'the one turn after the pause');
+        await wake(6);
+        assert.equal(membrane.primary, 4, 'one turn for the two wakes held, and the next wake is held');
+        assert.equal(internal.providerAccelerationCooldowns.get('resident')!.until - Date.now(), 1_999, 'twice the first pause');
+        if (ends === 'a release') assert.equal(fw.releaseProviderWait('resident').length, 1);
+        else if (ends === 'an /unstick') await internal.handleHostCommand('zz-surface', { command: 'unstick', agentName: 'resident' });
+        else if (ends === 'a nudge') fw.nudgeAgent('resident');
+        else {
+          await fw.stop();
+          ({ fw, internal } = await framework(path, membrane));
+          await wake(7);
+        }
+        await waitFor(fw, () => membrane.primary === 5, `the turn after ${ends}`);
+        for (const n of [1, 2, 3, 4, 5, 6]) assert.match(JSON.stringify(membrane.calls[4].messages), new RegExp(`zz-wake-${n}`));
+      } finally { await fw.stop(); log.restore(); }
+    });
+  });
+}
 
 test('a stated wait past the framework cap is honoured in full, until an operator releases it', async () => {
   await withStoreDir(async (path) => {
