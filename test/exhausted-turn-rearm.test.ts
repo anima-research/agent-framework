@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { AnthropicAdapter, Membrane, MembraneError } from '@animalabs/membrane';
 import { JsStore } from '@animalabs/chronicle';
 import type { NormalizedRequest, NormalizedResponse, StreamEvent, YieldingStream } from '@animalabs/membrane';
+import type { ContextInjection } from '@animalabs/context-manager';
 import type { ErrorPolicy, EventResponse, Module, ModuleContext, ProcessEvent, ProcessState, ToolCall, ToolDefinition, ToolResult } from '../src/index.js';
 import { AgentFramework } from '../src/index.js';
 import { MockMembrane, MockYieldingStream, createMockResponse } from './helpers/mock-membrane.js';
@@ -1673,7 +1674,7 @@ for (const mode of ['tool round, then a server error', 'tool calls cut off by a 
     assert.deepEqual(
       internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex),
       [0, 1],
-      'checkpoint is kept when the exhausted turn wrote rows',
+      'checkpoint is kept when the exhausted turn ran a round or cut off tool calls',
     );
     assert.equal(internal.turnCounters.get('resident'), 2);
   });
@@ -1704,4 +1705,143 @@ test('undoLastTurn after an outage of failed re-arms undoes the last real turn i
   assert.equal(undone.turnIndex, 1, 'undid the second real turn (turnIndex 1)');
   assert.ok(!windowTexts().some((s) => s.includes('zz-answer-2')), 'single undo removes the second real turn directly');
   assert.ok(windowTexts().some((s) => s.includes('zz-answer-1')), 'first real turn remains');
+});
+
+test('a silent start retried by errorPolicy drops its checkpoint on exhaustion and restores evicted entries (#1132, R1-1)', async (t) => {
+  let failOutage = false;
+  const membrane = new ScriptedMembrane(() => (failOutage ? serverError : undefined), 'event');
+  const r = await resident(t, membrane, { exhaustedTurnRearmMs: false });
+  const internal = r.fw as unknown as CheckpointInternal;
+
+  r.say('zz-first');
+  await waitFor(() => r.count('inference:completed') === 1, 'initial real turn to complete');
+  const [first] = internal.getTurnCheckpoints('resident');
+  assert.ok(first, 'premise: initial turn recorded a checkpoint');
+  internal.saveTurnCheckpoints(
+    'resident',
+    Array.from({ length: 20 }, (_, turnIndex) => ({ ...first, turnIndex })),
+  );
+  internal.turnCounters.set('resident', 20);
+
+  failOutage = true;
+  const sendsBefore = membrane.sends.length;
+  queue(r, { reason: 'zz-silent-tick', suppressProse: true });
+  await waitFor(() => r.count('inference:exhausted') === 1, 'retried silent tick to exhaust');
+  assert.equal(membrane.sends.length - sendsBefore, 3, 'premise: silent tick ran initial send plus 2 fastPolicy retries');
+
+  assert.deepEqual(
+    internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex),
+    Array.from({ length: 20 }, (_, i) => i),
+    'retried silent start drops its checkpoint and restores evicted entry',
+  );
+  assert.equal(internal.turnCounters.get('resident'), 20);
+});
+
+test('a silent start held by providerHold and then exhausted drops its checkpoint and restores evicted entries (#1132, R1-1)', async (t) => {
+  let failOutage = false;
+  let heldOnce = false;
+  const membrane = new ScriptedMembrane(() => (failOutage ? serverError : undefined), 'event');
+  const providerHold = () => (!heldOnce ? (heldOnce = true, { holdMs: 100, reason: 'zz host hold' }) : undefined);
+  const r = await resident(t, membrane, { exhaustedTurnRearmMs: false, providerHold });
+  const internal = r.fw as unknown as CheckpointInternal;
+
+  r.say('zz-first');
+  await waitFor(() => r.count('inference:completed') === 1, 'initial real turn to complete');
+  const [first] = internal.getTurnCheckpoints('resident');
+  assert.ok(first, 'premise: initial turn recorded a checkpoint');
+  internal.saveTurnCheckpoints(
+    'resident',
+    Array.from({ length: 20 }, (_, turnIndex) => ({ ...first, turnIndex })),
+  );
+  internal.turnCounters.set('resident', 20);
+
+  failOutage = true;
+  const sendsBefore = membrane.sends.length;
+  queue(r, { reason: 'zz-silent-tick', suppressProse: true });
+  await waitFor(() => r.count('inference:exhausted') === 1, 'provider-held silent tick to release and exhaust');
+  assert.equal(heldOnce, true, 'premise: providerHold held the first failure');
+  assert.ok(membrane.sends.length - sendsBefore >= 2, 'premise: released start retried after hold');
+
+  assert.deepEqual(
+    internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex),
+    Array.from({ length: 20 }, (_, i) => i),
+    'provider-held silent start drops its checkpoint and restores evicted entry',
+  );
+  assert.equal(internal.turnCounters.get('resident'), 20);
+});
+
+test('a silent start held by providerHold and merged with a prose wake drops its checkpoint if the merged start exhausts before any round (#1132, R1-1)', async (t) => {
+  let failOutage = false;
+  let heldOnce = false;
+  const membrane = new ScriptedMembrane(() => (failOutage ? serverError : undefined), 'event');
+  const providerHold = () => (!heldOnce ? (heldOnce = true, { holdMs: 100, reason: 'zz host hold' }) : undefined);
+  const r = await resident(t, membrane, { exhaustedTurnRearmMs: false, providerHold });
+  const internal = r.fw as unknown as CheckpointInternal;
+
+  r.say('zz-first');
+  await waitFor(() => r.count('inference:completed') === 1, 'initial real turn to complete');
+  const [first] = internal.getTurnCheckpoints('resident');
+  assert.ok(first, 'premise: initial turn recorded a checkpoint');
+  internal.saveTurnCheckpoints(
+    'resident',
+    Array.from({ length: 20 }, (_, turnIndex) => ({ ...first, turnIndex })),
+  );
+  internal.turnCounters.set('resident', 20);
+
+  failOutage = true;
+  queue(r, { reason: 'zz-silent-tick', suppressProse: true });
+  await waitFor(() => r.admission().providerAdmission.heldRequests > 0, 'silent tick to enter provider hold');
+  r.say('zz-wake-during-hold');
+  await waitFor(() => r.count('inference:exhausted') === 1, 'merged prose start to exhaust after hold release');
+
+  assert.deepEqual(
+    internal.getTurnCheckpoints('resident').map((cp) => cp.turnIndex),
+    Array.from({ length: 20 }, (_, i) => i),
+    'merged start drops the checkpoint recorded by the held silent start and restores evicted entry',
+  );
+  assert.equal(internal.turnCounters.get('resident'), 20);
+});
+
+test('undoLastTurn after a no-round exhausted start removes both the previous real turn and any afterUser injection written for that failed start (#1132, R1-2)', async (t) => {
+  let failing = false;
+  let inject = false;
+  class InjectingInputModule extends InputModule {
+    async gatherContext(): Promise<ContextInjection[]> {
+      return inject
+        ? [{ namespace: 'lessons', position: 'afterUser', content: [{ type: 'text', text: 'zz-injected-on-failed-start' }] }]
+        : [];
+    }
+  }
+  const membrane = new ScriptedMembrane(() => (failing ? serverError : undefined), 'event');
+  const r = await resident(t, membrane, {
+    modules: [new InjectingInputModule()],
+    exhaustedTurnRearmMs: false,
+  });
+
+  r.say('zz-real-turn');
+  await waitFor(() => r.count('inference:completed') === 1, 'real turn to complete');
+
+  failing = true;
+  inject = true;
+  r.say('zz-failed-start');
+  await waitFor(() => r.count('inference:exhausted') === 1, 'failed start to exhaust before any round');
+
+  const windowTexts = () =>
+    r.fw.getAgent('resident')!.getContextManager().getPresentedMessages()
+      .flatMap((m) => m.content)
+      .map((b) => (b as { text?: string }).text ?? '');
+  assert.ok(windowTexts().some((s) => s.includes('zz-answer-1')), 'premise: previous real turn reply is in the window');
+  assert.ok(
+    windowTexts().some((s) => s.includes('zz-injected-on-failed-start')),
+    'premise: afterUser injection from the failed start was stored in the window',
+  );
+
+  const undone = r.fw.undoLastTurn('resident');
+  assert.equal(undone.undone, true);
+  assert.equal(undone.turnIndex, 0, 'undoes the previous real turn directly');
+  assert.ok(!windowTexts().some((s) => s.includes('zz-answer-1')), 'previous real turn reply is removed');
+  assert.ok(
+    !windowTexts().some((s) => s.includes('zz-injected-on-failed-start')),
+    'stored afterUser injection written for the dropped failed start goes with the previous turn undo',
+  );
 });

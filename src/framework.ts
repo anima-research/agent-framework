@@ -1785,8 +1785,9 @@ interface TurnRouting {
   inputsPin?: { agent: Agent; id: string };
   /**
    * The turn checkpoint recorded when this logical turn's first start began
-   * (`recordTurnCheckpoint`), kept so an exhausted end that wrote no rows
-   * (`!gotPartway(routing)`) can drop it and restore any evicted entry.
+   * (`recordTurnCheckpoint`), kept so an exhausted end that ran no round and
+   * cut off no tool calls (`!gotPartway(routing)`) can drop it and restore any
+   * evicted entry.
    */
   checkpoint?: RecordedTurnCheckpoint;
 }
@@ -7996,6 +7997,8 @@ export class AgentFramework {
     if (checkpoint !== undefined) {
       try {
         this.dropTurnCheckpoint(agent.name, checkpoint);
+        // Clear before release so a released start reusing this routing cannot
+        // hold a stale handle whose turnIndex the rollback freed for reuse.
         if (routing.checkpoint === checkpoint) routing.checkpoint = undefined;
       } catch (error) {
         console.error(`[budget-hold] agent=${agent.name}: its refused start's checkpoint could not be dropped, so the refusal takes the error policy's path:`, error);
@@ -29338,13 +29341,22 @@ export class AgentFramework {
       if (continued?.triggerRows !== undefined) routing.triggerRows = continued.triggerRows;
       if (continued?.xmlPathSeen) routing.xmlPathSeen = true;
       if (continued?.skipReplyFailedCall) routing.skipReplyFailedCall = true;
+      if (continued?.silent && continued.checkpoint && !gotPartway(continued)) {
+        routing.checkpoint = continued.checkpoint;
+        continued.checkpoint = undefined;
+      }
       opensTurn = true;
     } else {
       const open = this.openLogical.get(agent.name);
       if (open) {
         routing = open;
       } else {
+        const continued = trigger && continuesTurn(trigger) ? this.turnRouting.get(agent.name) : undefined;
         routing = freshTurnRouting();
+        if (continued?.silent && continued.checkpoint && !gotPartway(continued)) {
+          routing.checkpoint = continued.checkpoint;
+          continued.checkpoint = undefined;
+        }
         this.openLogical.set(agent.name, routing);
         opensTurn = true;
       }
