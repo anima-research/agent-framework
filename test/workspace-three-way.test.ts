@@ -8418,8 +8418,8 @@ describe('the mount root', () => {
     m = await recordedAs(env, m, recorded);
     await call(m, 'write', { path: 'work/c.txt', content: 'C, a draft' });
 
-    assert.equal(ROOT_REPLACED, 'the mount root is not the directory disk last agreed with (an unmounted drive, a directory moved aside, or a replaced one); whoever runs this host can say which: a drive they can reconnect, a directory moved aside they can put back, and a replaced directory a sync of the mount with acceptRoot takes as it is now');
-    assert.equal(ROOT_ON_ANOTHER_DEVICE, 'the mount root has the inode disk last agreed with, but another device number: a reboot can renumber a volume, and another volume mounted at the same place can have a root with the same inode; whoever runs this host can say which, and if it is the same directory, a sync of the mount with acceptRoot takes it as it is now; if not, they can mount the right volume');
+    assert.equal(ROOT_REPLACED, 'the mount root is not the directory disk last agreed with (an unmounted drive, a directory moved aside, or a replaced one); ask whoever runs this host which it is: a drive they can reconnect, a directory moved aside they can put back, and if the directory was replaced, you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true');
+    assert.equal(ROOT_ON_ANOTHER_DEVICE, 'the mount root has the inode disk last agreed with, but another device number: a reboot can renumber a volume, and another volume mounted at the same place can have a root with the same inode; ask whoever runs this host which it is: if it is the same directory, you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true; if not, they can mount the right volume');
     const one = (await call(m, 'status', { mount: 'work' })).work;
     assert.deepEqual(one.root, shown({ recorded, now, unavailable: ROOT_ON_ANOTHER_DEVICE }));
     assert.equal(one.canMaterialize, false, 'canMaterialize says what materialize will do');
