@@ -378,7 +378,7 @@ export class DiskAgreement {
   }
 
   /**
-   * Take the root as it is now, at the operator's word: record its identity
+   * Take the root as it is now, as a sync's acceptRoot asks: record its identity
    * and forget every path's evidence, which described another directory.
    */
   acceptRoot(mount: string, identity: RootIdentity): void {

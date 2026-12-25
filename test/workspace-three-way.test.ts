@@ -8180,6 +8180,48 @@ describe('the mount root', () => {
     assert.equal(env.readDisk('sub/b.txt'), 'B');
   });
 
+  for (const autoMaterialize of [false, true]) {
+    test(`acceptRoot on another directory's files overwrites nothing, ls shows it, and the right directory agrees again once back${autoMaterialize ? ', with autoMaterialize' : ''}`, async (t) => {
+      const env = new Env(t);
+      const m = await env.open({ autoMaterialize });
+      await seedSynced(env, m, 'same.txt', 'same');
+      await seedSynced(env, m, 'differs.txt', 'ours');
+      await seedSynced(env, m, 'lacking.txt', 'ours');
+      const right = `${env.dir}-right`;
+      renameSync(env.dir, right);
+      mkdirSync(env.dir);
+      env.writeDisk('same.txt', 'same');
+      env.writeDisk('differs.txt', 'theirs');
+      env.writeDisk('drafted.txt', 'theirs');
+      env.writeDisk('extra.txt', 'theirs');
+      const drafted = await m.handleToolCall({ id: 't', name: 'write', input: { path: 'work/drafted.txt', content: 'a draft' } });
+      assert.equal(drafted.success, !autoMaterialize, 'stored in the workspace; its push to disk, where there is one, is refused');
+
+      const accepted = await call(m, 'sync', { mount: 'work', acceptRoot: true });
+      assert.deepEqual(accepted.rootsAccepted, ['work']);
+      const untouched = (when: string): void => {
+        for (const f of ['differs.txt', 'drafted.txt', 'extra.txt']) assert.equal(env.readDisk(f), 'theirs', `${when}: ${f} on disk is as it was`);
+        assert.equal(existsSync(env.disk('lacking.txt')), false, `${when}: lacking.txt wasn't written there`);
+        assert.equal(storedOf(env, 'differs.txt'), 'ours', `${when}: the workspace keeps differs.txt`);
+        assert.equal(storedOf(env, 'lacking.txt'), 'ours', `${when}: and lacking.txt`);
+        assert.equal(storedOf(env, 'drafted.txt'), 'a draft', `${when}: and the draft`);
+      };
+      untouched('after the sync');
+      assert.equal(await stateOf(m, 'differs.txt'), 'conflict');
+      assert.equal(await stateOf(m, 'drafted.txt'), 'conflict');
+      assert.equal(await stateOf(m, 'lacking.txt'), 'disk-missing-provenance-unknown');
+      await call(m, 'materialize', {});
+      untouched('after a materialize of the mount');
+
+      // The right directory comes back, and is accepted in its turn.
+      renameSync(env.dir, `${env.dir}-wrong`);
+      renameSync(right, env.dir);
+      assert.deepEqual((await call(m, 'sync', { mount: 'work', acceptRoot: true })).rootsAccepted, ['work']);
+      for (const f of ['same.txt', 'differs.txt', 'lacking.txt']) assert.equal(await stateOf(m, f), 'synced', `${f} agrees again`);
+      assert.equal(await contentOf(m, 'drafted.txt'), 'a draft', 'the draft is kept');
+    });
+  }
+
   /** The root's identity with a birth time that can be read, after chmods that move its ctime where it can't yet, or a skip where none with a fraction of a second can be. */
   function rootWithBirthTime(t: TestContext, env: Env): { dev: string; ino: string; born: string } | null {
     let now = identityOf(env.dir);
@@ -8418,8 +8460,8 @@ describe('the mount root', () => {
     m = await recordedAs(env, m, recorded);
     await call(m, 'write', { path: 'work/c.txt', content: 'C, a draft' });
 
-    assert.equal(ROOT_REPLACED, 'the mount root is not the directory disk last agreed with (an unmounted drive, a directory moved aside, or a replaced one); ask whoever runs this host which it is: a drive they can reconnect, a directory moved aside they can put back, and if the directory was replaced, you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true');
-    assert.equal(ROOT_ON_ANOTHER_DEVICE, 'the mount root has the inode disk last agreed with, but another device number: a reboot can renumber a volume, and another volume mounted at the same place can have a root with the same inode; ask whoever runs this host which it is: if it is the same directory, you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true; if not, they can mount the right volume');
+    assert.equal(ROOT_REPLACED, 'the mount root is not the directory disk last agreed with (an unmounted drive, a directory moved aside, or a replaced one); if you know the directory was replaced, you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true; if you don\'t know why it changed, whoever runs this host can say, and can reconnect a drive or put back a directory moved aside');
+    assert.equal(ROOT_ON_ANOTHER_DEVICE, 'the mount root has the inode disk last agreed with, but another device number, as when a reboot renumbers a volume; you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true, which overwrites nothing in the workspace or on disk; if ls then shows many conflicts or files missing from disk, it may be another volume mounted at the same place, so check with whoever runs this host before you materialize');
     const one = (await call(m, 'status', { mount: 'work' })).work;
     assert.deepEqual(one.root, shown({ recorded, now, unavailable: ROOT_ON_ANOTHER_DEVICE }));
     assert.equal(one.canMaterialize, false, 'canMaterialize says what materialize will do');
