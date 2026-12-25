@@ -166,13 +166,12 @@ export const NOT_A_DIRECTORY = 'a parent path is not a directory';
 export const ROOT_UNAVAILABLE = 'the mount root is unavailable';
 export const ROOT_REPLACED =
   'the mount root is not the directory disk last agreed with (an unmounted drive, a directory moved aside, or a replaced one); ' +
-  'whoever runs this host can say which: a drive they can reconnect, a directory moved aside they can put back, ' +
-  'and a replaced directory a sync of the mount with acceptRoot takes as it is now';
+  'if you know the directory was replaced, you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true; ' +
+  'if you don\'t know why it changed, whoever runs this host can say, and can reconnect a drive or put back a directory moved aside';
 export const ROOT_ON_ANOTHER_DEVICE =
-  'the mount root has the inode disk last agreed with, but another device number: a reboot can renumber a volume, ' +
-  'and another volume mounted at the same place can have a root with the same inode; whoever runs this host can ' +
-  'say which, and if it is the same directory, a sync of the mount with acceptRoot takes it as it is now; if not, ' +
-  'they can mount the right volume';
+  'the mount root has the inode disk last agreed with, but another device number, as when a reboot renumbers a volume; ' +
+  'you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true, which overwrites nothing in the workspace or on disk; ' +
+  'if ls then shows many conflicts or files missing from disk, it may be another volume mounted at the same place, so check with whoever runs this host before you materialize';
 export const CHANGED = 'it changed while it was observed';
 export const CHANGED_WALK = 'the directory changed while the walk ran';
 export const FILE_CHANGED = 'the file changed while it was read';
