@@ -261,6 +261,32 @@ describe("a module's edits and removals while the store is held", () => {
     assert.deepEqual(texts(), ['m1', 'm2', 'm3', 'm4', 'm5']);
   });
 
+  it("a module's query with limit and reverse pages the matches newest first and counts them all", async () => {
+    const shown = (q: { messages: { content: ContentBlock[] }[] }) => q.messages.map((m) => (m.content[0] as { text: string }).text);
+    const oldest = ctx().queryMessages({ limit: 2 });
+    assert.deepEqual([shown(oldest), oldest.totalCount], [['m1', 'm2'], 5]);
+    const newest = ctx().queryMessages({ limit: 2, reverse: true });
+    assert.deepEqual([shown(newest), newest.totalCount], [['m5', 'm4'], 5]);
+    assert.deepEqual(shown(ctx().queryMessages({ reverse: true })), ['m5', 'm4', 'm3', 'm2', 'm1']);
+    assert.deepEqual(shown(ctx().queryMessages({ limit: 0 })), []);
+  });
+
+  it("a kept removal takes no place in a limited page: limit and reverse apply after it, and the count leaves it out", async () => {
+    const shown = (q: { messages: { content: ContentBlock[] }[] }) => q.messages.map((m) => (m.content[0] as { text: string }).text);
+    const { inHold, open, move } = gatedSwitch();
+    await inHold;
+    ctx().removeMessage(ids[4]!);
+    const newest = ctx().queryMessages({ limit: 1, reverse: true });
+    assert.deepEqual([shown(newest), newest.totalCount], [['m4'], 4], "the newest match's removal leaves the next newest on the page");
+    ctx().removeMessage(ids[0]!);
+    const oldest = ctx().queryMessages({ limit: 1 });
+    assert.deepEqual([shown(oldest), oldest.totalCount], [['m2'], 3], "the oldest match's removal is out of the count too");
+    assert.deepEqual(shown(ctx().queryMessages({ limit: 2, reverse: true })), ['m4', 'm3']);
+    open();
+    await move;
+    assert.deepEqual(texts(), ['m2', 'm3', 'm4']);
+  });
+
   it("a module's read of a kept edit gives a copy, so a change of what it read doesn't reach the row", async () => {
     const { inHold, open, rollback } = gatedRollback();
     await inHold;
