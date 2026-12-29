@@ -1,0 +1,1 @@
+- Copying history with `deriveAgent({ mode: 'copy' })` no longer advances the parent's rendering state before its next request.

@@ -622,6 +622,20 @@ describe('Dendrite deriveAgent', () => {
     assert.equal(request.assistantParticipant, 'fork-copy');
   });
 
+  it('copy inheritance leaves the parent without a live render until it actually compiles', async () => {
+    const parent = framework.getAgent('mira')!.getContextManager();
+    const id = parent.addMessage('user', [{ type: 'text', text: 'Before the first turn' }]);
+    parent.presentRows([id]);
+    assert.equal(parent.getRenderStats(), null);
+
+    const fork = await framework.deriveAgent({ name: 'copy', from: 'mira', mode: 'copy' });
+    assert.ok(fork.contextManager.getAllMessages().some(m => textOf(m).includes('Before the first turn')));
+    assert.equal(parent.getRenderStats(), null, 'copying is not a request from the parent');
+
+    await parent.compile();
+    assert.notEqual(parent.getRenderStats(), null);
+  });
+
   it('refuses shared inheritance plainly when the context manager cannot derive', async () => {
     const parentCm = framework.getAgent('mira')!.getContextManager();
     Object.defineProperty(parentCm, 'derive', { value: undefined, configurable: true });
