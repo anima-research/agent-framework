@@ -246,9 +246,9 @@ export class ToolInputStreams {
   /**
    * @param resolve where a tool's input may stream for this agent, by the
    *   name the model calls it by; null when it doesn't stream. Asked at
-   *   each fragment of a call: what let a stream begin (the agent's
-   *   permission, the server's grant, its session) can be withdrawn while
-   *   the call is still being written.
+   *   each fragment until the argument is complete: what let a stream begin
+   *   (the agent's permission, the server's grant, its session) can be
+   *   withdrawn while the text is still being written.
    */
   constructor(private readonly resolve: (agentName: string, toolName: string) => ToolInputRoute | null) {}
 
@@ -265,6 +265,8 @@ export class ToolInputStreams {
       const route = allowed ? this.resolve(agentName, toolName) : null;
       stream = { scope, route, epoch: route?.target.transportEpoch ?? 0, text: route ? new ArgumentTextStream(route.argument) : null, sent: 0, complete: false };
       this.open.set(key, stream);
+    } else if (stream.complete) {
+      return; // the argument has all gone: there is nothing left to withdraw, and the call ends the stream
     } else if (stream.route) {
       const was = stream.route;
       const now = this.resolve(agentName, toolName);
@@ -276,7 +278,7 @@ export class ToolInputStreams {
         stream.route = null;
       }
     }
-    if (!stream.route || !stream.text || stream.complete) return;
+    if (!stream.route || !stream.text) return;
     const delta = stream.text.feed(fragment);
     // The argument's end is told on its own when its closing quote comes
     // after its last text, but only for a stream that has begun: an empty

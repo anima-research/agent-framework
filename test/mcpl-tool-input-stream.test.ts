@@ -200,6 +200,15 @@ describe('ToolInputStreams', () => {
     assert.equal(body.sent.length, 2, 'aborted once');
   });
 
+  test('a route withdrawn once the argument is complete changes nothing: the call still ends its stream', () => {
+    const { streams, body, routes } = harness();
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', '{"text": "All of it.", "to": ');
+    routes['body--say'] = null;
+    streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', '["Ann"]}');
+    assert.equal(body.sent.length, 1, 'no abort: the server would take the call for a new one, and act twice');
+    assert.equal(streams.claim('alpha', 'toolu_1', body), true);
+  });
+
   test('a stream routed to another connection mid-call is aborted where it began and not continued', () => {
     const { streams, body, other, routes } = harness();
     streams.fragment('alpha', 'inf1', 'toolu_1', 'body--say', '{"text": "Hello ');

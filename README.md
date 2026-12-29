@@ -663,9 +663,10 @@ retried, the response ended without the call, or the host didn't run it.
 
 Chunks go out only for a tool the agent may call, on a serving connection
 whose grant has the path, and never for a dynamic tool called directly.
-That is rechecked at each fragment: when it stops holding while a call is
-being written, the stream is aborted and the call, if it is still sent, is
-an ordinary one. `disabledCapabilities: ['toolInput.streaming']` turns it
+That is rechecked at each fragment: when it stops holding while the argument
+is being written, the stream is aborted and the call, if it is still sent, is
+an ordinary one. Once the argument is complete the call ends the stream as
+usual. `disabledCapabilities: ['toolInput.streaming']` turns it
 off for a server. The tool is sent to the provider with membrane's
 `eagerInputStreaming` (Anthropic's `eager_input_streaming`), and a turn asks
 membrane for argument fragments only when it offers such a tool. Native tool
