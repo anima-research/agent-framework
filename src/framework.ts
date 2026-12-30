@@ -699,13 +699,14 @@ function inboundOnlySpeechNote(serverId: string, channel = 'this channel'): stri
  * rule by which the turn's `>>>` envelopes outrank it. The rule, not the
  * destination: a round's words are routed after its calls are dispatched, and
  * a post still out can fail, so the router's state when a notice is written
- * may not be the one the next words meet.
+ * may not be the one the next words meet. Whether text beside a think or
+ * skip_reply call is routed is the agent's same-round policies' to say.
  */
 function hybridSpeechNote(byDefault: string, inboundOnly?: string): string {
   return `${byDefault} ${inboundOnly ? `${inboundOnly} ` : ''}` +
     'The last `>>>` the router acted on this turn decides instead (`>>>skip_reply` or a failed one holds speech back), ' +
-    'until it acts on another or the turn ends. A `>>>` in text that a think or skip_reply call keeps private ' +
-    "doesn't count. To choose the channel, write a new `>>>destination` or use a send tool.";
+    'until it acts on another or the turn ends. One written beside a think or skip_reply call might not count. ' +
+    'To choose the channel, write a new `>>>destination` or use a send tool.';
 }
 
 /**
@@ -27033,7 +27034,7 @@ export class AgentFramework {
       : pin
         ? hybridSpeechNote(`Your default channel for plain speech is still ${this.channelShown(pin)}.`,
           inboundOnlyServer ? inboundOnlySpeechNote(inboundOnlyServer, this.channelShown(pin)) : undefined)
-        : hybridSpeechNote("You have no default channel for plain speech this turn, so it isn't posted.");
+        : hybridSpeechNote("You have no default channel for plain speech this turn, so by default it isn't posted.");
     const content: ContentBlock[] = [{
       type: 'text',
       text:
