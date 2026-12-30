@@ -51,6 +51,9 @@ export interface McplPushEvent {
   targetAgents?: string[];
   /** RFC-006: set when the coalescer delivers; rides the wake it queues. */
   coalescingSubject?: string;
+  /** RFC-006 §6: a retraction's deletion notice, whose wake no later
+   *  occurrence of the subject withdraws (the framework's withdrawableBy). */
+  deletionNotice?: true;
   /** RFC-006 assembly: materialized for this agent's turn while its
    *  assembly runs, which presents it before the turn's compile. */
   assemblingFor?: string;

@@ -1187,6 +1187,8 @@ interface CoalescedChannelEvent {
   triggerInference?: boolean;
   targetAgents?: string[];
   coalescingSubject?: string;
+  /** RFC-006 §6: a retraction's deletion notice (withdrawableBy). */
+  deletionNotice?: true;
   /** Occurrence id (RFC-006 §3.1); channel messages carry it only when coalesced. */
   eventId?: string;
   /** RFC-006 assembly: materialized for this agent's turn while its
@@ -1206,6 +1208,12 @@ interface CoalescedChannelEvent {
   /** Framework-owned source envelope, frozen at a coalesced occurrence's
    *  acceptance so its later delivery cannot restamp it (inbound-source.ts). */
   inboundSource?: InboundSource;
+}
+/** The subject a delivered occurrence's wake can be withdrawn by (RFC-006
+ *  §4.2). None for a deletion notice: it doesn't occupy its subject (§6), so
+ *  what comes after it leaves it in context, and its wake with it. */
+function withdrawableBy(event: { coalescingSubject?: string; deletionNotice?: true }): { coalescingSubject?: string } {
+  return event.coalescingSubject && !event.deletionNotice ? { coalescingSubject: event.coalescingSubject } : {};
 }
 type CoalescedDelivery =
   | { lane: 'channel'; event: CoalescedChannelEvent }
@@ -21210,6 +21218,7 @@ export class AgentFramework {
     targetAgents?: string[];
     /** RFC-006: set when the coalescer delivers; rides the wake it queues. */
     coalescingSubject?: string;
+    deletionNotice?: true;
     /** The occurrence's suppression, when its wake decided it (CoalescedOccurrence.suppressionDecision). */
     suppressionDecision?: string | null;
     eventId?: string;
@@ -21379,7 +21388,7 @@ export class AgentFramework {
             // As a resident's: an ambient message asks no answer in its channel (rowDone).
             ...ambientMark(event.tags),
             ...systemNoticeMark(event.tags),
-            ...(event.coalescingSubject ? { coalescingSubject: event.coalescingSubject } : {}),
+            ...withdrawableBy(event),
             // Stored for the fork, so its wake reads the row, as a resident's does.
             ...this.readsRowFor(placement, target.name),
             ...this.answersOn(event, source),
@@ -21468,7 +21477,7 @@ export class AgentFramework {
           // A notice (chat:system) picks no channel for the turn.
           ...systemNoticeMark(event.tags),
           ...markerMark(event.tags, event.firstView === true),
-          ...(event.coalescingSubject ? { coalescingSubject: event.coalescingSubject } : {}),
+          ...withdrawableBy(event),
           ...this.readsRowFor(placement, agentName),
           ...this.answersOn(event, source),
         });
@@ -21494,6 +21503,7 @@ export class AgentFramework {
       tags?: string[];
       triggerInference?: boolean;
       coalescingSubject?: string;
+      deletionNotice?: true;
       mayBeStored?: true;
       eventIdAsMessageId?: true;
     },
@@ -21595,7 +21605,7 @@ export class AgentFramework {
         // As a resident's: an ambient message asks no answer in its channel (rowDone).
         ...ambientMark(event.tags),
         ...systemNoticeMark(event.tags),
-        ...(event.coalescingSubject ? { coalescingSubject: event.coalescingSubject } : {}),
+        ...withdrawableBy(event),
         ...this.readsRowFor(placement, agent.name),
         ...this.answersOn(event, readInboundSource(messageMetadata)),
       });
@@ -22875,6 +22885,7 @@ export class AgentFramework {
     const coalescingSubject = coalescingSubjectKey(occ.serverId, occ.binding, occ.scope, occ.key);
     const narrowing = occ.deliverTo ? { deliverTo: occ.deliverTo } : {};
     const firstViewMark = occ.firstView ? { firstView: true } : {};
+    const noticeMark = occ.retract ? { deletionNotice: true as const } : {};
     const mayBeStored = options?.mayBeStored ? { mayBeStored: true as const } : {};
     // The occurrence's suppression, when its wake decided it; its row reads
     // that, and a row that decides keeps its answer for the occurrence's later wakes.
@@ -22892,7 +22903,7 @@ export class AgentFramework {
         ? { inboundSource: materialized && source.kind !== 'surface' ? { ...source, materialized: true } : source }
         : {};
     if (occ.event.lane === 'channel') {
-      const event = { ...occ.event.event, coalescingSubject, ...narrowing, ...firstViewMark, ...mayBeStored, ...decided, ...(assemblingFor ? { assemblingFor } : {}) };
+      const event = { ...occ.event.event, coalescingSubject, ...noticeMark, ...narrowing, ...firstViewMark, ...mayBeStored, ...decided, ...(assemblingFor ? { assemblingFor } : {}) };
       const placement = await this.handleMcplChannelIncoming(event);
       keepDecision(event);
       await this.dispatchAfterDelivery(event as unknown as ProcessEvent, occ);
@@ -22922,6 +22933,7 @@ export class AgentFramework {
         triggerInference: assemblingFor ? false : push.triggerInference,
         targetAgents: push.targetAgents,
         coalescingSubject,
+        ...noticeMark,
         eventId: occ.eventId,
         ...narrowing,
         ...firstViewMark,
@@ -22941,6 +22953,7 @@ export class AgentFramework {
       timestamp: occ.timestamp,
       ...(materialized ? { content: convertBlocks(materialized, 'attachment on push event', occ.serverId) } : {}),
       coalescingSubject,
+      ...noticeMark,
       // §5.2: the materialized occurrence is consumed by the request being
       // assembled; the wake that started it is not repeated.
       ...(assemblingFor ? { assemblingFor, triggerInference: false } : {}),
@@ -23491,7 +23504,7 @@ export class AgentFramework {
             // every retained thinking block (context-manager #155).
             silentHeartbeat: { eventId: event.eventId, serverId: event.serverId },
           } : {}),
-          ...(event.coalescingSubject ? { coalescingSubject: event.coalescingSubject } : {}),
+          ...withdrawableBy(event),
           ...this.readsRowFor(placement, agentName),
           ...(triggerChannel ? answer : {}),
         });
