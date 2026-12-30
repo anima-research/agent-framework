@@ -36,11 +36,10 @@ retry's, a budget restart's or the compile a provider-capacity hold defers
 the turn to. They govern publication, and with it the outgoing stream, which
 carries only what delivery publishes, where delivery publishes it.
 
-Only a `>>>` the router acts on counts. Text beside a `think` call under
-`sameRoundThinkTextPolicy: 'private'` isn't read for one, nor is text beside a
-`skip_reply` call unless `sameRoundSkipReplyTextPolicy` is `'ask'`. A `>>>`
-there sets neither a destination nor a hold, and leaves an earlier one
-standing.
+Only a `>>>` the router acts on counts. One beside a `think` call under
+`sameRoundThinkTextPolicy: 'private'` doesn't, nor does one beside a
+`skip_reply` call unless `sameRoundSkipReplyTextPolicy` is `'ask'`: it sets
+neither a destination nor a hold, and leaves an earlier one standing.
 
 A destination or hold outranks the turn's locus, even one that moves later in
 the turn, as with the agent's own `channel_open`. So in hybrid mode the
