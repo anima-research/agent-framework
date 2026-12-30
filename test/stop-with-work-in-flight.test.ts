@@ -307,7 +307,7 @@ describe('stop() with work still in flight', () => {
     const line = await droppedLine();
 
     assert.deepEqual(rejections, []);
-    assert.deepEqual(failed, [], 'the registry answers a module throw with an error result');
+    assert.deepEqual(failed, ['slow--work'], 'the failure is traced once, though its result is dropped');
     assert.match(line, /the tool failed: /, line);
   });
 

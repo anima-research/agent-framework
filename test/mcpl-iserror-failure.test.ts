@@ -3,7 +3,7 @@
  * call takes: an in-process caller (`executeToolCall`,
  * `ModuleContext.callTool`, and the admin puppet, which calls through them)
  * gets the failure the model's call reads, and the traces of the model's call
- * and of a channel tool name it as `tool:failed`. A success is unchanged on
+ * and of a channel tool or `drafts` name it as `tool:failed`. A success is unchanged on
  * each path.
  */
 import { test } from 'node:test';
@@ -159,4 +159,12 @@ test('a channel tool\'s error result is traced as tool:failed with its error, an
   const listed = await viaModel('ch-list', 'channel_list', {});
   assert.equal(listed.success, true);
   assert.deepEqual(terminal('ch-list'), [{ type: 'tool:completed', module: 'channels' }]);
+});
+
+test('a refused drafts call is traced as tool:failed with its error, and one that works as tool:completed', { timeout: 20_000 }, async (t) => {
+  const { viaModel, terminal } = await setup(t);
+  await viaModel('dr-burn', 'drafts', { action: 'burn' });
+  assert.deepEqual(terminal('dr-burn'), [{ type: 'tool:failed', module: 'framework', error: 'action must be one of "list", "read", "resend" or "dismiss".' }]);
+  await viaModel('dr-list', 'drafts', { action: 'list' });
+  assert.deepEqual(terminal('dr-list'), [{ type: 'tool:completed', module: 'framework' }]);
 });
