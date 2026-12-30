@@ -5247,8 +5247,9 @@ export class AgentFramework {
   private featureSetManager: FeatureSetManager | null = null;
   /** McplServerConnection.lostAuthority of each configured server that dropped
    *  with no reconnect to come, since the registry no longer has it. Gone once
-   *  an operator disconnects, restarts or connects the server. */
-  private lostMcplAuthority = new Map<string, McplLostAuthority>();
+   *  an operator disconnects, restarts or connects the server. Made on first
+   *  use. */
+  private lostMcplAuthority: Map<string, McplLostAuthority> | undefined;
   private hookOrchestrator: HookOrchestrator | null = null;
   /** MCPL RFC-007: `tools/lifecycle` to observing servers. Created with the
    *  MCPL subsystem; inert (no tracking) while no connection holds
@@ -9771,7 +9772,7 @@ export class AgentFramework {
    *  in the reference registry, where a reference's stub reads it. */
   private setMcplServerConfig(config: McplServerConfig): void {
     this.mcplServerConfigs.set(config.id, config);
-    this.lostMcplAuthority.delete(config.id);
+    this.lostMcplAuthority?.delete(config.id);
     referenceRegistry.setServerAddress(config.id, serverAddressOf(config), this);
     // The gate's rule-order notes read which sources are servers.
     this.eventGate?.sourcesChanged();
@@ -22822,7 +22823,7 @@ export class AgentFramework {
     // A disconnect revokes nothing (§3.2): until the server's next policy
     // exchange ends, its work is judged by what it had when it dropped, and a
     // batch delivers its fallback (§5.3). Its channels stay registered.
-    const lost = server ? server.lostAuthority : this.lostMcplAuthority.get(occ.serverId);
+    const lost = server ? server.lostAuthority : this.lostMcplAuthority?.get(occ.serverId);
     const grant = live ? server.grant : lost?.grant;
     if (!grant) return false;
     // §3.2: work admitted under another binding (the id since reassigned to a
@@ -40417,7 +40418,7 @@ export class AgentFramework {
       // Channel entries go first: removing them cancels the server's queued
       // lifecycle work, which must not run against the closing connection.
       this.channelRegistry?.removeServer(id);
-      this.lostMcplAuthority.delete(id);
+      this.lostMcplAuthority?.delete(id);
       // Close what the id has now, so a connect in flight ends rather than
       // being waited out: a modern connect is ended by its close, a legacy
       // one still in its handshake (or a WebSocket dial waiting for its
@@ -41478,7 +41479,7 @@ export class AgentFramework {
       this.channelRegistry?.transportClosed(connection.id);
       const lost = connection.lostAuthority;
       if (lost) lost.featureSets ??= new Set(this.featureSetManager?.getEnabledFeatureSets(connection.id));
-      if (lost && !connection.willReconnect) this.lostMcplAuthority.set(connection.id, lost);
+      if (lost && !connection.willReconnect) (this.lostMcplAuthority ??= new Map()).set(connection.id, lost);
       this.featureSetManager?.removeServer(connection.id);
       // RFC-008: a closed provider's class hints are stale — on reconnect it
       // may class its tools differently. Until the next tools/list its tools
