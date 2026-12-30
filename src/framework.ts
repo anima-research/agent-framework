@@ -4824,6 +4824,8 @@ export class AgentFramework {
   private lastInferenceAt = new Map<string, { startedAt?: number; endedAt?: number; failedAt?: number; lastError?: string }>();
   private failedLastTurnAt = new WeakMap<Agent, number>();
   private processLoggingPersist: boolean;
+  /** Per log that can't be written now, the entries left out so far (writeLogEntry). */
+  private logOutages?: Map<string, number>;
   private activeStreams: Map<string, Promise<void>> = new Map();
   /** Told once per inbound acceptance (mcpl/inbound-source.ts). An internal
    *  seam, unset here: the receipt work (shelf-354) assigns it inside the
@@ -34983,8 +34985,41 @@ export class AgentFramework {
   /** Writes one inference-log entry. A stream's entries go through its
    *  driveStream's `logStream`, which gives the stream's usage to one entry
    *  only; an end that calls this directly for a stream writes a second
-   *  entry for it, and its usage can be counted twice in the log. */
+   *  entry for it, and its usage can be counted twice in the log. An entry
+   *  that can't be written is left out (writeLogEntry). */
   private logInference(entry: InferenceLogEntry): void {
+    this.writeLogEntry(INFERENCE_LOG_ID, () => this.storeInferenceLogEntry(entry));
+  }
+
+  /**
+   * Run one write to the inference or process log. These logs are there to
+   * look at afterwards, so an entry that can't be written never fails the
+   * turn or the event it describes: it is left out, and that is said once per
+   * outage of its log, then once more, with the count, at the first write
+   * that works. Only for these logs: a refused write of the turn itself (its
+   * messages, its tool results) is a loss its caller must hear of.
+   */
+  private writeLogEntry(logId: string, write: () => void): void {
+    // Tolerate partially-constructed frameworks (tests build them with
+    // Object.create).
+    const outages = (this.logOutages ??= new Map<string, number>());
+    const missed = outages.get(logId) ?? 0;
+    try {
+      write();
+    } catch (error) {
+      outages.set(logId, missed + 1);
+      if (missed === 0) {
+        console.error(`[store-log] an entry of ${logId} could not be written and is left out; work goes on, and further ` +
+          `entries it loses aren't reported until one is written: ${describeFailureWithFrames(error)}`);
+      }
+      return;
+    }
+    if (missed === 0) return;
+    outages.delete(logId);
+    console.error(`[store-log] ${logId} is written again; entries left out since it failed: ${missed}`);
+  }
+
+  private storeInferenceLogEntry(entry: InferenceLogEntry): void {
     // Store large request/response as blobs
     const entryToStore = { ...entry };
     // The failure text is stored inline in every record; the request that
@@ -35027,7 +35062,13 @@ export class AgentFramework {
     this.store.appendToStateJson(INFERENCE_LOG_ID, entryToStore);
   }
 
+  /** Writes one process-log entry; one that can't be written is left out
+   *  (writeLogEntry). */
   private logProcessEvent(event: ProcessEvent, responses: ModuleProcessResponse[]): void {
+    this.writeLogEntry(PROCESS_LOG_ID, () => this.storeProcessLogEntry(event, responses));
+  }
+
+  private storeProcessLogEntry(event: ProcessEvent, responses: ModuleProcessResponse[]): void {
     const entry: ProcessLogEntry = {
       timestamp: Date.now(),
       processEvent: this.sanitizeProcessLogValue(event) as ProcessEvent,
@@ -35044,7 +35085,7 @@ export class AgentFramework {
       entryToStore.responses = { blobId };
     }
 
-    // Append one record per event — same rationale as logInference.
+    // Append one record per event — same rationale as storeInferenceLogEntry.
     this.store.appendToStateJson(PROCESS_LOG_ID, entryToStore);
   }
 
