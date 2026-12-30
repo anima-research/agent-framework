@@ -986,7 +986,9 @@ for (const [what, manifest] of [
 }
 
 // The other order: what the next transport's declaration takes away is gone
-// once the host has worked out its policy, answered or not (§6.7).
+// once the host has worked out its policy, answered or not (§6.7). So is a
+// feature set that now uses what the server didn't have. Neither is back
+// before a policy is accepted, whatever a later transport declares.
 const channels = { incoming: true, register: true, lifecycle: true, publish: true };
 const declared = { version: '0.5', pushEvents: true, channels, featureSets: { doc: { description: 'doc', uses: ['pushEvents'] } } };
 /** Answer the next handshakes with this declaration, and return the policies the host sends. */
@@ -1007,7 +1009,7 @@ for (const [what, mcpl, policy, options] of [
   ['with the feature set using a capability its configuration denies', { ...declared, featureSets: publishing }, { disabled: ['doc'], without: 'channels.publish' }, { server: { disabledCapabilities: ['channels.publish'] } }],
   ['with the feature set using a capability it adds', { ...declared, featureSets: publishing }, { enabled: ['doc'] }, unpublished],
 ] as const) {
-  for (const [then, words] of [['held', ''], ['dropped', ' and the server dropped again'], ['offered back', ', and again once it reconnected as it was']] as const) {
+  for (const [then, words] of [['held', ''], ['dropped', ' and the server dropped again'], ['offered back', ', and again once it declared what the batch needs']] as const) {
     test(`a batch whose server reconnected ${what} is dropped with that policy unanswered${words} (#901)`, async (t) => {
       const { server, mcpl: first } = options as { server?: Record<string, unknown>; mcpl?: Record<string, unknown> };
       const f = await fixture({ server: { ...reconnecting.server, ...server }, mcpl: first }); t.after(f.close); await f.register();
@@ -1044,8 +1046,8 @@ test('a batch whose server reconnected without a capability its feature set used
   f.releaseReplies();
 });
 
-// A declaration that changes on a reconnect counts as the same change made
-// live does (§6.7): what it adds waits for the policy to be accepted.
+// What a reconnect's declaration adds waits for the policy to be accepted, as
+// it does when the server adds it live (§6.7).
 for (const route of ['on a reconnect', 'through mcpl/manifestChanged'] as const) {
   for (const [what, mcpl, outcome] of [
     ['a capability its feature set now uses is dropped before the policy is answered', { ...declared, featureSets: publishing }, 'dropped'],
