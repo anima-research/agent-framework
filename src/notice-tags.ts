@@ -80,9 +80,9 @@ export const NOTICE_TAG = {
 export const FORMER_NOTICE_TAGS = ['refusal-rewind'] as const;
 
 /**
- * The bracket openings context-manager 0.29.0 and 0.30.0 write into an agent's
+ * The bracket openings context-manager 0.31.0 writes into an agent's
  * context outside a tool result or read back from it, the same as 0.23.1,
- * 0.25.0, 0.25.1, 0.27.0 and 0.28.0 write, marked as the framework's own are. Its
+ * 0.25.0 and 0.27.0 to 0.30.2 write, marked as the framework's own are. Its
  * `[truncated — original was` isn't here: NOTICE_TAG.truncated marks it. Check
  * them against each context-manager release the framework takes.
  */
@@ -91,7 +91,7 @@ export const CONTEXT_MANAGER_TAGS = [
 ] as const;
 
 /**
- * The bracket openings membrane 0.8.0, 0.9.0, 0.10.0 and 0.10.1 write into an
+ * The bracket openings membrane 0.8.0, 0.9.0, 0.10.0, 0.10.1 and 0.11.0 write into an
  * agent's request outside a tool result, marked as the framework's own are.
  * Check them against each membrane release the framework takes.
  */

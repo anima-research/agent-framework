@@ -2834,7 +2834,8 @@ class BudgetProbe extends PassthroughStrategy {
   }
 }
 
-test('#277: direct API: the refusal retry fits the budget, though its stubs are longer than the originals', async () => {
+/** One round of the direct API at a tight budget, its 20 results refused once. `arrival` enters the window between the round's call and its results. */
+async function refusedDirectRound(arrival?: string) {
   const probe = new BudgetProbe();
   const budget = 3_000;
   const h = await harness([], { toolResultGuard: true, strategy: probe, contextBudgetTokens: budget, maxTokens: 1_000 });
@@ -2847,22 +2848,49 @@ test('#277: direct API: the refusal retry fits the budget, though its stubs are 
     assert.ok(response);
     return response;
   };
+  const agent = h.framework.getAgent('assistant')!;
+  const cm = agent.getContextManager();
+  for (let i = 0; i < 200; i++) cm.addMessage('user', [{ type: 'text', text: `filler-${i} ` + 'y'.repeat(200) }]);
+  cm.addMessage('user', [{ type: 'text', text: 'read' }]);
+  // Into the window first, as a turn's start presents them. The direct API doesn't, so they would enter after the
+  // round's call and count with it and its results.
+  cm.presentRows(cm.getUnpresentedMessages().map((message) => message.id));
+  await agent.runInference(h.framework.getAllTools());
+  if (arrival !== undefined) {
+    cm.addMessage('user', [{ type: 'text', text: arrival }]);
+    cm.presentRows(cm.getUnpresentedMessages().map((message) => message.id));
+  }
+  for (const id of ids) agent.provideToolResult(id, { success: true, data: 'x' });
+  const second = agent.runInference(h.framework.getAllTools());
+  const tokens = (request: NormalizedRequest) =>
+    request.messages.reduce((n, message) => n + probe.store!.estimateTokens({ content: message.content }), 0);
+  return { h, agent, ids, requests, second, tokens, limit: budget - 1_000 };
+}
+
+test('#277: direct API: the refusal retry fits the budget, though its stubs are longer than the originals', async () => {
+  const { h, ids, requests, second, tokens, limit } = await refusedDirectRound();
   try {
-    const agent = h.framework.getAgent('assistant')!;
-    const cm = agent.getContextManager();
-    for (let i = 0; i < 200; i++) cm.addMessage('user', [{ type: 'text', text: `filler-${i} ` + 'y'.repeat(200) }]);
-    cm.addMessage('user', [{ type: 'text', text: 'read' }]);
-    await agent.runInference(h.framework.getAllTools());
-    for (const id of ids) agent.provideToolResult(id, { success: true, data: 'x' });
-    await agent.runInference(h.framework.getAllTools());
+    await second;
     assert.equal(requests.length, 3);
-    const tokens = (request: NormalizedRequest) =>
-      request.messages.reduce((n, message) => n + probe.store!.estimateTokens({ content: message.content }), 0);
-    const limit = budget - 1_000;
+    assert.ok(requests.every((request) => JSON.stringify(request.messages).includes('filler-199')), 'the messages before the round are in each request');
     assert.ok(tokens(requests[1]) <= limit, `the refused attempt fits: ${tokens(requests[1])} <= ${limit}`);
     const retried = requests[2].messages.flatMap((m) => m.content).filter((b) => b.type === 'tool_result');
     assert.deepEqual(retried.map((b) => b.content), ids.map(() => AUDIT_STUB), 'the retry carries every stub');
     assert.ok(tokens(requests[2]) <= limit, `the retry fits: ${tokens(requests[2])} <= ${limit}`);
+  } finally { await h.framework.stop(); }
+});
+
+test('#277: direct API: no retry is sent where the longer stubs no longer fit with their call and a message between them', async () => {
+  const { h, agent, ids, requests, second, tokens, limit } = await refusedDirectRound('z'.repeat(1_200));
+  try {
+    await assert.rejects(second, OverBudgetError);
+    assert.equal(requests.length, 2, 'the refused attempt was the last request');
+    assert.ok(tokens(requests[1]) <= limit, `the refused attempt fits: ${tokens(requests[1])} <= ${limit}`);
+    const sent = requests[1].messages.flatMap((m) => m.content);
+    assert.ok(JSON.stringify(sent).includes('zzz'), 'the message between is in it');
+    assert.equal(sent.filter((b) => b.type === 'tool_use').length, ids.length, 'with every call');
+    assert.deepEqual(toolResults(h.framework).map((b) => b.content), ids.map(() => AUDIT_STUB), 'the results stay withheld');
+    assert.equal(agent.state.status, 'idle');
   } finally { await h.framework.stop(); }
 });
 

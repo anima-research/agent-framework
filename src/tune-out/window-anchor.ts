@@ -10,7 +10,11 @@
  * While its window is the record, a start is a sequence, and the window is
  * every row stored at it or after. Once its window follows the presentation
  * index, the window is the rows in the order it was shown them, and a start
- * is an index ordinal: the row at it and every row presented after it.
+ * is an index ordinal: the row at it and every row presented after it. Either
+ * way, where a tool result in the window answers a call before the start, the
+ * history the strategy selects starts at that call, the rows between
+ * included, or earlier where such pairs overlap; the start itself doesn't
+ * move.
  *
  * A tune-out's start can't be turned into an ordinal once and for all at its
  * enter. The subconscious's window grows only at its own points, so a row
@@ -25,8 +29,10 @@
  * (0 when there is none). Others' rows enter a window in record order, so
  * that is where the first row stored at the start or after entered, unless
  * one of the subconscious's own rows was presented ahead of them, at its
- * write, in the turn the tune-out began in; that row stays out too, the turn
- * having been before the tune-out. The coordinator keeps the ordinal
+ * write, in the turn the tune-out began in; that row stays before the start
+ * too, the turn having been before the tune-out, and is selected only where
+ * a result after the start answers a call in it or before it. The coordinator
+ * keeps the ordinal
  * (subconsciousWindowFixed), and from then on the start is set by it,
  * clamped to the window's length on a branch whose window is shorter (a
  * rollback), the clamped ordinal then kept as the start, never converted

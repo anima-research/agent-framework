@@ -5714,7 +5714,7 @@ export class AgentFramework {
       throw new Error(
         'agent-framework needs @animalabs/context-manager with ContextManager.presentRows and ContextManager.noteThinkingDropped: ' +
           "a context-manager that keeps a window index per agent and can be told which stored replies' thinking the provider dropped. " +
-          'Install @animalabs/context-manager ^0.30.2, which this package declares (0.23.x and 0.24.x have no window index, and 0.25.0 has no noteThinkingDropped)',
+          'Install @animalabs/context-manager ^0.31.0, which this package declares (0.23.x and 0.24.x have no window index, and 0.25.0 has no noteThinkingDropped)',
       );
     }
 
@@ -11733,7 +11733,8 @@ export class AgentFramework {
    * still throws, as for a committing compile: a dry run meets the same
    * plan check, and refuses an adaptive fold plan that doesn't fit, with a
    * refusal that names the plan's tokens and the budget. Windowed
-   * passthrough's newest message alone is the one window that comes back
+   * passthrough's newest message, with every message back to the call it
+   * answers where it is a tool result, is the one window that comes back
    * larger than the budget. For a
    * verdict instead of the refusal, `previewContextSettings` returns
    * context-manager's own at a budget, with the agent's `maxTokens` reserved
@@ -21689,11 +21690,14 @@ export class AgentFramework {
       // whose fold plan doesn't fit that budget fails the spawn with
       // context-manager's refusal, which names the tokens and the limit, as
       // a committing compile failed it. Only a windowed-passthrough template
-      // whose newest message alone exceeds it seeds that message, larger than
-      // the budget. The fork's own compiles meet its window by its strategy's
-      // rule: passthrough, the fork's default, keeps the newest messages that
-      // fit; an adaptive strategy folds to fit or throws over_budget for the
-      // drain breaker.
+      // whose newest message exceeds it, counted with every message back to
+      // the call it answers where it is a tool result, seeds those messages,
+      // larger than the budget. The fork's own compiles meet its window by
+      // its strategy's rule: passthrough, the fork's default, keeps the
+      // newest messages that fit, and throws over_budget where the newest
+      // answers a call in an earlier message and doesn't fit with every
+      // message back to it; an adaptive strategy folds to fit or throws
+      // over_budget for the drain breaker.
       // The seed leaves out the template's thinking (withoutThinking): a
       // signed block verifies only while everything before it is what it was
       // minted under, and a fork's system, tools and scoped injections don't
@@ -21716,9 +21720,9 @@ export class AgentFramework {
       // "[tool call omitted]" placeholder). A fork spawned while the template
       // is between a round's call and its results (the coalescer can spawn
       // one outside the event loop) would otherwise give the fork's first
-      // request an unanswered call: the passthrough strategies have no
-      // pairing pass, and an adaptive template's compile has been through its
-      // own.
+      // request an unanswered call: the passthrough strategies select no
+      // result without its call, but do select a call without its result. An
+      // adaptive template's compile has been through a pairing pass for both.
       const { messages: existing } = await contextManager.compile(undefined, undefined, { dryRun: true });
       if (existing.length === 0) {
         // The copy is the fork's own, and the template's annotation edits only

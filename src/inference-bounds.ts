@@ -72,7 +72,7 @@ export function wholeCallMs(bounds: InferenceBounds, maxTokens: number | undefin
   return setupMs(bounds.progressBounds) + allowanceMs(bounds.progressBounds, maxTokens);
 }
 
-// membrane 0.8.0, 0.9.0, 0.10.0 and 0.10.1 mark a deadline they report as run
+// membrane 0.8.0, 0.9.0, 0.10.0, 0.10.1 and 0.11.0 mark a deadline they report as run
 // out with this registered symbol (on a sent request, or the Anthropic SDK's
 // timeout, which covers its connect timeout too) and export no reader or marker
 // for it.
@@ -84,7 +84,7 @@ export function isDeadlineExpiry(error: unknown): boolean {
 
 /**
  * Names the host setting for the bound a stream cut hit, read from the opening
- * of membrane 0.8.0's, 0.9.0's, 0.10.0's and 0.10.1's message for it (their
+ * of membrane 0.8.0's, 0.9.0's, 0.10.0's, 0.10.1's and 0.11.0's message for it (their
  * progress-bounds.ts and providers/utils.ts), so the reason an operator and the
  * agent see names the host's setting for that bound, as the README's table maps
  * them. A message it doesn't know is left as it is.

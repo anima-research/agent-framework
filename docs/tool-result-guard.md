@@ -47,9 +47,20 @@ aborted stream, a batch that was never submitted, and one whose audit sync
 failed.
 
 The refused attempt's partial assistant output is discarded. Inference is
-retried once on the same model, within the same logical turn; executed tools
-are never automatically run again. Refusal details stay in operational logs,
+retried once on the same model, within the same logical turn, if the context
+with the notices in it still compiles within the budget; executed tools are
+never automatically run again. Refusal details stay in operational logs,
 outside the agent-facing notice and setting description.
+
+A notice can be longer than the result it replaces, so a round that fitted can
+be too large for the retry. Under the passthrough strategies, where the newest
+message is the round's results and they don't fit together with their call and
+every message between the two, context-manager refuses the compile rather than
+leave the call out, and no retry is sent: a framework-driven turn ends with
+`over_budget`, and a direct `Agent.runInference` rejects with
+`OverBudgetError`. The results stay withheld. With the direct API, messages
+that arrive after the round's call can enter the window between it and its
+results, and count too.
 
 The guard takes precedence over Membrane's unchanged-input refusal retries
 for a pending batch and its recovery attempt. A second refusal stops this
