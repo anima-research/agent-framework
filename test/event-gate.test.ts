@@ -1077,7 +1077,7 @@ describe('asShouldTriggerCallback', () => {
     assert.strictEqual(cb('hello', { eventType: 'mcpl:push-event', serverId: 'discord' }), false);
   });
 
-  it("an event whose eventType isn't text doesn't lose the batch its wake", (t) => {
+  it("an addressed event whose eventType isn't text, and with no channel, leaves the batch's wake its route", (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const path = writeConfig('callback-odd-type.json', {
       policies: [{ name: 'chat', match: {}, behavior: { debounce: 100 } }],
