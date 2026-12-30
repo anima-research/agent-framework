@@ -66,7 +66,7 @@ import type { ToolInputAbortParams, ToolInputChunkParams } from './tool-input-st
 /** See {@link McplServerConnection.lostAuthority}. */
 export interface McplLostAuthority {
   readonly grant: CapabilityGrant;
-  /** The feature sets enabled then. */
+  /** The feature sets enabled then, less what reconnects took away since. */
   featureSets?: ReadonlySet<string>;
 }
 
@@ -518,12 +518,14 @@ export class McplServerConnection extends EventEmitter {
   noGrantEnd: McplNoGrantEnd | null = null;
 
   /**
-   * What the server was authorized for when its transport last dropped, while
-   * no later transport's policy exchange has ended: it judges what the host
-   * accepted before the drop (RFC-006 §5.3), and admits nothing the server
-   * sends. Null when that transport had no grant, and once the host has closed
-   * the connection. The framework adds the enabled feature sets at 'close',
-   * and narrows it once it knows the next transport's policy.
+   * What the server was authorized for when a transport whose policy had been
+   * accepted last dropped, less what the policies of transports since took
+   * from it: it judges what the host accepted before the drop (RFC-006 §5.3),
+   * and admits nothing the server sends. A transport that drops before its
+   * policy exchange ends leaves it in place. Null once a later exchange has
+   * ended, with a grant or without, and once the host has closed the
+   * connection. The framework adds the enabled feature sets at 'close', and
+   * narrows it once it knows the next transport's policy.
    */
   get lostAuthority(): McplLostAuthority | null {
     return this.policyEstablished || this.noGrantEnd !== null ? null : this.authorityAtDrop;
