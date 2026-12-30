@@ -61,6 +61,7 @@ import type {
 
 import { McplMethod } from './types.js';
 import type { ToolLifecycleParams, ToolObserveRule } from './tool-lifecycle.js';
+import type { ToolInputAbortParams, ToolInputChunkParams } from './tool-input-stream.js';
 
 /**
  * Payload of the connection `'close'` event (third argument; the first two
@@ -1816,6 +1817,16 @@ export class McplServerConnection extends EventEmitter {
     return this.sendRequest(McplMethod.ChannelsPublish, params as unknown as Record<string, unknown>, { timeoutMs }) as Promise<ChannelsPublishResult>;
   }
 
+  /** Send `tools/input/chunk` notification (RFC-017). Best-effort. */
+  sendToolInputChunk(params: ToolInputChunkParams): void {
+    this.sendNotification(McplMethod.ToolsInputChunk, params as unknown as Record<string, unknown>);
+  }
+
+  /** Send `tools/input/abort` notification (RFC-017). Best-effort. */
+  sendToolInputAbort(params: ToolInputAbortParams): void {
+    this.sendNotification(McplMethod.ToolsInputAbort, params as unknown as Record<string, unknown>);
+  }
+
   /** Send `channels/outgoing/chunk` notification. */
   sendChannelsOutgoingChunk(params: ChannelsOutgoingChunkParams): void {
     this.sendNotification(McplMethod.ChannelsOutgoingChunk, params as unknown as Record<string, unknown>);
@@ -2931,12 +2942,22 @@ export class McplServerConnection extends EventEmitter {
         // Reject all pending requests. The words hold whether the server
         // dropped or this host closed the transport to recover; how it closed
         // is the operator's, so it goes to the log, not into the messages.
+        // Whatever the host asked for, the close's own details are kept, so
+        // a drop that races a recycle loses nothing.
+        const how = `${byHost ? 'closed by this host, ' : ''}` +
+          `code=${info.code ?? 'n/a'}, signal=${info.signal ?? 'n/a'}, reason=${closeReasonText(info)}`;
         if (this.pendingRequests.size > 0) {
-          // Whatever the host asked for, the close's own details are kept, so
-          // a drop that races a recycle loses nothing.
-          const how = `${byHost ? 'closed by this host, ' : ''}` +
-            `code=${info.code ?? 'n/a'}, signal=${info.signal ?? 'n/a'}, reason=${closeReasonText(info)}`;
           console.error(`MCPL server "${this.id}" disconnected (${how}) with ${this.unansweredRequests()}`);
+        } else if (!byHost && !this.holdsUnreapedChild) {
+          // A server that goes while nothing waits on it is still the
+          // operator's to hear about (#1042): one line, at the moment it
+          // goes, saying what comes next. A close this host asked for says
+          // nothing new, and a launch it couldn't reap reports itself as a
+          // permanent reconnect failure, its id kept.
+          const next = this.reconnectEnabled
+            ? 'this host is reconnecting to it'
+            : "this host won't reconnect to it, and the server is removed";
+          console.error(`MCPL server "${this.id}" disconnected (${how}) with no request pending; ${next}`);
         }
         for (const pending of this.pendingRequests.values()) {
           if (pending.timer) clearTimeout(pending.timer);

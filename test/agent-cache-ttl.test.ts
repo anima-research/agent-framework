@@ -75,7 +75,7 @@ describe('the direct API sends the agent request settings', () => {
   it("carries every field the agent's settings give a request", async () => {
     const { agent, sent } = directAgent({
       maxTokens: 1234, temperature: 0.3, thinking: { enabled: true, budgetTokens: 2048 }, thinkingBinding: { dropBlock: true },
-      promptCaching: false, cacheTtl: '5m', prefillUserMessage: 'scaffold', providerParams: { reasoning: { effort: 'low' } },
+      promptCaching: false, cacheTtl: '5m', floatingCacheMarker: true, prefillUserMessage: 'scaffold', providerParams: { reasoning: { effort: 'low' } },
     });
     await agent.runInference([]);
     assert.equal(sent.length, 1);
@@ -87,6 +87,7 @@ describe('the direct API sends the agent request settings', () => {
       },
       promptCaching: false,
       cacheTtl: '5m',
+      floatingCacheMarker: true,
       prefillUserMessage: 'scaffold',
       providerParams: { reasoning: { effort: 'low' } },
       assistantParticipant: 'tester',
@@ -98,7 +99,7 @@ describe('the direct API sends the agent request settings', () => {
   const parityCases: Array<[string, Partial<AgentConfig>]> = [
     ['every setting set', {
       maxTokens: 1234, temperature: 0.3, thinking: { enabled: true, budgetTokens: 2048 }, thinkingBinding: { dropBlock: true },
-      promptCaching: false, cacheTtl: '5m', prefillUserMessage: 'scaffold', providerParams: { reasoning: { effort: 'low' } },
+      promptCaching: false, cacheTtl: '5m', floatingCacheMarker: true, prefillUserMessage: 'scaffold', providerParams: { reasoning: { effort: 'low' } },
     }],
     ['no setting set', {}],
   ];

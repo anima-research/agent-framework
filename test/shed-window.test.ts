@@ -437,6 +437,34 @@ describe('a presented-window shed recovers what main recovered', () => {
     assert.deepEqual([held, sent].map((id) => cm.windowStatusOf(id)), ['undone', 'undone']);
   });
 
+  it('an ordinary body whose first shard is sent and whose last shard is held goes whole, and the ids and the trace name both shards', async () => {
+    const h = await boot();
+    const cm = h.cm('mira');
+    const store = (cm as unknown as { messageStore: { append: (...args: unknown[]) => { id: MessageId } } }).messageStore;
+    const sent = store.append('user', [text('part-0')], {}, undefined, { bodyGroupId: 'mixed', shardIndex: 0 }).id;
+    const held = store.append('user', [text('part-1')], { tuneOut: { epochId: 'held' } }, undefined, { bodyGroupId: 'mixed', shardIndex: 1 }).id;
+    cm.presentRows([sent]);
+    assert.deepEqual([sent, held].map((id) => cm.windowStatusOf(id)), ['in', 'in'], 'the premise: the body is in her window whole');
+    assert.deepEqual(h.internals.shedNewestTurn(h.agent('mira'))?.removedIds, [held, sent]);
+    assert.deepEqual([sent, held].map((id) => cm.windowStatusOf(id)), ['undone', 'undone']);
+    const traced = h.traces.filter((t) => t.type === 'presentation:retracted') as Array<{ messageIds: string[] }>;
+    assert.deepEqual(traced.map((t) => t.messageIds), [[sent, held]]);
+  });
+
+  it("a tool result in a body's passed-over last shard doesn't take the call before the body", async () => {
+    const h = await boot();
+    const cm = h.cm('mira');
+    const store = (cm as unknown as { messageStore: { append: (...args: unknown[]) => { id: MessageId } } }).messageStore;
+    const call = store.append('someone', [{ type: 'tool_use', id: 'zz-A', name: 'shell', input: {} } as ContentBlock], {}).id;
+    const sent = store.append('user', [text('part-0')], {}, undefined, { bodyGroupId: 'mixed', shardIndex: 0 }).id;
+    const held = store.append('user', [{ type: 'tool_result', toolUseId: 'zz-B', content: 'zz-other' } as ContentBlock], { tuneOut: { epochId: 'held' } }, undefined, { bodyGroupId: 'mixed', shardIndex: 1 }).id;
+    cm.presentRows([call]);
+    cm.presentRows([sent]);
+    assert.deepEqual([call, sent, held].map((id) => cm.windowStatusOf(id)), ['in', 'in', 'in'], 'the premise: the call and the body are in her window');
+    assert.deepEqual(h.internals.shedNewestTurn(h.agent('mira'), new Set([sent]))?.removedIds, [held, sent]);
+    assert.deepEqual([call, sent, held].map((id) => cm.windowStatusOf(id)), ['in', 'undone', 'undone'], 'the call stays: nothing the shed took answers it');
+  });
+
   for (const mode of ['transcript', 'raw'] as const) {
     it(`an observer sheds an observed agent's adjacent call and result together (${mode})`, async () => {
       const h = await boot({ agents: { mira: { observes: ['oren'], foreignRounds: mode } } });

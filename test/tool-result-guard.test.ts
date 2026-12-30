@@ -350,6 +350,30 @@ test('a second refusal stops recovery without auto-rewinding older or human mess
   } finally { await h.framework.stop(); }
 });
 
+test("a guard-withheld refusal with no provider category leaves category out of the streak alert's data", async () => {
+  for (const stopDetails of [{}, { category: null }]) {
+    const uncategorized = { ...refused(), raw: { request: {}, response: { stop_details: stopDetails } } } as NormalizedResponse;
+    const h = await harness([[calls('one'), uncategorized], [answer()]], { toolResultGuard: true });
+    try {
+      const alerts: Array<Record<string, unknown> | undefined> = [];
+      h.framework.onTrace((event) => {
+        if (event.type === 'ops:alert' && event.kind === 'refusal') alerts.push(event.data);
+      });
+      // A refusal just before this one, so the guard's own note is streak 2
+      // and is the one that raises the alert.
+      (h.framework as unknown as { refusalStreak: Map<string, number> }).refusalStreak.set('assistant', 1);
+      await h.run();
+      assert.equal(h.membrane.requests.length, 2, 'the guard withheld the batch and retried');
+      assert.equal(toolResults(h.framework)[0].content, AUDIT_STUB);
+      assert.deepEqual(alerts, [{ streak: 2 }]);
+      assert.equal(Object.hasOwn(alerts[0]!, 'category'), false, 'no category key at all');
+      const stats = (h.framework as unknown as { refusalStats: Map<string, { byCategory: Record<string, number> }> })
+        .refusalStats.get('assistant');
+      assert.deepEqual(stats?.byCategory, { unknown: 1 }, 'stats keep the fallback');
+    } finally { await h.framework.stop(); }
+  }
+});
+
 test('durable typed agent setting can be enabled, disabled, and explicitly reset', async () => {
   const h = await harness([]);
   let originalStopped = false;

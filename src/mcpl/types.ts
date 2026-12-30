@@ -154,6 +154,10 @@ export interface McplCapabilities {
    *  argument fields). `true` = both leaves. */
   toolLifecycle?: boolean | { observe?: boolean; inputs?: boolean };
 
+  /** RFC-017 streamed tool input: the server takes `tools/input/chunk` for
+   *  its tools that declare `_meta["mcpl/streamInput"]`. */
+  toolInput?: boolean | { streaming?: boolean };
+
   /** Server supports model/info requests */
   modelInfo?: boolean;
 
@@ -192,6 +196,9 @@ export interface McplHostCapabilities {
   /** RFC-007 tool lifecycle: observe (metadata) and inputs (requested
    *  argument fields). `true` = both leaves. */
   toolLifecycle?: boolean | { observe?: boolean; inputs?: boolean };
+  /** RFC-017: this host streams a tool call's declared argument to the
+   *  tool's server as the model writes it. */
+  toolInput?: boolean | { streaming?: boolean };
   modelInfo?: boolean;
   featureSets?: boolean;
   channels?: boolean | McplChannelCapabilities;
@@ -1430,6 +1437,8 @@ export const McplMethod = {
   // server's filter over what it is sent (interest, never authority).
   ToolsLifecycle: 'tools/lifecycle',
   ToolsObserve: 'tools/observe',
+  ToolsInputChunk: 'tools/input/chunk',
+  ToolsInputAbort: 'tools/input/abort',
 
   // Server manifest changes (§17). manifestChanged is S→H Notification —
   // an opaque revision plus changed domains, NO payload, deliberately

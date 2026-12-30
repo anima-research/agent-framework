@@ -1,3 +1,5 @@
+import type { MainRefusal, MainRefusalOrigin, MainRefusalHandler, MainRefusalBridge } from './main-refusal.js';
+import { admittedRefusalOrigin, refusalOriginMark, refusalOriginOf, mergeRefusalOrigins } from './main-refusal-origin.js';
 import { isReasoningLoss } from './reasoning-loss.js';
 export { residentViewFilter, subconsciousViewFilter } from './context-options.js';
 import { ToolPresentation, presentationTools, isPresentationTool, renderCatalogue, type PresentationSnapshot } from "./tool-presentation.js";
@@ -36,7 +38,7 @@ import {
   type ForkReaderConfig,
   type TuneOutReader,
 } from './tune-out/tools.js';
-import { TuneOutCoordinator, TUNE_OUT_DEFAULTS, alreadyTunedOutText, cancelWaitsNote, heldAcknowledgementId, type ReaderInvocation } from './tune-out/coordinator.js';
+import { TuneOutCoordinator, TUNE_OUT_DEFAULTS, allExceptStateId, alreadyTunedOutText, cancelWaitsNote, heldAcknowledgementId, type ReaderInvocation } from './tune-out/coordinator.js';
 import { SubconsciousWindowAnchor } from './tune-out/window-anchor.js';
 import { residentContextOptions, residentViewFilter, subconsciousContextOptions, subconsciousViewFilter } from './context-options.js';
 import { admit, type InboundEnvelope, type AdmissionDecision } from './admission/admit.js';
@@ -55,6 +57,7 @@ import {
   locateMessageIndices,
   removeStoredMessage,
   removeStoredMessages,
+  storedRowsRemovedWith,
   storedIdsBetween,
 } from './stored-removal.js';
 import type {
@@ -117,6 +120,7 @@ import { computeGrant, CapabilityGrant, expandAdvertisementShorthand } from './m
 import { maskNegotiatedCapabilities } from './mcpl/capability-mask.js';
 import { HookOrchestrator } from './mcpl/hook-orchestrator.js';
 import { ToolLifecycleEmitter, parseToolObserveParams, type ScriptCallOrigin } from './mcpl/tool-lifecycle.js';
+import { TOOL_CALL_ID_META_KEY, TOOL_INPUT_STREAMING, ToolInputStreams, parseStreamInput, type ToolInputRoute } from './mcpl/tool-input-stream.js';
 import { checkToolPattern, describeUnmatchedPattern, type PatternServer } from './mcpl/tool-pattern-check.js';
 import { BUILTIN_TOOL_CLASSES, normalizeClassTable, parseDeclaredClasses, resolveToolClass, type EffectiveToolClass, type ToolClass, type ToolClassSource } from './mcpl/tool-classes.js';
 import { PushHandler, type McplPushEvent } from './mcpl/push-handler.js';
@@ -166,7 +170,7 @@ import type {
   PolicyEpoch,
   RegistrySnapshot,
 } from './dendrite/index.js';
-import { INBOUND_SOURCE_KEY, sourceBodyDigest, type InboundAcceptanceObserver, type InboundChannelSource, type InboundLane, type InboundSource, type InboundUnscopedSource } from './mcpl/inbound-source.js';
+import { INBOUND_SOURCE_KEY, readInboundSource, sourceBodyDigest, type InboundAcceptanceObserver, type InboundChannelSource, type InboundLane, type InboundSource, type InboundUnscopedSource } from './mcpl/inbound-source.js';
 import { markNoticeOpenings, nameToTypeBack, quotedValue, showsAsItself, suppliedValue } from './supplied-text.js';
 import { NOTICE_TAG } from './notice-tags.js';
 import type { IncomingMessageFacts, RoutingDecision } from './mcpl/conversation-router.js';
@@ -363,6 +367,59 @@ const splitHybridEnvelopes = (rawText: string): string[] => {
   }
   if (current.length > 0) envelopes.push(current.join('\n'));
   return envelopes.filter((e) => e.trim()).map((e) => e.replace(/^\s+(?=>>>)/, ''));
+};
+
+/** The words of an agent's own in a text: `{{unsent}}` stands for a bounced
+ *  draft, which a held round leaves where it was. */
+const ownWords = (text: string): string => text.replace(/\{\{unsent\}\}/g, '').trim();
+
+/**
+ * Whether explicit routing would send any of a cut round's words, had they not
+ * been held: a `>>` destination with words after it, or unprefixed words,
+ * which go to the turn's sticky target or, with none, back to the agent as a
+ * draft. Only `>>skip_reply` keeps its words.
+ */
+const explicitWouldSend = (cutRuns: readonly string[]): boolean =>
+  cutRuns.some((run) => splitExplicitEnvelopes(run).some((envelope) => {
+    const parsed = parseProsePrefix(envelope);
+    return parsed.kind !== 'private' && !!ownWords(parsed.body);
+  }));
+
+/**
+ * Whether hybrid routing would send any of a cut round's words, had they not
+ * been held: the router's hold, moved by the envelopes of the response's
+ * earlier routable prose and then the cut round's own, in order, as the
+ * turn's end walks them. After `>>>skip_reply` the rest stays private until a
+ * `>>>` names a destination; one that doesn't resolve, or a malformed `>>>`,
+ * holds the words as drafts, which is sending them somewhere too.
+ */
+const hybridWouldSend = (
+  hold: 'private' | 'failed' | undefined,
+  earlierRuns: readonly string[],
+  cutRuns: readonly string[],
+): boolean => {
+  let state = hold;
+  const sends = (envelope: string): boolean => {
+    const parsed = parseHybridProsePrefix(envelope);
+    if (parsed.kind === 'private') {
+      state = 'private';
+      return false;
+    }
+    if (parsed.kind === 'target') {
+      // A destination with no words after it sends nothing yet.
+      state = undefined;
+      return !!ownWords(parsed.body);
+    }
+    if (envelope.startsWith('>>>')) {
+      state = undefined;
+      return true;
+    }
+    return state !== 'private';
+  };
+  for (const run of earlierRuns) for (const envelope of splitHybridEnvelopes(run)) sends(envelope);
+  let any = false;
+  for (const run of cutRuns) for (const envelope of splitHybridEnvelopes(run)) if (sends(envelope)) any = true;
+  return any;
 };
 
 /** Why a round's calls silence its prose: `skip_reply` deliberately keeps it
@@ -1062,6 +1119,7 @@ import type {
 } from './mcpl/types.js';
 import type { ContextInjection, ContextStrategy, ThinkingBinding } from '@animalabs/context-manager';
 import { formatZonedDateTime, resolveTimeZone } from './timezone.js';
+import { storeBlobCacheSize } from './store-blob-cache.js';
 import { CLOCK_ROW_KIND, clockStampOf, planClock, takesClockBefore } from './clock-rows.js';
 import { firstFreeBranchName } from './branch-names.js';
 import {
@@ -1350,6 +1408,7 @@ const TURN_RETRY: unique symbol = Symbol('turn-retry');
  * rests copy it.
  */
 const MERGED_BATCH: unique symbol = Symbol('merged-batch');
+const HELD_MUTATION_ROWS_SHOWN = 10;
 const RELEASED_ROUTING: unique symbol = Symbol('released-routing');
 const REARMED: unique symbol = Symbol('rearmed');
 const RETRY_RANK: unique symbol = Symbol('retry-rank');
@@ -1559,7 +1618,8 @@ interface TurnRouting {
    * sent Sol's DM reply to a stale guild channel (2026-07-22).
    */
   triggerChannel?: ChannelRef;
-  answers?: { channel: ChannelRef; messageId?: string };
+  /** The turn's answer, enriched only by matching admission provenance. */
+  answers?: { channel: ChannelRef; messageId?: string; origin?: MainRefusalOrigin };
   /**
    * The turn was woken for a channel that names no one registered channel (a
    * host's id, given without its server, that two servers' channels answer
@@ -1623,9 +1683,9 @@ interface TurnRouting {
   /**
    * The channel the turn's typing indicator was last shown in, by any of its
    * streams (showTurnTyping). A stream that hands the turn to a successor (a
-   * budget restart, a guard retry) leaves its indicator running, so a later
-   * start, or a move, that shows it elsewhere stops this one first, as after
-   * a re-pin.
+   * budget restart, a guard retry, an error policy's retry) leaves its
+   * indicator running, so a later start, or a move, that shows it elsewhere
+   * stops this one first, as after a re-pin.
    */
   typing?: ChannelRef;
   /**
@@ -1653,6 +1713,14 @@ interface TurnRouting {
   roundsRan?: true;
   unflushedRounds?: number;
   unpostedSpeech?: true;
+  /** A flushed round's words stayed private (privateRoundBlocks): the notice says so, when there is one. */
+  privateSpeechKept?: true;
+  /**
+   * A round of the turn came on membrane's XML tool path. Kept on the turn,
+   * not its stream, so a restart's or retry's first response reads it too
+   * (#640 R3-2).
+   */
+  xmlPathSeen?: true;
   privateEnd?: true;
   skipReplyAsked?: true;
   skipReplyFailedCall?: true;
@@ -2014,6 +2082,8 @@ const RETRY_CANCELLED_BY_STOP = 'a retry waiting while the framework was stoppin
  *  replaced or removed while it waited to retry, when no later incarnation
  *  has taken the name since. */
 const RETRY_AGENT_GONE = 'a retry waiting while the agent was replaced or removed is dropped before it sends anything';
+/** stderr's line for that drop: the journal has no line of its own for an agent's removal. */
+const retryDroppedLine = (agentName: string) => `[turn] ${agentName}: the agent was removed in its wait to retry; the retry wasn't sent`;
 
 /** The reason on the inference:aborted that ends a turn whose continuation
  *  was dropped before it started, other than by an abandon or a stop. */
@@ -2117,21 +2187,27 @@ interface RecordedTurnCheckpoint {
   evicted: TurnCheckpoint[];
 }
 
-/** What a report of writes kept in memory says of them: how many of each kind (`metadata.kind`, else `message`), how many are mail, and the sentences that say so. */
-function heldWritesTold(writes: readonly SurgeryHeldWrite[]): { kinds: Record<string, number>; mail: number; told: string } {
+/** What a report of writes kept in memory says of them: how many of each kind (a change's `edit` or `remove`, a write's `metadata.kind`, else `message`), how many are mail, and the sentences that say so. */
+function heldWritesTold(writes: readonly HeldEntry[]): { kinds: Record<string, number>; mail: number; told: string } {
   const kinds: Record<string, number> = {};
   for (const write of writes) {
-    const kind = (write.metadata as { kind?: unknown } | undefined)?.kind;
+    const kind = 'mutation' in write
+      ? (write.mutation.kind === 'edit' ? 'edit of a stored row' : 'removal of a stored row')
+      : (write.metadata as { kind?: unknown } | undefined)?.kind;
     const name = typeof kind === 'string' ? kind : 'message';
     kinds[name] = (kinds[name] ?? 0) + 1;
   }
-  const mail = writes.filter((write) => typeof (write.metadata as { dendrite?: { mailId?: unknown } } | undefined)?.dendrite?.mailId === 'string').length;
+  const mail = writes.filter((write) => !('mutation' in write) && typeof (write.metadata as { dendrite?: { mailId?: unknown } } | undefined)?.dendrite?.mailId === 'string').length;
   const told = 'Kinds: ' + Object.entries(kinds).map(([kind, count]) => `${count} ${kind}`).join(', ') + '.' +
     (mail > 0
       ? ` The mail among them (${mail}) stays held in the registry, and the next boot delivers it to its recipient, or, ` +
         'where that recipient is gone by then, keeps it held there, marked recipient-gone.'
       : '');
   return { kinds, mail, told };
+}
+
+function heldWriteNamed(write: HeldEntry): string | undefined {
+  return 'mutation' in write ? write.heldFor.name : write.direct?.agentName ?? write.opts?.forAgent;
 }
 
 /** Whether two checkpoints are one turn's: a redo puts its undo's back only where an undo cut short didn't leave it in place. */
@@ -2163,6 +2239,15 @@ interface SurgeryHeldWrite {
   /** Its place among every write kept in memory, in arrival order (AgentFramework.heldWritesKept). */
   heldOrder: number;
 }
+
+interface HeldMutation {
+  mutation: { kind: 'edit'; id: MessageId; content: ContentBlock[] } | { kind: 'remove'; id: MessageId };
+  heldFor: Agent;
+  heldAt: number;
+  heldOrder: number;
+}
+
+type HeldEntry = SurgeryHeldWrite | HeldMutation;
 
 /** Where rows entered a window that its open turn weighs as arrivals (noteArrival): a tool boundary weighs what it hears itself. */
 const ARRIVAL_OCCASIONS: ReadonlySet<PresentationOccasion> = new Set<PresentationOccasion>(['turn-start', 'assembly', 'turn-end', 'at-rest']);
@@ -2830,6 +2915,7 @@ interface FrameworkWriteOptions {
    * (untargetedAudience): every resident on a residents' host.
    */
   audience?: readonly string[];
+  heldFrom?: readonly string[];
   /**
    * Set on a coalesced occurrence's delivery at its batch's recovery, after
    * a delivery whose store couldn't tell whether the occurrence landed
@@ -3141,6 +3227,11 @@ interface TurnRetryWait {
 /** How many upcoming wakes healthSnapshot lists per agent: an agent can hold any number of reminders. */
 const HEALTH_UPCOMING_WAKES = 8;
 
+/** The latest end that the `sleep` tool sets: the last instant that a JavaScript
+ *  Date holds (8.64e15 ms), less one day, so that the gate's own read of the
+ *  clock and the local time of the end in any time zone stay within it. */
+const LAST_SLEEP_END_MS = 8.64e15 - 86_400_000;
+
 /** Default sync interval in milliseconds */
 const DEFAULT_SYNC_INTERVAL_MS = 1000;
 /** Total time one withheld batch may spend awaiting workspace writes.
@@ -3199,7 +3290,7 @@ function unbatchedStoreRefusal(store: JsStore): string | undefined {
   return 'agent-framework needs a store handle with JsStore.appendManyToStateJsonWithIdentity, the identity-stamped batched append ' +
     'with which context-manager writes each agent\'s window, several rows as one record. The store handle has none ' +
     `(this package loads @animalabs/chronicle ${chronicleVersion() ?? 'of a version it does not say'}). ` +
-    'Install @animalabs/chronicle ^0.6.0 || ^0.7.0, which this package declares (0.5.0 and earlier have no batched append), and open the store with it';
+    'Install @animalabs/chronicle ^0.6.0 || ^0.7.0 || ^0.8.0 || ^0.9.0, which this package declares (0.5.0 and earlier have no batched append), and open the store with it';
 }
 
 /** Local per-residence provider admission (AF #114 bounded first slice). */
@@ -3863,18 +3954,19 @@ export function longHoldAlert(hold: {
   agentName: string;
   heldSeconds: number;
   queued: number;
+  changes?: number;
   reinitializing?: string;
   waitingForMaintenance: boolean;
 }): ReinitAlertText {
-  const { move, agentName, heldSeconds, queued, reinitializing, waitingForMaintenance } = hold;
+  const { move, agentName, heldSeconds, queued, changes = 0, reinitializing, waitingForMaintenance } = hold;
   // #291: the hold keeps its writes in memory (surgeryHeldWrites), and its
   // release stores them; no queue persists them, nor the writes kept for an
   // agent whose manager refuses its work (heldForRecovery).
   // The opening is what the ops webhook keeps whole (opsWebhookText), so
   // where the mail goes is said after it.
-  const opening = `The ${move} has held the store for ${heldSeconds} s, so no turn starts and its writes wait in ` +
-    `memory (${queued === 1 ? '1 write' : `${queued} writes`} now). A restart ends the ${move}, the ` +
-    'conversation agents and the runs, and re-initializes the configured agents; the writes the hold keeps are lost, ' +
+  const opening = `The ${move} has held the store for ${heldSeconds} s, so no turn starts and its writes ` +
+    `${changes > 0 ? 'and changes ' : ''}wait in memory (${countsNamed(queued - changes, changes)} now). A restart ends the ${move}, the ` +
+    `conversation agents and the runs, and re-initializes the configured agents; the writes ${changes > 0 ? 'and changes ' : ''}the hold keeps are lost, ` +
     'as are those kept for a manager refusing its work, except mail.';
   const on = reinitializing !== undefined
     ? `, and is re-initializing ${reinitializing}'s context manager now`
@@ -4380,13 +4472,43 @@ function passesToPrimary(metadata: unknown): boolean {
     channelNoticePassOn(metadata) !== null || isPrimaryIfUnread(metadata);
 }
 
-/** Whether a write was refused by context-manager's initialization fence:
- *  its manager's last strategy initialization failed (a re-initialization
- *  after a branch move, reinitializeManagers), so it refuses every write
- *  until one succeeds. Only that refusal: any other error a write meets is
- *  the writer's to hear. */
+function countsNamed(writes: number, changes: number): string {
+  return [
+    ...(writes > 0 || changes === 0 ? [writes === 1 ? '1 write' : `${writes} writes`] : []),
+    ...(changes > 0 ? [changes === 1 ? '1 edit or removal' : `${changes} edits or removals`] : []),
+  ].join(' and ');
+}
+
+function keptEntriesNamed(entries: readonly HeldEntry[]): string {
+  const changes = entries.filter((entry) => 'mutation' in entry).length;
+  return countsNamed(entries.length - changes, changes);
+}
+
+function changedRowsNamed(mutations: readonly HeldMutation[]): string {
+  const rows = mutations.map(({ mutation }) => `${mutation.kind === 'edit' ? 'an edit' : 'a removal'} of ${mutation.id}`);
+  const shown = rows.slice(0, HELD_MUTATION_ROWS_SHOWN);
+  return `${shown.join(', ')}${rows.length > shown.length ? `, and ${rows.length - shown.length} more` : ''}`;
+}
+
+function changedRows(mutations: readonly HeldMutation[]): Array<{ kind: 'edit' | 'remove'; id: MessageId }> {
+  return mutations.map(({ mutation }) => ({ kind: mutation.kind, id: mutation.id }));
+}
+
+/** The store's refusal of an edit of a shard (context-manager's
+ *  `MessageStore.edit`), which it gives whatever the new content is: an
+ *  edit kept in memory gives it at once, as the store would. */
+function shardEditRefused(id: MessageId, bodyGroupId: string): Error {
+  return new Error(`Cannot edit shard ${id}: it is part of bodyGroup ${bodyGroupId}. ` +
+    'Sharded messages are immutable — remove the whole bodyGroup and re-append instead.');
+}
+
+/** Whether a write, an edit or a removal was refused by context-manager's
+ *  initialization fence: its manager's last strategy initialization failed
+ *  (a re-initialization after a branch move, reinitializeManagers), so it
+ *  refuses each of them until one succeeds. Only that refusal: any other
+ *  error one of them meets is its maker's to hear. */
 function refusesUntilReinitialized(error: unknown): boolean {
-  return error instanceof Error && /^ContextManager\.addMessage requires successful strategy initialization\b/.test(error.message);
+  return error instanceof Error && /^ContextManager\.(addMessage|editMessage|removeMessages?) requires successful strategy initialization\b/.test(error.message);
 }
 
 /**
@@ -4529,6 +4651,8 @@ const JUDGE_PARAMETER: ToolParameter = {
     'you aren\'t woken (the events stay in your context, as for "defer"); the next batch is judged afresh. ' +
     'If the judge fails or times out you are woken, unless your host set it to stay quiet then or every ' +
     'event in the batch was written for you and you\'ve already read and answered it. ' +
+    'If the judge keeps failing, the host tells you so one time. ' +
+    'While that notice stands, another rule that fails is shown only in gate_status. ' +
     'Its verdicts and reasons are in gate_status.',
   properties: {
     debounceMs: { type: 'number', description: 'Quiet period (ms) before the batch is judged (100–300000).' },
@@ -4684,6 +4808,9 @@ export class AgentFramework {
   private providerWaits: ProviderWaits | undefined;
   /** Wakers for error-policy retry waits in progress: stop() ends them. */
   private retryWaitWakers = new Set<() => void>();
+  private activeStartRetries = new Map<Promise<void>, string>();
+  private startRetryErrors: Array<{ error: unknown }> = [];
+  private stopReadStartRetryErrors = false;
   /** Each agent's error-policy retry wait in progress, for healthSnapshot():
    *  while it lasts the agent's state reads `idle` though its turn is alive.
    *  Keyed by the Agent, not its name: an agent registered under a removed
@@ -4702,6 +4829,46 @@ export class AgentFramework {
    *  seam, unset here: the receipt work (shelf-354) assigns it inside the
    *  framework, and tests set it by cast. */
   private inboundAcceptanceObserver?: InboundAcceptanceObserver;
+  private mainRefusalOwner?: { handler: MainRefusalHandler };
+  private readonly refusalInstances = new WeakMap<object, string>();
+
+  /** Explicit whole-framework handover; never inferred from one server config.
+   * @experimental
+   */
+  getMainRefusalBridge(): MainRefusalBridge {
+    return {
+      version: 1,
+      takeOwnership: (handler) => {
+        if (this.mainRefusalOwner) throw new Error('Main refusal reactions already have a host owner');
+        const owner = { handler };
+        this.mainRefusalOwner = owner;
+        return () => { if (this.mainRefusalOwner === owner) this.mainRefusalOwner = undefined; };
+      },
+      isCurrent: (refusal) => {
+        const agent = this.agents.get(refusal.agentName);
+        return agent !== undefined && this.refusalInstances.get(agent) === refusal.agentInstanceId;
+      },
+      serverBinding: (id) => this.mcplServerConfigs.has(id) ? this.coalescingBinding(id) : undefined,
+      serverEpoch: (id) => {
+        const config = this.mcplServerConfigs.get(id);
+        const connection = this.modernServers().get(id) ?? this.mcplServerRegistry?.getServer(id);
+        return config && connection ? `${this.refusalInstance(config)}:${this.refusalInstance(connection)}` : undefined;
+      },
+    };
+  }
+
+  private refusalInstance(instance: object): string {
+    let id = this.refusalInstances.get(instance);
+    if (!id) { id = randomUUID(); this.refusalInstances.set(instance, id); }
+    return id;
+  }
+
+  private async dispatchMainRefusal(handler: MainRefusalHandler, refusal: MainRefusal): Promise<void> {
+    try { await handler(refusal); }
+    catch (err) {
+      console.error(`[inference-refusal] host handler failed (agent=${refusal.agentName} turn=${refusal.turnId}): ${thrownText(err)}; no retry or legacy fallback`);
+    }
+  }
   // The framework ends a stream at a tool boundary from handleProcessEvent:
   // an endTurn result, or a context-budget or physical-window restart. Each
   // live stream registers here how to record that end (its usage, its log
@@ -4833,7 +5000,8 @@ export class AgentFramework {
   private ephemeralAgents: WeakSet<Agent> = new WeakSet();
   /** Physical ephemeral frames deliberately disposed by their run watchdog/caller.
    * The name is single-generation, so these frames still own their terminal
-   * typing/outgoing close even after runEphemeralToCompletion deregisters them. */
+   * outgoing close even after runEphemeralToCompletion deregisters them. The
+   * disposal stops their typing itself. */
   private disposedEphemeralFrames: WeakSet<Agent> = new WeakSet();
   /** Per-agent count of consecutive exhausted inferences, reset when a turn
    *  completes (inference:completed), not when a call answers mid-turn.
@@ -5131,7 +5299,7 @@ export class AgentFramework {
    * loses them: the release replays them through the ordinary write path
    * (releaseSurgeryHeldWrites).
    */
-  private readonly surgeryHeldWrites: SurgeryHeldWrite[] = [];
+  private readonly surgeryHeldWrites: HeldEntry[] = [];
   /**
    * Set while releaseSurgeryHeldWrites replays what a hold kept: the writes
    * still to replay stay in surgeryHeldWrites, a write made meanwhile (a
@@ -5148,6 +5316,8 @@ export class AgentFramework {
   private replayHeldAgain = false;
   /** A release of the tune-outs on record with no reader (releaseTuneOutsWithoutReader) that met held writes, to run once they are stored. */
   private releaseWithoutReaderWaits = false;
+  private channelLogsUnread = false;
+  private channelLogsUnreadSince = 0;
   /** How many writes this process has kept in memory (SurgeryHeldWrite.heldOrder): their arrival order across agents. */
   private heldWritesKept = 0;
   /**
@@ -5161,7 +5331,7 @@ export class AgentFramework {
    * the hold's own writes (recoverHeldWrites), and an agent that ends first
    * passes on the ones the primary takes in its place (passHeldWritesOn).
    */
-  private readonly heldForRecovery = new Map<string, SurgeryHeldWrite[]>();
+  private readonly heldForRecovery = new Map<string, HeldEntry[]>();
   /**
    * The context managers that refuse their work until a re-initialization
    * succeeds, each with what failed: a move's re-initialization of it
@@ -5287,6 +5457,11 @@ export class AgentFramework {
    *  (`roundContent`, its results left out); null where the round has no `roundContent` (XML or fallback). Keyed by
    *  the blocks themselves, so it goes wherever they go. */
   private readonly pendingRoundSent = new WeakMap<ContentBlock[], ContentBlock[] | null>();
+  /** Pending rounds' blocks whose words the turn-end delivery drops by their place, a private think's: their
+   *  words aren't speech left unposted, so the tool boundary's flush asks no `[speech-not-posted]` notice for them
+   *  (#640 R1-2), and one another round asks for says they stay private (R2-1). Filled where the round is added to
+   *  privateThinkRounds, before the flush. */
+  private readonly privateRoundBlocks = new WeakSet<ContentBlock[]>();
   /** Per agent, a round that called code_execution or sent, and waits for
    *  those calls' results before its prose is routed (ScriptRound). */
   private scriptRounds: Map<string, ScriptRound> = new Map();
@@ -5320,6 +5495,12 @@ export class AgentFramework {
   private mcplToolFeatureSets: Map<string, string> = new Map();
   /** Namespaced tool name → the server's RFC-008 `_meta["mcpl/class"]`. */
   private mcplToolClasses: Map<string, ToolClass[]> = new Map();
+  /** Namespaced tool name → the argument its server takes as it streams
+   *  (RFC-017 `_meta["mcpl/streamInput"]`), for servers granted
+   *  `toolInput.streaming`. */
+  private mcplToolStreamInputs: Map<string, string> = new Map();
+  /** Calls the model is writing whose input is streaming to their server (RFC-017). */
+  private toolInputStreams = new ToolInputStreams((agentName, toolName) => this.toolInputRoute(agentName, toolName));
   private mcplToolRefreshInFlight = false;
   private mcplToolRefreshPending = false;
   /** Maps tool prefix → serverId for dispatch routing. */
@@ -5501,6 +5682,7 @@ export class AgentFramework {
       observes: (observer, observed) => this.observesOwnRowsOf(observer, observed),
       viewKeeps: (row, opts) => this.viewKeepsFor(row, opts),
       agentNameOf: (contextManager) => this.agentNameOfContext(contextManager),
+      storeHeld: () => this.moduleMutationsKept(),
     });
   }
 
@@ -5532,7 +5714,7 @@ export class AgentFramework {
       throw new Error(
         'agent-framework needs @animalabs/context-manager with ContextManager.presentRows and ContextManager.noteThinkingDropped: ' +
           "a context-manager that keeps a window index per agent and can be told which stored replies' thinking the provider dropped. " +
-          'Install @animalabs/context-manager ^0.28.0, which this package declares (0.23.x and 0.24.x have no window index, and 0.25.0 has no noteThinkingDropped)',
+          'Install @animalabs/context-manager ^0.30.2, which this package declares (0.23.x and 0.24.x have no window index, and 0.25.0 has no noteThinkingDropped)',
       );
     }
 
@@ -5544,7 +5726,10 @@ export class AgentFramework {
       store = config.store;
       ownsStore = false;
     } else if (config.storePath) {
-      store = JsStore.openOrCreate({ path: config.storePath });
+      const blobCacheSize = storeBlobCacheSize(config.blobCacheSize);
+      store = JsStore.openOrCreate(
+        blobCacheSize === undefined ? { path: config.storePath } : { path: config.storePath, blobCacheSize },
+      );
       ownsStore = true;
     } else {
       throw new Error('Either storePath or store must be provided');
@@ -5994,6 +6179,7 @@ export class AgentFramework {
               ? { ...(forAgent ? { forAgent } : {}), ...(placement ? { placement } : {}), ...(audience ? { audience } : {}) }
               : undefined);
         },
+        readersOf: (given) => (given && given.length > 0 ? framework.readersNamed(given) : undefined) ?? framework.defaultAudience(undefined, undefined) ?? [],
         requestInference: (agentName, reason, source, provenance, after) => {
           const request: MarkedRequest = {
             agentName, reason, source, timestamp: Date.now(),
@@ -6355,6 +6541,7 @@ export class AgentFramework {
           at: new Date().toISOString(),
           gate,
           activeStreams: [...this.activeStreams.keys()],
+          startRetries: [...(this.activeStartRetries?.values() ?? [])],
           pendingRequests: this.pendingRequests.length,
           agents: [...this.agents.keys()],
         }),
@@ -6439,7 +6626,7 @@ export class AgentFramework {
    * A timed-out wait lets teardown go on while what it waited for may still
    * act on what is being torn down.
    * @param teardownTimeoutMs Optional budget for each of stop()'s waits, in
-   * turn: on the streams it cancels, on maintenance in flight (a pass or an
+   * turn: on the streams it cancels and each failed start's retry under way, on maintenance in flight (a pass or an
    * over-budget drain kick), on the event loop, on an operator's operations
    * already running, on modules and MCPL (its servers and the inference
    * requests they made) together, where a module whose start() is still
@@ -6773,9 +6960,12 @@ export class AgentFramework {
     // waits for it (leftRunning). The list waited for is taken before it is
     // left running.
     const streams = [...this.activeStreams].map(([name, promise]) => ({ name, label: `stream:${name}`, promise }));
-    const waited = withLeftovers('stream', streams.filter(({ name }) => !uncancelled.has(name)));
+    const retries = [...this.activeStartRetries].map(([promise, name]) => ({ name, label: `start-retry:${name}`, promise }));
+    const waited = withLeftovers('stream', [...streams.filter(({ name }) => !uncancelled.has(name)), ...retries]);
     leaveRunning(streams.filter(({ name }) => uncancelled.has(name)), 'stream');
     await waitFor(waited, 'stream');
+    for (const { error } of this.startRetryErrors.splice(0)) console.error('Error in event loop:', error);
+    this.stopReadStartRetryErrors = true;
     await waitFor(scriptsStopped ? [{ label: 'code_execution scripts', promise: scriptsStopped }] : []);
 
     // Stop sync timer
@@ -7557,6 +7747,7 @@ export class AgentFramework {
     // Read the kept request's carry before marking it.
     const keptCarry = turnCarryOf(same);
     if (!answersSameMessage(same, request)) same.answersMessageId = undefined;
+    Object.assign(same, mergeRefusalOrigins([same, request]));
     if (isTurnRetry(request)) (same as MarkedRequest)[TURN_RETRY] = true;
     const wait = budgetWaitOf(request);
     if (wait && !budgetWaitOf(same)) (same as MarkedRequest)[BUDGET_WAIT] = wait;
@@ -7701,8 +7892,13 @@ export class AgentFramework {
       delete request.counterparty;
     }
     const answered = routing?.answers;
-    if (answered?.messageId && speaking && sameChannel(speaking, answered.channel)) request.answersMessageId = answered.messageId;
-    else delete request.answersMessageId;
+    if (answered?.messageId && speaking && sameChannel(speaking, answered.channel)) {
+      request.answersMessageId = answered.messageId;
+      Object.assign(request, refusalOriginMark(answered.origin));
+    } else {
+      delete request.answersMessageId;
+      Object.assign(request, refusalOriginMark(undefined));
+    }
     if (speaking) {
       request.channelId = speaking.channelId;
       request.channelServerId = speaking.serverId;
@@ -8341,6 +8537,10 @@ export class AgentFramework {
     // delay that isn't a number, or is 0 or less, waits none.
     let remaining = ms > 0 ? ms : 0;
     if (!(remaining > 0)) return;
+    // A removal made before the wait began (from the error policy's own call,
+    // say) found no waker to call, so the wait doesn't begin. A removal during
+    // the wait wakes it (releaseAgentRuntime).
+    if (this.agents.get(agent.name) !== agent) return;
     const since = Date.now();
     const until = since + remaining;
     // What healthSnapshot() and inference:waiting say of the wait: the try it
@@ -8362,7 +8562,10 @@ export class AgentFramework {
     const wakers = this.retryWaitWakers;
     wakers.add(wake);
     checkWindow.wake = () => { ended = true; wake(); };
-    const over = (): boolean => !(remaining > 0) || ended || this.providerAdmissionClosed;
+    // An abandon's mark ends the wait too: an abandon wakes a wait that has
+    // begun, and one made before the wait began (from the error policy's own
+    // call, say) found no waker to call.
+    const over = (): boolean => !(remaining > 0) || ended || checkWindow.abandoned || this.providerAdmissionClosed;
     const every = this.waitingTraceEveryMs;
     let sinceSaid = Number.POSITIVE_INFINITY;
     try {
@@ -9878,7 +10081,7 @@ export class AgentFramework {
   private tunedOutSendNote(agentName: string, channel: ChannelRef): string | undefined {
     try {
       const registry = this.channelRegistry;
-      if (!registry || this.registry.homeChannel(agentName) !== undefined) return undefined;
+      if (!registry || this.registry.homeChannel(agentName) !== undefined || this.channelLogsUnread) return undefined;
       if (registry.getDesiredState(channel.serverId, channel.channelId) !== 'tuned-out') return undefined;
       if (!this.closedChannelNoteOn(agentName)) return undefined;
       // How it ends is tune_out's own refusals' sentence, which names the
@@ -11527,11 +11730,11 @@ export class AgentFramework {
    * bookkeeping of its own, such as handing the context manager the
    * compression tool definitions, as every activation request does.
    * Under the autobiographical strategy, a budget the context can't fit
-   * still throws, as for a committing compile: a dry run skips only
-   * context-manager's post-pick check, and an adaptive fold plan that
-   * doesn't fit then overruns at the middle's emission, with a refusal that
-   * names the tokens and the limit. Windowed passthrough's newest message
-   * alone is the one window that comes back larger than the budget. For a
+   * still throws, as for a committing compile: a dry run meets the same
+   * plan check, and refuses an adaptive fold plan that doesn't fit, with a
+   * refusal that names the plan's tokens and the budget. Windowed
+   * passthrough's newest message alone is the one window that comes back
+   * larger than the budget. For a
    * verdict instead of the refusal, `previewContextSettings` returns
    * context-manager's own at a budget, with the agent's `maxTokens` reserved
    * for the response.
@@ -13174,7 +13377,7 @@ export class AgentFramework {
    * agent nor a task: ending one leaves both running.
    */
   listPolicyEpochs(): PolicyEpoch[] {
-    if (!this.channelRegistry) return [];
+    if (!this.channelRegistry || this.channelLogsUnread) return [];
     const owner = this.registry.primary();
     const epochs: PolicyEpoch[] = [];
     for (const entry of this.channelRegistry.listChannelsRaw()) {
@@ -13679,6 +13882,11 @@ export class AgentFramework {
     // agent's wakes), and neither wake goes to a name that's gone.
     this.eventGate?.agentGone(name);
     this.agents.delete(name);
+    // A turn of the agent's that waits to retry reaches its check now, and
+    // not when the policy's delay runs out (a delay can have no end): the
+    // check finds the agent gone and ends the turn, which gives back its
+    // admission.
+    this.checkAhead.get(agent)?.wake?.();
     this.forgetSkipReplyHolds(name);
     this.forgetPresentation(agent);
     this.agentConfigs.delete(name);
@@ -13696,6 +13904,7 @@ export class AgentFramework {
     this.logicalTurnToolCalls.delete(agent);
     this.pendingRequests = this.pendingRequests.filter((request) => request.agentName !== name);
     this.releaseWindowNowOrAfterResume(agent);
+    this.endRemovedTurnTyping(this.openLogical.get(name));
     this.turnRouting.delete(name);
     this.proseSpeechChains.delete(name);
     this.openLogical.delete(name);
@@ -14394,7 +14603,7 @@ export class AgentFramework {
    * turn's rejection never carries a provider's message: a provider's failure
    * is told by membrane's type and the HTTP status, a safety failure only as
    * a request that couldn't be completed, a progress bound's cut, a stream's
-   * abort and context-manager's refusal of a compile in their own words, and
+   * abort or silent close and context-manager's refusal of a compile in their own words, and
    * any other failure as the turn failing. Where an error ended the turn, the
    * rejection's `cause` is a bounded copy of it: a plain `Error` with its
    * `name`, its message and stack cut to 2,000 characters, and, from a
@@ -14599,7 +14808,7 @@ export class AgentFramework {
         }
       }
       // Mark before cancellation: an adapter may synchronously settle its
-      // iterator, and this physical frame still owns terminal typing/outgoing
+      // iterator, and this physical frame still owns terminal outgoing
       // closure even though the ephemeral name is about to be deregistered.
       this.disposedEphemeralFrames.add(agent);
       // Cancel before deregistration. Adapters may still yield a queued event;
@@ -14628,6 +14837,7 @@ export class AgentFramework {
         // the same (disposeConversationAgent).
         this.activeStreams.delete(agent.name);
         this.pendingAssistantBlocks.delete(agent.name);
+        this.endRemovedTurnTyping(this.openLogical.get(agent.name));
         this.turnRouting.delete(agent.name);
         this.proseSpeechChains.delete(agent.name);
         this.openLogical.delete(agent.name);
@@ -14636,6 +14846,8 @@ export class AgentFramework {
         // deregistered, so disposal must release EventGate liveness itself.
         this.eventGate?.onInferenceEnded(agent.name);
         this.agents.delete(agent.name);
+        // As at a removal (releaseAgentRuntime): a wait to retry ends now.
+        this.checkAhead.get(agent)?.wake?.();
         this.forgetSkipReplyHolds(agent.name);
         this.forgetPresentation(agent);
         this.deadlineCuts.delete(agent.name);
@@ -15333,9 +15545,12 @@ export class AgentFramework {
     'chat:thread': 'Occurred in a thread',
   };
 
-  private answersOn(event: { messageId?: string; tags?: unknown; firstView?: boolean; eventIdAsMessageId?: true }): Pick<InferenceRequest, 'answersMessageId'> {
+  private answersOn(
+    event: { messageId?: string; tags?: unknown; firstView?: boolean; eventIdAsMessageId?: true },
+    source: InboundSource | undefined,
+  ): Pick<InferenceRequest, 'answersMessageId'> & ReturnType<typeof admittedRefusalOrigin> {
     if (!event.messageId || event.eventIdAsMessageId || isMarkerTagged(event.tags, event.firstView === true)) return {};
-    return { answersMessageId: event.messageId };
+    return { answersMessageId: event.messageId, ...admittedRefusalOrigin(source, event.tags, event.firstView) };
   }
 
   /**
@@ -15384,27 +15599,29 @@ export class AgentFramework {
    * message, and that reached a request, out of what the agent is sent,
    * whoever wrote it, with the rest of its exchange (the tool_use turn
    * paired with a tool result, and the whole of a body stored in shards).
-   * With `carried` (the stored bodies a refused request's compile carried,
-   * by each body's first message id), only a message that request carried
-   * counts, or the stored result of a call it carried, which goes with that
-   * call as one exchange when that pair is found or proven (below; if not,
-   * the call goes alone and the result stays); a row that carries nothing a request sends
-   * (asNextRequestCarries) is passed over and left in place. It adds no
-   * marker; the caller keeps one consolidated marker for the episode
-   * (updateRewindMarker). The returned record's descriptor says what was
-   * set aside and its size, never the content. Returns null when nothing
-   * that counts is left.
+   * With `carried`, only a message that the refused or failed request carried
+   * counts. `carried` holds the stored bodies that the request's compile
+   * carried, by each body's first message id, and the rows that its stream
+   * added since. The stored result of a call that the request carried counts
+   * too. It goes with that call as one exchange when the pair is found or
+   * proven (below). If not, the call goes alone and the result stays. A row
+   * that carries nothing a request sends (asNextRequestCarries) is passed
+   * over and left in place. It adds no marker; the caller keeps one
+   * consolidated marker for the episode (updateRewindMarker). The returned
+   * record's descriptor says what was set aside and its size, never the
+   * content. Returns null when nothing that counts is left.
    *
    * On a presented window (#291) the shed is the window's: the newest rows
    * of the agent's own window, in its order, leave it as an undone turn's
    * do (retractRows with `undone`), so no presentation point brings them
    * back, and the record keeps them, as the marker says. No other agent's
-   * window, nor its cache prefix or signed thinking, changes. A row the
-   * agent is never sent is passed over: a system_change row, a row a
-   * tune-out holds from residents (for an agent whose window leaves them
-   * out), and another agent's stored context injection. On a window that is
-   * still the record, the rows are removed from it, as before the index,
-   * and leave every other window that held them.
+   * window, nor its cache prefix or signed thinking, changes. On a window
+   * that is still the record, the shed removes the rows from the record, as
+   * before the index, and they leave every other window that held them. In
+   * either mode, the shed passes over a system_change row, which is the
+   * host's, and a row that the agent is never sent: a row that a tune-out
+   * holds from residents (for an agent whose view leaves them out), and
+   * another agent's stored context injection.
    *
    * A tool result is paired with the tool_use body right before it. On a
    * presented window, and only there, system notices between a result body
@@ -15424,14 +15641,14 @@ export class AgentFramework {
     const typeOf = (b: unknown) => (b as { type?: string }).type;
     const hasBlock = (m: { content?: unknown } | undefined, t: string) =>
       Array.isArray(m?.content) && (m!.content as unknown[]).some((b) => typeOf(b) === t);
-    // In the window, the rows the agent is sent: a held row is in a
-    // resident's written-down window and left out by its view, as another
-    // agent's injection is (agentSees, the one rule main's #853 asks
-    // everywhere), and a system_change row is the host's.
+    // A row the shed passes over: a system row or a system_change row, which
+    // are the host's, and a row the agent isn't sent. Its compile reads its
+    // window, or in legacy mode the record, through one view: a resident's
+    // view leaves out a held row, as it leaves out another agent's injection
+    // (agentSees, the one rule main's #853 asks everywhere).
     const passedOver = (m: StoredMessage): boolean => {
       const meta = (m.metadata ?? {}) as Record<string, unknown>;
       if (meta.system) return true;
-      if (!windowed) return false;
       return hasBlock(m, 'system_change') || !this.agentSees(agent, m.metadata);
     };
     // The tool_use body a result body starting at `start` is paired with:
@@ -15468,21 +15685,38 @@ export class AgentFramework {
     // add a marker here; the caller keeps one consolidated marker
     // (updateRewindMarker).
     const wasCarried = (from: number, to: number) => !carried || all.slice(from, to + 1).some((m) => carried.has(m.id));
-    const callCarried = (start: number) => {
+    // A result body answers a carried call when any tool_result in it names,
+    // by its toolUseId, a tool_use of the call body before it. The body then
+    // goes with the call, so no result is left without its call.
+    const answersCarriedCall = (start: number, body: readonly StoredMessage[]) => {
+      const blocks = (rows: readonly StoredMessage[], t: string) => rows
+        .flatMap((m) => (Array.isArray(m.content) ? m.content : []) as unknown[])
+        .filter((blk) => typeOf(blk) === t);
+      const answers = blocks(body, 'tool_result').map((blk) => (blk as { toolUseId?: unknown }).toolUseId);
+      if (answers.length === 0) return false;
       const turn = callBefore(start);
-      return turn !== null && wasCarried(turn.from, turn.to);
+      if (turn === null || !wasCarried(turn.from, turn.to)) return false;
+      const calls = new Set(blocks(all.slice(turn.from, turn.to + 1), 'tool_use').map((blk) => (blk as { id?: unknown }).id));
+      return answers.some((id) => typeof id === 'string' && calls.has(id));
     };
     let idx = -1;
+    // The shard the walk took: the body's last, or an earlier one when the
+    // shards after it are passed over.
+    let taken = -1;
     for (let i = all.length - 1; i >= 0; i--) {
-      const { from: start } = bodyRangeIn(all, i);
+      const { from: start, to: end } = bodyRangeIn(all, i);
       const body = all.slice(start, i + 1);
-      const resultOfCarriedCall = body.some((m) => hasBlock(m, 'tool_result')) && callCarried(start);
-      // A row the agent is never sent is passed over, unless it is the
-      // stored result of a call the request carried: the exchange goes whole.
+      const resultOfCarriedCall = carried !== undefined && answersCarriedCall(start, body);
+      // A row that passedOver names is passed over, unless it is the stored
+      // result of a call the request carried: the exchange goes whole.
+      // With no record of what the request carried, no call counts as carried here.
       if (passedOver(all[i]!) && !resultOfCarriedCall) continue;
       if (!body.every((m) => !Array.isArray(m.content) || asNextRequestCarries(m.content) === null)
         && (wasCarried(start, i) || resultOfCarriedCall)) {
-        idx = i; break;
+        // A later shard can be passed over while this one is taken. The body
+        // still goes whole, to its last shard: a removal that ended inside it
+        // would split it, and context-manager refuses that.
+        idx = end; taken = i; break;
       }
       i = start;
     }
@@ -15499,7 +15733,12 @@ export class AgentFramework {
     };
 
     const content = members.flatMap((m) => (Array.isArray(m.content) ? m.content : []));
-    const toolBlocks = content.filter((b) => typeOf(b) === 'tool_result');
+    // A tool result pairs the body with the call before it only from a shard
+    // the walk took. A result in a passed-over shard after it goes with the
+    // body, and takes no call.
+    const toolBlocks = all.slice(first, taken + 1)
+      .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+      .filter((b) => typeOf(b) === 'tool_result');
     const images = content.filter((b) => typeOf(b) === 'image').length;
     const textLen = content
       .filter((b) => typeOf(b) === 'text')
@@ -16767,8 +17006,38 @@ export class AgentFramework {
   private async followBranchMove(except?: string, sameBranch = false): Promise<ManagerReinitFailure[]> {
     let failures: ManagerReinitFailure[] = [];
     try {
-      this.subconsciousAnchor?.branchMoved(this.tuneOutCoordinator?.activeEpochIds());
-      this.tuneOutCoordinator?.branchMoved(sameBranch);
+      const reads = !sameBranch || this.channelLogsUnread;
+      const held = reads ? this.tuneOutCoordinator?.heldEpochs() : undefined;
+      let holdsFollow = reads;
+      if (reads) {
+        try {
+          this.channelRegistry?.branchMoved();
+          if (this.channelLogsUnread) {
+            this.channelLogsUnread = false;
+            console.error('[operator] the channel decisions of the branch moved to were read again');
+            this.opsAlert('channel-logs-unread-clear', 'framework', 'the channel decisions of the branch moved to were read again', { skipLog: true, key: String(this.channelLogsUnreadSince) });
+          }
+        } catch (error) {
+          holdsFollow = false;
+          if (!this.channelLogsUnread) this.channelLogsUnreadSince = Date.now();
+          this.channelLogsUnread = true;
+          const unread = "the channel decisions of the branch moved to couldn't be read, so this host records no channel decision, no tune-out holds a message, "
+            + 'and the agent can\'t open, close, decline or tune out a channel, '
+            + 'until switchBranch() to the current branch, a later move or a start reads them';
+          console.error(`[operator] ${unread}:`, error);
+          this.opsAlert('channel-logs-unread', 'framework', `${unread}: ${error instanceof Error ? error.message : String(error)}`,
+            { key: String(this.channelLogsUnreadSince) });
+        }
+      }
+      this.tuneOutCoordinator?.branchMoved(sameBranch, holdsFollow ? held : undefined, reads && !holdsFollow);
+      if (reads) this.remarkKeptWrites();
+      let active: string[] | undefined;
+      try {
+        active = this.tuneOutCoordinator?.activeEpochIds();
+      } catch (error) {
+        console.error("[operator] the tune-outs of the branch moved to could not be read, so the subconscious's window keeps every start it waits to fix:", error);
+      }
+      this.subconsciousAnchor?.branchMoved(active, sameBranch && !holdsFollow);
       if (!sameBranch) {
         this.redoStacks.clear();
         this.coalescingStore?.branchMoved(this.storedCoalescing());
@@ -16792,6 +17061,13 @@ export class AgentFramework {
         // or leave one in it.
         this.applyForeignRounds(agent);
         if (sameBranch && !this.presents(agent)) this.redoStacks.delete(agent.name);
+      }
+      if (holdsFollow) {
+        this.tuneOutCoordinator?.branchFollowed();
+        if (!this.tuneOutCoordinator && this.tuneOutsOnRecordHere()) {
+          if (this.tuneOutOffered) this.endTuneOutsWithoutCoordinator();
+          else this.releaseTuneOutsWithoutReader();
+        }
       }
       return failures;
     } catch (error) {
@@ -17559,7 +17835,7 @@ export class AgentFramework {
     // Read defensively, as releaseSurgeryHeldWrites is.
     const kept = this.heldForRecovery;
     if (!kept || kept.size === 0) return;
-    const recovered: SurgeryHeldWrite[] = [];
+    const recovered: HeldEntry[] = [];
     for (const [agentName, writes] of [...kept]) {
       if (failures.some((failure) => failure.agentName === agentName)) continue;
       kept.delete(agentName);
@@ -17569,8 +17845,8 @@ export class AgentFramework {
         continue;
       }
       console.error(
-        `[surgery] agent=${agentName}: its context manager is re-initialized, so the ${writes.length} write(s) kept in ` +
-        "memory for it while it refused its work go to the move's release, ahead of the writes its hold keeps",
+        `[surgery] agent=${agentName}: its context manager is re-initialized, so the ${keptEntriesNamed(writes)} kept in ` +
+        "memory for it while it refused its work go to the move's release, ahead of what its hold keeps",
       );
       appendAll(recovered, writes);
     }
@@ -17590,7 +17866,7 @@ export class AgentFramework {
    * its work (heldForRecovery), behind the writes already kept for it. The
    * first one kept is logged with the refusal that began the wait.
    */
-  private keepForRecovery(agentName: string, write: SurgeryHeldWrite, refusal?: unknown): void {
+  private keepForRecovery(agentName: string, write: HeldEntry, refusal?: unknown): void {
     const kept = this.heldForRecovery.get(agentName);
     if (kept) {
       kept.push(write);
@@ -17598,7 +17874,7 @@ export class AgentFramework {
     }
     this.heldForRecovery.set(agentName, [write]);
     console.error(
-      `[surgery] agent=${agentName}: its context manager refuses its work, so this write for it, and each one after it, ` +
+      `[surgery] agent=${agentName}: its context manager refuses its work, so this ${'mutation' in write ? (write.mutation.kind === 'edit' ? 'edit' : 'removal') : 'write'} for it, and each one after it, ` +
       'waits in memory until a branch move (switchBranch, rollback or suppression) re-initializes it and stores them ' +
       '(a restart loses them, except mail, which stays held in the registry)' +
       (refusal === undefined ? '' : `: ${errorMessage(refusal)}`),
@@ -17632,16 +17908,16 @@ export class AgentFramework {
    * that writes at every alert).
    */
   private reportHeldWritesAtStop(): void {
-    const told = new Set<SurgeryHeldWrite>();
+    const told = new Set<HeldEntry>();
     for (let round = 0; round < 4; round++) {
       if (!this.reportHeldWritesOnce(told)) return;
     }
   }
 
   /** One round of reportHeldWritesAtStop: tells the writes kept in memory that aren't in `told`, adding them; whether any was. */
-  private reportHeldWritesOnce(told: Set<SurgeryHeldWrite>): boolean {
+  private reportHeldWritesOnce(told: Set<HeldEntry>): boolean {
     // Read defensively, as releaseSurgeryHeldWrites is.
-    const kept = new Map<string, { recovery: SurgeryHeldWrite[]; hold: SurgeryHeldWrite[] }>();
+    const kept = new Map<string, { recovery: HeldEntry[]; hold: HeldEntry[] }>();
     const entry = (agentName: string) => {
       let found = kept.get(agentName);
       if (!found) kept.set(agentName, found = { recovery: [], hold: [] });
@@ -17652,7 +17928,7 @@ export class AgentFramework {
     }
     for (const write of this.surgeryHeldWrites ?? []) {
       if (told.has(write)) continue;
-      entry(write.direct?.agentName ?? write.opts?.forAgent ?? this.primaryAgentName ?? 'the primary').hold.push(write);
+      entry(heldWriteNamed(write) ?? this.primaryAgentName ?? 'the primary').hold.push(write);
     }
     for (const { recovery, hold } of kept.values()) for (const write of [...recovery, ...hold]) told.add(write);
     let any = false;
@@ -17669,12 +17945,17 @@ export class AgentFramework {
           ? [`${hold.length} a ${verb}'s hold still keeps, its operation having outlived stop()'s wait, which are stored only if it releases before the process exits`]
           : []),
       ];
-      const message = `${writes.length === 1 ? '1 write' : `${writes.length} writes`} for ${agentName} kept in memory ` +
-        `${writes.length === 1 ? 'is' : 'are'} not stored by this stop (${parts.join('; ')}). ${told}`;
+      const changes = writes.filter((write): write is HeldMutation => 'mutation' in write);
+      const message = `${keptEntriesNamed(writes)} for ${agentName} kept in memory ` +
+        `${writes.length === 1 ? 'is' : 'are'} not stored by this stop${changes.length > 0 ? `: ${changedRowsNamed(changes)}` : ''} ` +
+        `(${parts.join('; ')}). ${told}`;
       any = true;
       console.error(`[stop] agent=${agentName}: ${message}`);
       this.opsAlert('store-held-lost', agentName, message, {
-        data: { count: writes.length, keptForRecovery: recovery.length, heldBySurgery: hold.length, kinds, mail },
+        data: {
+          count: writes.length, keptForRecovery: recovery.length, heldBySurgery: hold.length, kinds, mail,
+          ...(changes.length > 0 ? { rows: changedRows(changes) } : {}),
+        },
       });
     }
     return any;
@@ -17752,13 +18033,13 @@ export class AgentFramework {
    * logged and counted among the dropped, and the rest still go on. Never
    * throws.
    */
-  private passHeldWritesOn(agentName: string, writes: readonly SurgeryHeldWrite[], opts?: { counted?: boolean }): { passed: number; dropped: number } {
+  private passHeldWritesOn(agentName: string, writes: readonly HeldEntry[], opts?: { counted?: boolean }): { passed: number; dropped: number } {
     let passed = 0;
-    const lost: SurgeryHeldWrite[] = [];
+    const lost: HeldEntry[] = [];
     for (const write of writes) {
       let outcome: 'passed' | 'held' | 'declined' | 'failed' | undefined;
       try {
-        if (passesToPrimary(write.metadata)) {
+        if (!('mutation' in write) && passesToPrimary(write.metadata)) {
           outcome = this.passNoticeToPrimary(agentName, write.metadata, { participant: write.participant, content: write.content });
         }
       } catch (error) {
@@ -17771,14 +18052,14 @@ export class AgentFramework {
     }
     const dropped = lost.length;
     if (dropped > 0) {
-      const line = `${dropped} write(s) kept in memory for ${agentName}, which has ended, ${dropped === 1 ? 'is' : 'are'} ` +
+      const line = `${keptEntriesNamed(lost)} kept in memory for ${agentName}, which has ended, ${dropped === 1 ? 'is' : 'are'} ` +
         "dropped, as no agent reads them now: only a notice its reader could act on, or a module's write, goes to " +
         'the primary in its place';
       console.error(`[surgery] ${line}`);
       if (!opts?.counted) {
         try {
           const { kinds, mail } = heldWritesTold(lost);
-          const message = `${dropped === 1 ? '1 write' : `${dropped} writes`} kept in memory for ${agentName}, which has ` +
+          const message = `${keptEntriesNamed(lost)} kept in memory for ${agentName}, which has ` +
             `ended, ${dropped === 1 ? 'was' : 'were'} never stored and ${dropped === 1 ? 'is' : 'are'} dropped: no agent ` +
             `reads ${dropped === 1 ? 'it' : 'them'} now, and only a notice its reader could act on, or a module's write, ` +
             `goes to the primary in its place${passed > 0 ? ` (${passed} went)` : ''}. Kinds: ` +
@@ -17799,7 +18080,7 @@ export class AgentFramework {
    * agent is the delivery agent's at its release, whichever that is then.
    * `named` is the name the write was kept under, where a caller keys it.
    */
-  private heldWriteTargetGone(write: SurgeryHeldWrite, named = write.direct?.agentName ?? write.opts?.forAgent): string | undefined {
+  private heldWriteTargetGone(write: HeldEntry, named = heldWriteNamed(write)): string | undefined {
     if (named === undefined) return undefined;
     const now = this.agents.get(named);
     return !now || (write.heldFor !== undefined && write.heldFor !== now) ? named : undefined;
@@ -17812,14 +18093,14 @@ export class AgentFramework {
    * neither a later move nor the hold's release meets them. Writes that
    * name no agent stay: they are the delivery agent's at the release.
    */
-  private takeHeldWritesFor(agent: Agent): SurgeryHeldWrite[] {
+  private takeHeldWritesFor(agent: Agent): HeldEntry[] {
     // Read defensively, as releaseSurgeryHeldWrites is.
     const taken = [...(this.heldForRecovery?.get(agent.name) ?? [])];
     this.heldForRecovery?.delete(agent.name);
     const holding = this.surgeryHeldWrites ?? [];
     for (let i = 0; i < holding.length;) {
       const write = holding[i]!;
-      if ((write.direct?.agentName ?? write.opts?.forAgent) === agent.name && (write.heldFor === undefined || write.heldFor === agent)) {
+      if (heldWriteNamed(write) === agent.name && (write.heldFor === undefined || write.heldFor === agent)) {
         holding.splice(i, 1);
         taken.push(write);
       } else {
@@ -17834,18 +18115,20 @@ export class AgentFramework {
     // The writes the hold keeps in memory (surgeryHeldWrites), which its
     // release stores (#291: no queue holds a write).
     const queued = this.surgeryHeldWrites?.length ?? 0;
+    const changes = this.surgeryHeldWrites?.filter((write) => 'mutation' in write).length ?? 0;
     const reinitializing = hold.reinitializing;
     const waitingForMaintenance = reinitializing === undefined && this.maintenanceRunning();
     this.opsAlert('store-held-long', hold.agentName,
       longHoldAlert({
         move: MOVE_NOUNS[hold.verb] ?? hold.verb, agentName: hold.agentName, heldSeconds: Math.round(heldMs / 1000),
-        queued, reinitializing, waitingForMaintenance,
+        queued, changes, reinitializing, waitingForMaintenance,
       }).message,
       {
         data: {
           verb: hold.verb,
           heldMs,
           queued,
+          ...(changes > 0 ? { changes } : {}),
           ...(reinitializing !== undefined ? { reinitializing } : {}),
           ...(waitingForMaintenance ? { waitingForMaintenance } : {}),
         },
@@ -19253,6 +19536,10 @@ export class AgentFramework {
         (r) => !this.quiesced || passesQuiesce(r),
       ) ||
       this.activeStreams.size > 0 ||
+      // Read defensively, as hasTurn reads its fields: tests build a
+      // framework from the prototype and set only the fields they use.
+      (this.activeStartRetries?.size ?? 0) > 0 ||
+      (this.startRetryErrors?.length ?? 0) > 0 ||
       Array.from(this.agents.values()).some((a) => a.state.status !== 'idle')
     ) {
       await this.processNextEvent();
@@ -19771,6 +20058,8 @@ export class AgentFramework {
   }
 
   private async processNextEvent(): Promise<void> {
+    const failed = this.startRetryErrors?.shift();
+    if (failed) throw failed.error;
     // Try to get next process event (with timeout to check running flag)
     const event = this.queue.tryPop();
 
@@ -19798,7 +20087,7 @@ export class AgentFramework {
     // turn; neither can recurse forever through already-resolved promises.
     if (!event) {
       await new Promise((resolve) => setTimeout(resolve, 10));
-    } else if (this.pendingRequests.length > 0 || this.activeStreams.size > 0) {
+    } else if (this.pendingRequests.length > 0 || this.activeStreams.size > 0 || (this.activeStartRetries?.size ?? 0) > 0) {
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
   }
@@ -19858,6 +20147,19 @@ export class AgentFramework {
           agentStatus: agent.state.status,
           result: event.result,
         });
+      } else if (!agent.state.pending.has(event.callId)) {
+        console.warn(
+          `[framework] Dropping tool-result for agent '${event.agentName}' (callId=${event.callId}): ` +
+          `the agent has no pending call with this id.`,
+        );
+        this.emitTrace({
+          type: 'tool:result_dropped',
+          agentName: event.agentName,
+          callId: event.callId,
+          agentStatus: agent.state.status,
+          result: event.result,
+        });
+        return;
       }
       // The round's last pending result: let modules catch up with what the
       // batch's tools did (the workspace scans `on-agent-action` mounts) before
@@ -19980,7 +20282,11 @@ export class AgentFramework {
           }
           if (flushedTurn && replySent === null && !flushedTurn.privateEnd && !flushedTurn.silent
             && pendingBlocks!.some((b) => b.type === 'text' && (b as { text?: string }).text?.trim())) {
-            flushedTurn.unpostedSpeech = true;
+            // A private round's words aren't speech left unposted, but the
+            // notice covers the turn's rounds, so it names them as private
+            // when another round's words were left unposted (#640 R2-1).
+            if (this.privateRoundBlocks.has(pendingBlocks!)) flushedTurn.privateSpeechKept = true;
+            else flushedTurn.unpostedSpeech = true;
           }
           const membraneResults = currentState.toolResults.map(tc =>
             this.toMembraneToolResult(tc.id, tc.result, maxChars, spilled.get(tc.id), tc.name)
@@ -21076,7 +21382,7 @@ export class AgentFramework {
             ...(event.coalescingSubject ? { coalescingSubject: event.coalescingSubject } : {}),
             // Stored for the fork, so its wake reads the row, as a resident's does.
             ...this.readsRowFor(placement, target.name),
-            ...this.answersOn(event),
+            ...this.answersOn(event, source),
           });
         }
         return placement;
@@ -21129,7 +21435,8 @@ export class AgentFramework {
     // (inboundAudience).
     const suppressedBy = decision.suppressed ? { rule: decision.suppressed.rule, eventType: 'mcpl:channel-incoming', source: event.serverId } : undefined;
     const id = this.addMessage('user', incomingContent, AgentFramework.withStoredDigest(metadata, incomingContent), {
-      placement, audience: AgentFramework.inboundAudience(decision), ...(event.mayBeStored ? { mayBeStored: true as const } : {}),
+      placement, audience: AgentFramework.inboundAudience(decision), ...(decision.held ? { heldFrom: [...decision.recipients] } : {}),
+      ...(event.mayBeStored ? { mayBeStored: true as const } : {}),
       ...(suppressedBy ? { suppressedBy } : {}),
     });
     // A write kept in memory (no id yet) is traced once, as it is stored.
@@ -21139,7 +21446,7 @@ export class AgentFramework {
     }
     if (decision.locus) this.noteDeliveredOrPark(event);
     if (!decision.held && !decision.suppressed) {
-      this.considerWakeOnboarding({ serverId: event.serverId, tags: event.tags, gateDecision: decision.gateDecision, recipients: decision.recipients, channelId: event.channelId, ...this.answersOn(event) });
+      this.considerWakeOnboarding({ serverId: event.serverId, tags: event.tags, gateDecision: decision.gateDecision, recipients: decision.recipients, channelId: event.channelId, ...this.answersOn(event, source) });
     }
 
     if (decision.wake) {
@@ -21163,7 +21470,7 @@ export class AgentFramework {
           ...markerMark(event.tags, event.firstView === true),
           ...(event.coalescingSubject ? { coalescingSubject: event.coalescingSubject } : {}),
           ...this.readsRowFor(placement, agentName),
-          ...this.answersOn(event),
+          ...this.answersOn(event, source),
         });
       }
     }
@@ -21290,7 +21597,7 @@ export class AgentFramework {
         ...systemNoticeMark(event.tags),
         ...(event.coalescingSubject ? { coalescingSubject: event.coalescingSubject } : {}),
         ...this.readsRowFor(placement, agent.name),
-        ...this.answersOn(event),
+        ...this.answersOn(event, readInboundSource(messageMetadata)),
       });
     }
     return placement;
@@ -21377,8 +21684,8 @@ export class AgentFramework {
       // flight keeps its calibration estimate.
       // The template's compile runs at context-manager's default budget (none
       // is passed), and a dry run still refuses a budget it can't fit: it
-      // skips only the post-pick check, and an adaptive fold plan that
-      // doesn't fit then overruns at the middle's emission. So a template
+      // meets the plan check that a committing compile meets, and refuses an
+      // adaptive fold plan that doesn't fit. So a template
       // whose fold plan doesn't fit that budget fails the spawn with
       // context-manager's refusal, which names the tokens and the limit, as
       // a committing compile failed it. Only a windowed-passthrough template
@@ -22935,9 +23242,9 @@ export class AgentFramework {
     this.presentation?.retractRemoved(remover, ids, reason);
   }
 
-  private heldWriteOf(p: CoalescingPlacement): { writes: SurgeryHeldWrite[]; at: number } | undefined {
-    const places = (write: SurgeryHeldWrite): boolean =>
-      write.placement === p && !write.opts?.mayBeStored && !write.direct?.mayBeStored;
+  private heldWriteOf(p: CoalescingPlacement): { writes: HeldEntry[]; at: number } | undefined {
+    const places = (write: HeldEntry): boolean =>
+      !('mutation' in write) && write.placement === p && !write.opts?.mayBeStored && !write.direct?.mayBeStored;
     const held = this.surgeryHeldWrites ?? [];
     const at = held.findIndex(places);
     if (at >= 0) return { writes: held, at };
@@ -23137,7 +23444,8 @@ export class AgentFramework {
       // for it.
       const suppressedBy = decision.suppressed ? { rule: decision.suppressed.rule, eventType: 'mcpl:push-event', source: event.serverId } : undefined;
       const id = this.addMessage('user', content, AgentFramework.withStoredDigest(metadata, content), {
-        placement, audience: AgentFramework.inboundAudience(decision), ...(event.mayBeStored ? { mayBeStored: true as const } : {}),
+        placement, audience: AgentFramework.inboundAudience(decision), ...(decision.held ? { heldFrom: [...decision.recipients] } : {}),
+        ...(event.mayBeStored ? { mayBeStored: true as const } : {}),
         ...(suppressedBy ? { suppressedBy } : {}),
       });
       // A write kept in memory (no id yet) is traced once, as it is stored.
@@ -23148,10 +23456,14 @@ export class AgentFramework {
     } else {
       console.error(`[heartbeat] ${event.serverId}: accepted silent scheduled wake ${logValue(event.eventId ?? '')}`);
     }
+    const answer = this.answersOn({
+      messageId: typeof event.origin?.messageId === 'string' ? event.origin.messageId : undefined,
+      tags: event.tags, firstView: event.firstView,
+    }, silentHeartbeat ? undefined : source);
     if (!silentHeartbeat && !decision.held && !decision.suppressed) {
       this.considerWakeOnboarding({
         serverId: event.serverId, tags: event.tags, gateDecision: decision.gateDecision, recipients: decision.recipients, channelId: triggerChannel?.channelId,
-        ...this.answersOn({ messageId: typeof event.origin?.messageId === 'string' ? event.origin.messageId : undefined, tags: event.tags, firstView: event.firstView }),
+        ...answer,
       });
     }
 
@@ -23181,7 +23493,7 @@ export class AgentFramework {
           } : {}),
           ...(event.coalescingSubject ? { coalescingSubject: event.coalescingSubject } : {}),
           ...this.readsRowFor(placement, agentName),
-          ...(triggerChannel ? this.answersOn({ messageId: typeof event.origin?.messageId === 'string' ? event.origin.messageId : undefined, tags: event.tags, firstView: event.firstView }) : {}),
+          ...(triggerChannel ? answer : {}),
         });
       }
     }
@@ -23526,6 +23838,7 @@ export class AgentFramework {
           const channels = pair ? wakeChannelsOf(pair) : undefined;
           if (channels) kept.wakeChannels = channels;
           if (pair) {
+            Object.assign(kept, mergeRefusalOrigins(pair));
             const rows = this.mergedBatchRows(kept.agentName, pair);
             if (rows) (kept as MarkedRequest)[BATCH_ROWS] = rows;
             else delete (kept as MarkedRequest)[BATCH_ROWS];
@@ -23814,6 +24127,7 @@ export class AgentFramework {
       const batchOnly = !budgetRestart && requests.every((r) => r.coalescingBatch === true && !!r.coalescingSubject);
       const merged: MarkedRequest = {
         ...trigger,
+        ...mergeRefusalOrigins(requests),
         coalescingBatch: batchOnly || undefined,
         coalescingBatchSubjects: batchOnly
           ? [...new Set(requests.flatMap((r) => r.coalescingBatchSubjects ?? [r.coalescingSubject!]))]
@@ -23976,9 +24290,9 @@ export class AgentFramework {
    * sends nothing else, 'kept', its plain speech is kept and counted
    * instead); a
    * deliberate silence (skip_reply, a silent turn, or a private think in
-   * the same native round, where that policy applies: an XML-mode round has
-   * no verbatim content to route live, so its prose is routed at the turn's
-   * end as ordinary speech) keeps it private —
+   * the same round, where that policy applies: an XML-mode round has no
+   * verbatim content to route live, so the turn's end drops its prose by the
+   * round's place) keeps it private —
    * counted for the receipt, never drafted, but where `round.skipHold` asks
    * for a skip_reply round's text as drafts (sameRoundSkipReplyTextPolicy).
    * `segments` are the runs exactly as written (splitProseRuns), so a draft
@@ -25220,13 +25534,17 @@ export class AgentFramework {
         [{
           type: 'text',
           text: `[${NOTICE_TAG.speechNotPosted}] Nothing you wrote before your tool calls in the rounds just above was posted. ` +
-            `If any of it should go out, send it again.`,
+            (routing.privateSpeechKept
+              ? 'What you wrote beside think in those rounds stays private under your same-round think policy, so leave it ' +
+                'out; if anything else should go out, send it again.'
+              : 'If any of it should go out, send it again.'),
         }],
         { system: true, kind: 'speech-not-posted' } as MessageMetadata,
         undefined,
         present,
       );
       delete routing.unpostedSpeech;
+      delete routing.privateSpeechKept;
     } catch (err) {
       console.error(`[speech-not-posted] could not record the notice for ${agent.name}:`, err);
     }
@@ -26035,6 +26353,7 @@ export class AgentFramework {
     // suites build one, holds none.
     const queue = this.surgeryHeldWrites;
     const lost = new Map<string, { writes: SurgeryHeldWrite[]; unknown: WriteOutcomeUnknownError[]; reason: string }>();
+    const unapplied = new Map<string, { mutations: HeldMutation[]; reason: string }>();
     let replayed = 0;
     this.replayingHeld = true;
     try {
@@ -26044,7 +26363,9 @@ export class AgentFramework {
       // hold begun meanwhile (a listener's move) keeps the rest for its own
       // release, the write it met at their head.
       while (queue && queue.length > 0 && !this.surgeryHold) {
-        if (this.replayHeldWrite(queue[0]!, queue, lost)) replayed++;
+        const write = queue[0]!;
+        if ('mutation' in write) this.replayHeldMutation(write, queue, unapplied);
+        else if (this.replayHeldWrite(write, queue, lost)) replayed++;
       }
     } finally {
       this.replayingHeld = false;
@@ -26053,6 +26374,7 @@ export class AgentFramework {
       console.error(`[surgery] ${replayed} write(s) held while the store was held were replayed in arrival order`);
     }
     for (const [agentName, { writes, unknown, reason }] of lost) this.tellHeldWritesLost(agentName, writes, unknown, reason);
+    for (const [agentName, { mutations, reason }] of unapplied) this.tellHeldMutationsUnapplied(agentName, mutations, reason);
     // A tune-out's cancel asked for while the writes were held waited for
     // them (writesHeld): with them stored, or told of where storing one
     // failed, its release is stored too, before the epoch's end is
@@ -26073,6 +26395,45 @@ export class AgentFramework {
     }
   }
 
+  private replayHeldMutation(write: HeldMutation, queue: HeldEntry[], unapplied: Map<string, { mutations: HeldMutation[]; reason: string }>): void {
+    const at = queue.indexOf(write);
+    if (at >= 0) queue.splice(at, 1);
+    const gone = this.heldWriteTargetGone(write);
+    if (gone !== undefined) {
+      this.passHeldWritesOn(gone, [write]);
+      return;
+    }
+    const agent = write.heldFor;
+    const { mutation } = write;
+    const what = `${mutation.kind === 'edit' ? 'an edit' : 'a removal'} of row ${mutation.id}`;
+    try {
+      if (!this.storeOrKeepMutation(agent, mutation, () => ({ ...write, heldAt: Date.now(), heldOrder: ++this.heldWritesKept }), true)) {
+        console.error(`[surgery] ${what}, kept in memory, found no such row on the branch the move landed on (that branch doesn't hold it, or an earlier change applied at this release removed it), so it is skipped`);
+      }
+    } catch (error) {
+      console.error(`[surgery] ${what}, kept in memory, threw at the release, and may or may not have taken effect:`, error);
+      const entry = unapplied.get(agent.name) ?? { mutations: [], reason: thrownText(error) };
+      entry.mutations.push(write);
+      unapplied.set(agent.name, entry);
+    }
+  }
+
+  private tellHeldMutationsUnapplied(agentName: string, mutations: readonly HeldMutation[], reason: string): void {
+    const { kinds, told } = heldWritesTold(mutations);
+    const one = mutations.length === 1;
+    const message = `${keptEntriesNamed(mutations)} of stored rows for ${agentName}, kept in memory until a surgery's release, ` +
+      `threw when applied there: ${changedRowsNamed(mutations)}. Whether ${one ? 'it' : 'each'} took effect isn't known. ` +
+      `${one ? 'The error' : 'The first error'}: ${reason}. ${told}`;
+    console.error(`[surgery] agent=${agentName}: ${message}`);
+    this.opsAlert('store-held-lost', agentName, message, {
+      key: 'mutations',
+      data: {
+        count: mutations.length, keptForRecovery: 0, heldBySurgery: mutations.length, kinds, mail: 0, mayBeApplied: mutations.length,
+        rows: changedRows(mutations),
+      },
+    });
+  }
+
   /**
    * One write of releaseSurgeryHeldWrites's replay, the head of `queue`,
    * stored by the path it was held on; one that fails is noted in `lost`,
@@ -26086,7 +26447,7 @@ export class AgentFramework {
    */
   private replayHeldWrite(
     write: SurgeryHeldWrite,
-    queue: SurgeryHeldWrite[],
+    queue: HeldEntry[],
     lost: Map<string, { writes: SurgeryHeldWrite[]; unknown: WriteOutcomeUnknownError[]; reason: string }>,
   ): boolean {
     const target = write.direct ? this.agents.get(write.direct.agentName) : this.deliveryAgent(write.opts?.forAgent);
@@ -26341,7 +26702,8 @@ export class AgentFramework {
    * leaves for `compile()`. Each source's stored kind (isStoredKind), by
    * namespace, is one unit. A unit is skipped, neither stored nor placed,
    * when the copy the agent will read as that namespace's current one has
-   * every part of it with the same content: the newest copy this agent
+   * every part of it with the same content, and the same source reference
+   * where a part names one (unitHash): the newest copy this agent
    * stored since its last request compiled to send, where a start stored one
    * and its compile then didn't record, as when it threw
    * (Agent.unsentInjection), and otherwise the
@@ -26391,7 +26753,9 @@ export class AgentFramework {
       // is stored again rather than left older than it.
       const newest = agent.unsentInjection(namespace) ?? agent.renderedInjection(namespace);
       if (newest?.whole && newest.contentHash === contentHash) continue;
-      unit.forEach((row, part) => marks.set(row.at, { agent: agent.name, namespace, contentHash, part, parts: unit.length }));
+      unit.forEach((row, part) => marks.set(row.at, {
+        agent: agent.name, namespace, contentHash, part, parts: unit.length, ...(row.source ? { source: row.source } : {}),
+      }));
     }
     return {
       rows: asRows.filter((row) => marks.has(row.at))
@@ -26510,6 +26874,36 @@ export class AgentFramework {
     if (routing.typing !== undefined && !sameChannel(routing.typing, channel)) this.channelRegistry?.stopTyping(routing.typing);
     this.channelRegistry?.startTyping(channel);
     routing.typing = channel;
+  }
+
+  /**
+   * A turn stops the typing that it shows itself, and none that a newer
+   * stream under its agent's name shows at the same address: an error
+   * policy's retry, which continues the turn's routing, or an agent that took
+   * the name, whose routing is its own. `frame` is the stopping frame's agent,
+   * with its stream's id at a stream's teardown.
+   */
+  private stopTurnTyping(routing: TurnRouting | undefined, frame?: { agent: Agent; streamId?: number }): void {
+    const typing = routing?.typing;
+    if (typing === undefined) return;
+    if (frame) {
+      const latest = this.turnRouting?.get(frame.agent.name);
+      const newer = this.agents?.get(frame.agent.name) !== frame.agent ? (latest !== routing ? latest : undefined)
+        : frame.streamId !== undefined && frame.agent.streamId !== frame.streamId ? latest : undefined;
+      if (newer?.typing !== undefined && sameChannel(newer.typing, typing)) return;
+    }
+    this.channelRegistry?.stopTyping(typing);
+  }
+
+  /**
+   * A removal's stop of its agent's open turn: the turn ends with its agent,
+   * so its record of where it types goes too, and the agent's late frame has
+   * nothing left to stop there. No newer stream can hold the name while a
+   * removal runs, so it stops without the check.
+   */
+  private endRemovedTurnTyping(routing: TurnRouting | undefined): void {
+    this.stopTurnTyping(routing);
+    if (routing) delete routing.typing;
   }
 
   private heardSince(agent: Agent, routing: TurnRouting, read: number): boolean {
@@ -28137,6 +28531,7 @@ export class AgentFramework {
     trigger?: InferenceRequest,
     attempt = 0,
     providerGateAlreadyHeld = false,
+    awaitedByFrame = false,
   ): Promise<void> {
     if (attempt === 0) this.deadlineCuts.delete(agent.name);
     const ownsProviderGate = this.registry.ownsProviderScheduling(agent.name);
@@ -28160,6 +28555,13 @@ export class AgentFramework {
           // its admission given back.
           if (parkedContinuation && !this.parkedContinuations.delete(trigger)) return;
           if (this.providerAdmissionClosed) {
+            this.releasePrimaryProviderGate(agent.name);
+            return;
+          }
+          // An agent removed or replaced during the park starts nothing: its
+          // start would read the name's incarnation now, which a successor's
+          // may be, and its events would go out under that successor's name.
+          if (this.agents.get(agent.name) !== agent) {
             this.releasePrimaryProviderGate(agent.name);
             return;
           }
@@ -28240,9 +28642,8 @@ export class AgentFramework {
     // boundary without the scheduler: a wait recorded meanwhile, by its own
     // auxiliary call or a non-retryable failure, binds them here too. An
     // ephemeral run records nothing, so nothing binds it here. A frame whose
-    // agent was replaced or removed (a fork disposed while its retry slept)
-    // installs no hold: its turn is dropped after the compile, as main drops
-    // any such turn.
+    // agent was replaced or removed installs no hold: its turn is dropped
+    // after the compile, as main drops any such turn.
     if (!this.ephemeralRuns.has(agent.name) && this.agents.get(agent.name) === agent) {
       const wait = this.providerWaits?.active(agent.name, agent.model);
       if (wait && this.holdForProviderWait(agent, wait, trigger ? [trigger] : [])) {
@@ -28270,7 +28671,8 @@ export class AgentFramework {
     // it permanently requeues every wake for the agent (the 'idle+turn-alive'
     // wedge — worse than any single lost turn). Ownership is handed off
     // exactly once, to driveStream, the moment the stream handle is
-    // registered; on every other exit — including a throw from the turn-start
+    // registered, or to a failed start's retry as its wait begins; on every
+    // other exit — including a throw from the turn-start
     // flush, recordTurnCheckpoint, or locus resolution, none of which the
     // inner catch covers (ENOSPC-class store writes live there) — the finally
     // clears our own token. Token-matched, so when a retry frame has replaced
@@ -28290,33 +28692,9 @@ export class AgentFramework {
     this.checkAhead.set(agent, checkWindow);
     let tokenHandedOff = false;
     try {
-      tokenHandedOff = await this.beginAgentTurn(agent, trigger, attempt, turnToken, ownsProviderGate, checkWindow);
+      tokenHandedOff = await this.beginAgentTurn(agent, trigger, attempt, turnToken, ownsProviderGate, checkWindow, awaitedByFrame);
     } catch (error) {
-      this.failedLastTurnAt.set(agent, Date.now());
-      // A throw outside the stream's own failure handling (the checkpoint,
-      // locus resolution, the typing indicator) drops this start's trigger,
-      // and nothing retries or holds it. The agent's open logical turn is the
-      // one this start was opening, continuing or resuming, so it ends here,
-      // as a terminal failure in beginAgentTurn's own catch ends its turn:
-      // the next start opens a turn of its own rather than continuing this
-      // one's routing, and an ephemeral run fails with the error rather than
-      // waiting out its watchdog. A silent start has no part in an open turn.
-      if (!trigger?.suppressProse) {
-        const err = error instanceof Error ? error : new Error(String(error));
-        this.settleAgent(agent.name, {
-          stopReason: 'exhausted', speech: '', error: failureWords(err), cause: err,
-        }, this.openLogical.get(agent.name));
-      }
-      this.endStatedWaitRun(agent.name);
-      // The agent's window at the event gate ends here too, while this start
-      // still holds the turn token, as at the provider-wait hold above. A
-      // start that resumes a turn (a budget restart, a tool-result-guard
-      // retry) arrives with the window its predecessor kept open for it, and
-      // a start that got as far as the typing indicator has taken the window
-      // itself. No frame would close it otherwise, and while it is open every
-      // gate event buffers, for every agent. A newer start holding the token
-      // owns the window now, so it's left alone.
-      if (this.activeTurnTokens.get(agent.name) === turnToken) this.eventGate?.onInferenceEnded(agent.name);
+      this.endThrownStart(agent, trigger, turnToken, error);
       throw error;
     } finally {
       // This start's checks are behind it, whether it handed its turn to a
@@ -28335,6 +28713,49 @@ export class AgentFramework {
       // enter only at the agent's next start.
       if (!tokenHandedOff) this.presentAtEndOf(agent);
     }
+  }
+
+  private keepStartRetryError(error: unknown): void {
+    if (this.stopReadStartRetryErrors) console.error('Error in event loop:', error);
+    else this.startRetryErrors.push({ error });
+  }
+
+  private endStartWindow(agentName: string, turnToken: number): void {
+    if (this.activeTurnTokens.get(agentName) === turnToken || !this.hasTurn(agentName)) this.eventGate?.onInferenceEnded(agentName);
+  }
+
+  /**
+   * A throw outside the stream's own failure handling (the checkpoint,
+   * locus resolution, the typing indicator, a failed start's retry before
+   * its own start took over) drops the start's trigger, and nothing retries
+   * or holds it. The agent's open logical turn is the one the start was
+   * opening, continuing or resuming, so it ends here, as a terminal failure
+   * in beginAgentTurn's own catch ends its turn: the next start opens a turn
+   * of its own rather than continuing this one's routing, and an ephemeral
+   * run fails with the error rather than waiting out its watchdog. A silent
+   * start has no part in an open turn.
+   */
+  private endThrownStart(agent: Agent, trigger: InferenceRequest | undefined, turnToken: number, error: unknown): void {
+    this.failedLastTurnAt.set(agent, Date.now());
+    if (this.agents.get(agent.name) === agent) {
+      if (!trigger?.suppressProse) {
+        const err = error instanceof Error ? error : new Error(String(error));
+        this.stopTurnTyping(this.openLogical?.get(agent.name), { agent });
+        this.settleAgent(agent.name, {
+          stopReason: 'exhausted', speech: '', error: failureWords(err), cause: err,
+        }, this.openLogical?.get(agent.name));
+      }
+      this.endStatedWaitRun(agent.name);
+    }
+    // The agent's window at the event gate ends here too, while this start
+    // still holds the turn token, as at the provider-wait hold. A start that
+    // resumes a turn (a budget restart, a tool-result-guard retry) arrives
+    // with the window its predecessor kept open for it, and a start that got
+    // as far as the typing indicator has taken the window itself. No frame
+    // would close it otherwise, and while it is open every gate event
+    // buffers, for every agent. A newer start holding the token owns the
+    // window now, so it's left alone.
+    this.endStartWindow(agent.name, turnToken);
   }
 
   /**
@@ -28420,8 +28841,10 @@ export class AgentFramework {
     } else {
       const owner = this.activeTurnTokens.get(agentName);
       this.abortDroppedTurn(agentName, owner ?? -1,
-        drop.kind === 'dropped' ? (drop.reason ?? CONTINUATION_DROPPED) : drop.kind === 'caller' ? (drop.reason ?? 'user') : drop.kind, startedAt);
-      this.channelRegistry?.stopTyping();
+        drop.kind === 'dropped' ? (drop.reason ?? CONTINUATION_DROPPED) : drop.kind === 'caller' ? (drop.reason ?? 'user') : drop.kind, startedAt,
+        this.registry.ref(agentName).incarnation);
+      const routing = this.openLogical?.get(agentName) ?? this.turnRouting?.get(agentName);
+      this.stopTurnTyping(routing, agent ? { agent } : undefined);
       if (agent) {
         agent.toolResultGuard.recovering = false;
         if (agent.toolResultGuard.hasPending) {
@@ -28432,7 +28855,6 @@ export class AgentFramework {
           }
         }
       }
-      const routing = this.openLogical.get(agentName) ?? this.turnRouting.get(agentName);
       if (routing) this.endDroppedTurn(agentName, routing);
       this.eventGate?.onInferenceEnded(agentName);
       // A registered ephemeral run's caller waits on the run's settle, which
@@ -28454,11 +28876,11 @@ export class AgentFramework {
    * [speech-not-posted] notice, for speech the turn's rounds left unposted.
    * True when it ended the turn.
    */
-  private endFailureAtStop(agentName: string, turnToken: number, startedAt: number, routing: TurnRouting): boolean {
+  private endFailureAtStop(agentName: string, turnToken: number, startedAt: number, routing: TurnRouting, incarnation: number): boolean {
     if (!this.providerAdmissionClosed) return false;
     const ending = this.agents?.get(agentName);
     if (ending) this.nameUnpostedSpeech(ending, routing);
-    this.abortDroppedTurn(agentName, turnToken, RETRY_CANCELLED_BY_STOP, startedAt);
+    this.abortDroppedTurn(agentName, turnToken, RETRY_CANCELLED_BY_STOP, startedAt, incarnation);
     return true;
   }
 
@@ -28470,9 +28892,9 @@ export class AgentFramework {
    * find the held retry (abortInference's drop), not a window nothing will
    * collect.
    */
-  private endHeldStart(agent: Agent, checkWindow: CheckWindow, turnToken: number, startedAt: number, routing: TurnRouting): void {
+  private endHeldStart(agent: Agent, checkWindow: CheckWindow, turnToken: number, startedAt: number, routing: TurnRouting, incarnation: number): void {
     if (this.checkAhead.get(agent) === checkWindow) this.checkAhead.delete(agent);
-    this.endFailureAtStop(agent.name, turnToken, startedAt, routing);
+    this.endFailureAtStop(agent.name, turnToken, startedAt, routing, incarnation);
     this.eventGate?.onInferenceEnded(agent.name);
   }
 
@@ -28483,18 +28905,22 @@ export class AgentFramework {
    * gets inference:aborted with `reason`, and lastInference records its end
    * as driveStream's would, when the record is still this turn's. Nothing of
    * the kind when another turn of this agent's name holds the turn token (one
-   * begun by a replacement agent object): the event and the record carry only
-   * the name, so this frame's would end that newer turn instead.
+   * begun by a replacement agent object), or when a later incarnation than
+   * `incarnation`, the name's as the turn started, has taken the name since:
+   * the event and the record carry only the name, so this frame's would end
+   * that newer turn instead. Returns whether the turn got its event.
    */
-  private abortDroppedTurn(agentName: string, turnToken: number, reason: string, startedAt: number): void {
+  private abortDroppedTurn(agentName: string, turnToken: number, reason: string, startedAt: number, incarnation: number): boolean {
     const owner = this.activeTurnTokens.get(agentName);
-    if (owner !== undefined && owner !== turnToken) return;
+    if (owner !== undefined && owner !== turnToken) return false;
+    if (this.registry.ref(agentName).incarnation !== incarnation) return false;
     const now = Date.now();
     // Only this turn's own record ends: a name whose run was disposed meanwhile
     // (runEphemeralToCompletion deletes its record) gets none back.
     const last = this.lastInferenceAt.get(agentName);
     if (last?.startedAt === startedAt) this.lastInferenceAt.set(agentName, { ...last, endedAt: now });
     this.emitTrace({ type: 'inference:aborted', agentName, reason, durationMs: now - startedAt });
+    return true;
   }
 
   /**
@@ -28627,7 +29053,7 @@ export class AgentFramework {
     if (released) delete (released.turn as MarkedRequest)[RELEASED_ROUTING];
     const sentNothing = opensTurn && !routing.roundsRan && !routing.unflushedRounds;
     console.error(`[turn] ${agent.name}: ${stop.kind === 'caller' ? 'a stop' : stop.kind === 'shutdown' ? "the framework's stop" : 'a quiesce abandon'} reached the turn's start before it ${sentNothing ? 'sent anything' : 'finished'}; it ends there`);
-    this.channelRegistry?.stopTyping();
+    this.stopTurnTyping(routing, { agent });
     // A start that continues a turn (a budget or guard restart) follows a
     // frame that kept the turn's tool-result batch, and the guard's recovery,
     // for its successor. The terminals below let a pending batch go; a
@@ -28663,8 +29089,9 @@ export class AgentFramework {
 
   /**
    * Body of startAgentStream, split out so the caller's try/finally owns the
-   * turn token unconditionally. Returns true iff the token was handed off to
-   * driveStream (whose finally then owns clearing it).
+   * turn token unconditionally. Returns true iff the token was handed off:
+   * to driveStream, or to a failed start's detached retry (activeStartRetries),
+   * whose finally then owns clearing it.
    */
   private async beginAgentTurn(
     agent: Agent,
@@ -28675,8 +29102,10 @@ export class AgentFramework {
     /** This start's window (checkAhead), which its checks read for an
      *  operator's abandon. */
     checkWindow: CheckWindow,
+    awaitedByFrame: boolean,
   ): Promise<boolean> {
     if (attempt === 0 && this.budgetWaitEnded(agent, trigger)) return false;
+    const myIncarnation = this.registry.ref(agent.name).incarnation;
     const resumesTurn = resumesLogicalTurn(trigger?.reason);
     let carry = turnCarryOf(trigger);
     const turnProseRouting = trigger?.suppressProse ? 'disabled' : this.proseRoutingOf(agent);
@@ -28691,7 +29120,11 @@ export class AgentFramework {
     // Fresh turns only: a context-budget restart continues the same logical
     // turn, and presenting there would insert messages between its rounds.
     // Before recordTurnCheckpoint: these are the turn's inputs, not its
-    // products — undoing the turn must not take them out.
+    // products, and an undo of the turn leaves them. A held call's retry
+    // (TURN_RETRY) is the exception: it presents what arrived during its hold
+    // but records no checkpoint after it, so an undo takes those rows out
+    // with the turn, and others' rows return as arrivals: the agent's next
+    // presentation point shows them again, its next start at the latest.
     // A clock row due (storeDueClock) goes ahead of the turn's inputs, so a
     // turn starts with a current clock, a silent heartbeat's tick (which
     // stores no row of its own) included, unless storeDueClock writes none:
@@ -28840,11 +29273,21 @@ export class AgentFramework {
       trigger = own;
     }
 
-    // Record turn checkpoint before inference (only on first attempt, not retries)
+    // Record the turn's checkpoint at its first start only. A later attempt
+    // of a start, and a start that carries the logical turn on (continuesTurn:
+    // a budget restart, a tool-result-guard retry, a held call's retry),
+    // record none, so an undo walks back to the turn's first start (#1013); a
+    // budget refusal of a continuation has none of its own to drop. A
+    // tool_results_ready that starts on its own records one: the direct API's
+    // round (Agent.runInference) records none, so it is that round's only
+    // checkpoint. Merged into a restart's or guard retry's batch, it starts as
+    // that request and its rows fall under that turn's checkpoint.
     let checkpoint: RecordedTurnCheckpoint | undefined;
     let compileBaseline: BudgetHoldBaseline | undefined;
-    if (attempt === 0 && trigger?.reason !== 'tool_result_guard_retry') {
-      checkpoint = this.recordTurnCheckpoint(agent.name);
+    if (attempt === 0) {
+      if (!(trigger && continuesTurn(trigger))) {
+        checkpoint = this.recordTurnCheckpoint(agent.name);
+      }
       this.redoStacks.delete(agent.name); // new work invalidates redo
     }
 
@@ -28886,6 +29329,7 @@ export class AgentFramework {
       if (continued?.unflushedRounds) routing.unflushedRounds = continued.unflushedRounds;
       if (continued?.start) routing.start = continued.start;
       if (continued?.triggerRows !== undefined) routing.triggerRows = continued.triggerRows;
+      if (continued?.xmlPathSeen) routing.xmlPathSeen = true;
       if (continued?.skipReplyFailedCall) routing.skipReplyFailedCall = true;
       opensTurn = true;
     } else {
@@ -28968,7 +29412,14 @@ export class AgentFramework {
         : undefined;
       noteTurnChannel(routing, routing.triggerChannel);
       if (routing.triggerChannel && this.usedEphemeralAgentNames.get(agent.name) !== 'run') {
-        routing.answers = { channel: routing.triggerChannel, ...(trigger?.answersMessageId ? { messageId: trigger.answersMessageId } : {}) };
+        const origin = refusalOriginOf(trigger);
+        const messageId = trigger?.answersMessageId;
+        // Admission supplies binding/thread provenance, never a second target.
+        routing.answers = { channel: routing.triggerChannel, ...(messageId ? { messageId } : {}),
+          ...(origin && origin.messageRef === messageId
+            && origin.serverId === routing.triggerChannel.serverId
+            && origin.channelId === routing.triggerChannel.channelId ? { origin } : {}),
+        };
         this.answeredTurns.set(agent, routing);
       }
       const unresolvedTrigger = !!trigger?.channelId && routing.triggerChannel === undefined;
@@ -29182,9 +29633,9 @@ export class AgentFramework {
         const reason = `a turn assembled while ${why} is dropped before it sends anything`;
         console.error(`[turn] ${agent.name}: ${reason}`);
         this.endDroppedTurn(agent.name, routing);
-        this.channelRegistry?.stopTyping();
-        this.eventGate?.onInferenceEnded(agent.name);
-        this.abortDroppedTurn(agent.name, turnToken, reason, turnStartedAt);
+        this.stopTurnTyping(routing, { agent });
+        this.endStartWindow(agent.name, turnToken);
+        this.abortDroppedTurn(agent.name, turnToken, reason, turnStartedAt, myIncarnation);
         return false;
       }
       // A stop made while the hooks ran had no stream to cancel.
@@ -29270,9 +29721,9 @@ export class AgentFramework {
         // a second time.
         agent.reset();
         this.endDroppedTurn(agent.name, routing);
-        this.channelRegistry?.stopTyping();
-        this.eventGate?.onInferenceEnded(agent.name);
-        this.abortDroppedTurn(agent.name, turnToken, reason, turnStartedAt);
+        this.stopTurnTyping(routing, { agent });
+        this.endStartWindow(agent.name, turnToken);
+        this.abortDroppedTurn(agent.name, turnToken, reason, turnStartedAt, myIncarnation);
         return false;
       }
       // A stop made while the compile ran had no stream to cancel. The stream
@@ -29315,8 +29766,8 @@ export class AgentFramework {
               : this.agents.get(agent.name) !== agent ? 'the agent ended as the failure was reported, so nothing is held'
               : this.providerAccelerationCooldowns.get(agent.name)?.heldRequests.some(isTurnRetry) ? 'turn held'
                 : 'the wait was released as the failure was reported, so the retry is queued'}, nothing sent`);
-          this.endFailureAtStop(agent.name, turnToken, turnStartedAt, routing);
-          this.channelRegistry?.stopTyping();
+          this.endFailureAtStop(agent.name, turnToken, turnStartedAt, routing, myIncarnation);
+          this.stopTurnTyping(routing, { agent });
           this.eventGate?.onInferenceEnded(agent.name);
           return false;
         }
@@ -29370,10 +29821,20 @@ export class AgentFramework {
       // its finally now owns clearing it. The caller's finally must not.
       return true;
     } catch (error) {
+      if (this.agents.get(agent.name) !== agent) {
+        const reason = "a turn whose request couldn't be built while the agent was replaced or removed is dropped before it sends anything";
+        console.error(`[turn] ${agent.name}: ${reason}:`, error);
+        agent.reset();
+        this.endDroppedTurn(agent.name, routing);
+        this.stopTurnTyping(routing, { agent });
+        this.endStartWindow(agent.name, turnToken);
+        this.abortDroppedTurn(agent.name, turnToken, reason, turnStartedAt, myIncarnation);
+        return false;
+      }
       // The early typing indicator has no driveStream `finally` on this path —
       // a hook/compile/stream-setup failure must not leave "typing…" stuck.
       // (Retries below restart it; stopTyping is idempotent.)
-      this.channelRegistry?.stopTyping();
+      this.stopTurnTyping(routing, { agent });
       const err = error instanceof Error ? error : new Error(String(error));
       this.emitTrace({
         type: 'inference:failed',
@@ -29402,7 +29863,7 @@ export class AgentFramework {
           console.error(`[turn] ${agent.name}: ${reason}`);
           this.endDroppedTurn(agent.name, routing);
           this.eventGate?.onInferenceEnded(agent.name);
-          this.abortDroppedTurn(agent.name, turnToken, reason, turnStartedAt);
+          this.abortDroppedTurn(agent.name, turnToken, reason, turnStartedAt, myIncarnation);
           return false;
         }
         this.endStoppedStart(agent, stopAtFailure, routing, turnStartedAt, undefined, opensTurn, released);
@@ -29427,14 +29888,14 @@ export class AgentFramework {
         // one later fresh compile; no immediate retry or exhaustion marker.
         // (Once stop() has closed admission, nothing is held, and the turn
         // ends here: endFailureAtStop.)
-        this.endHeldStart(agent, checkWindow, turnToken, turnStartedAt, routing);
+        this.endHeldStart(agent, checkWindow, turnToken, turnStartedAt, routing, myIncarnation);
         return false;
       }
       const statedWait = ownsProviderGate ? undefined : this.nonOwningProviderWait(agent, err, retry);
       if (statedWait === 'held') {
         // A conversation agent held by the provider's stated wait, as a
         // resident is: the hold's release owns the later compile.
-        this.endHeldStart(agent, checkWindow, turnToken, turnStartedAt, routing);
+        this.endHeldStart(agent, checkWindow, turnToken, turnStartedAt, routing, myIncarnation);
         return false;
       }
 
@@ -29447,43 +29908,88 @@ export class AgentFramework {
       else this.deadlineCuts.delete(agent.name);
       if (!action.retry && cuts !== undefined && cuts > 0) this.freshCallsCut.add(agent.name);
       if (action.retry) {
-        // A policy's delay can be a provider's retry-after: wait all of it.
-        await this.waitForRetry(action.delayMs, checkWindow, agent, { nextTry: policyAttempt + 2, action });
-        if (this.providerAdmissionClosed) {
-          // stop() ended the wait: that cancels the retry, it does not hasten
-          // it, and a stop kept for the turn goes with it. The turn ends as
-          // one dropped before it sends anything does: a terminal event
-          // saying why, after the inference:failed above, and its record's
-          // end. Nothing is written
-          // but the [speech-not-posted] notice; this frame still owns its
-          // token, since no retry frame replaced it.
-          this.nameUnpostedSpeech(agent, routing);
-          this.abortDroppedTurn(agent.name, turnToken, RETRY_CANCELLED_BY_STOP, turnStartedAt);
-          if (this.activeTurnTokens.get(agent.name) === turnToken) {
-            this.activeTurnTokens.delete(agent.name);
-            this.activeTurnTriggers.delete(agent.name);
+        const retryAfterWait = async (window: CheckWindow): Promise<void> => {
+          // A policy's delay can be a provider's retry-after: wait all of it.
+          await this.waitForRetry(action.delayMs, window, agent, { nextTry: policyAttempt + 2, action });
+          if (this.agents.get(agent.name) !== agent) {
+            const stopping = this.providerAdmissionClosed;
+            if (this.abortDroppedTurn(agent.name, turnToken, stopping ? RETRY_CANCELLED_BY_STOP : RETRY_AGENT_GONE, turnStartedAt, myIncarnation) && !stopping) {
+              console.error(retryDroppedLine(agent.name));
+            }
+            return;
           }
+          if (this.providerAdmissionClosed) {
+            // stop() ended the wait: that cancels the retry, it does not hasten
+            // it, and a stop kept for the turn goes with it. The turn ends as
+            // one dropped before it sends anything does: a terminal event
+            // saying why, after the inference:failed above, and its record's
+            // end. Nothing is written but the [speech-not-posted] notice.
+            this.nameUnpostedSpeech(agent, routing);
+            this.abortDroppedTurn(agent.name, turnToken, RETRY_CANCELLED_BY_STOP, turnStartedAt, myIncarnation);
+            return;
+          }
+          // A stop made during the wait reached no stream: it ends the turn at
+          // this check, before the retry's start, as a stop during the hooks
+          // does at theirs.
+          const stopAfterWait = this.takeStartStop(agent, window);
+          if (stopAfterWait) {
+            this.endStoppedStart(agent, stopAfterWait, routing, turnStartedAt, undefined, opensTurn, released);
+            return;
+          }
+          // The retry re-enters startAgentStream, which replaces this frame's
+          // turn token with its own; cleanup belongs to the innermost frame.
+          // The retry is its turn's (TURN_RETRY): this frame has begun the turn,
+          // and once the retry's start is held at the last admission boundary
+          // (a conversation agent's own compression can record a wait during
+          // the policy's delay), this frame lets go of its token. No check of
+          // this start is ahead now, so its window closes first: a stop made
+          // once the retry is held finds the held retry (abortInference's
+          // drop), not a window nothing will collect.
+          if (this.checkAhead.get(agent) === window) this.checkAhead.delete(agent);
+          await this.startAgentStream(agent, retry && this.turnRetryOf(retry, routing), attempt + 1, false, true);
+        };
+        if (awaitedByFrame) {
+          await retryAfterWait(checkWindow);
           return false;
         }
-        // A stop made during the wait reached no stream: it ends the turn at
-        // this check, before the retry's start, as a stop during the hooks
-        // does at theirs.
-        const stopAfterWait = this.takeStartStop(agent, checkWindow);
-        if (stopAfterWait) {
-          this.endStoppedStart(agent, stopAfterWait, routing, turnStartedAt, undefined, opensTurn, released);
-          return false;
-        }
-        // The retry re-enters startAgentStream, which replaces this frame's
-        // turn token with its own; cleanup belongs to the innermost frame.
-        // The retry is its turn's (TURN_RETRY): this frame has begun the turn,
-        // and once the retry's start is held at the last admission boundary
-        // (a conversation agent's own compression can record a wait during
-        // the policy's delay), this frame lets go of its token. No check of
-        // this start is ahead now, so its window closes first: a stop made
-        // once the retry is held finds the held retry (abortInference's
-        // drop), not a window nothing will collect.
-        if (this.checkAhead.get(agent) === checkWindow) this.checkAhead.delete(agent);
-        await this.startAgentStream(agent, retry && this.turnRetryOf(retry, routing), attempt + 1);
+        // An abandon that marked the start's window before the wait (from the
+        // error policy's own call) goes with the turn into the task's window.
+        const retryWindow: CheckWindow = { abandoned: checkWindow.abandoned };
+        this.checkAhead.set(agent, retryWindow);
+        // The task is tracked before its body runs: the wait's first trace
+        // goes out before its first await, and a listener can read the
+        // retries then, or call runUntilIdle().
+        let begin!: () => void;
+        const begun = new Promise<void>((resolve) => { begin = resolve; });
+        let task!: Promise<void>;
+        task = (async () => {
+          await begun;
+          try {
+            try {
+              await retryAfterWait(retryWindow);
+            } catch (error) {
+              this.keepStartRetryError(error);
+              this.endThrownStart(agent, trigger, turnToken, error);
+            } finally {
+              this.activeStartRetries.delete(task);
+              if (this.checkAhead.get(agent) === retryWindow) this.checkAhead.delete(agent);
+              if (this.activeTurnTokens.get(agent.name) === turnToken) {
+                this.activeTurnTokens.delete(agent.name);
+                this.activeTurnTriggers.delete(agent.name);
+              }
+              if (ownsProviderGate && !checkWindow.gateReleased) {
+                checkWindow.gateReleased = true;
+                this.releasePrimaryProviderGate(agent.name);
+              }
+              if (this.agents.get(agent.name) === agent) this.presentAtEndOf(agent);
+            }
+          } catch (error) {
+            this.keepStartRetryError(error);
+          }
+        })();
+        this.activeStartRetries.set(task, agent.name);
+        begin();
+        return true;
       } else {
         if (released) delete (released.turn as MarkedRequest)[RELEASED_ROUTING];
         this.noteFailedTurnEnd(agent, routing);
@@ -29537,11 +30043,9 @@ export class AgentFramework {
         }
         this.rearmExhaustedTurn(agent, err, trigger, ownsProviderGate, routing, asTransient);
       }
-      // No handoff on either failure branch: the terminal branch deleted the
-      // token above; the retry branch's recursive startAgentStream replaced
-      // it with the inner frame's token. Returning false lets the caller's
-      // token-matched finally no-op in both cases (and actually clear it if
-      // something above threw before either branch ran).
+      // The terminal branch deleted the token above. Returning false lets the
+      // caller's token-matched finally no-op (and actually clear it if
+      // something above threw before the branch ran).
       return false;
     }
   }
@@ -29878,6 +30382,17 @@ export class AgentFramework {
     // later rounds remain deliverable: the turn-end delivery drops that round's
     // text by its place, the round's index among this stream's tool rounds.
     const refusedWakeRounds = new Set<number>();
+    // Likewise a round that called think() under the private same-round
+    // policy: the native path withholds its prose as the round ends, and the
+    // turn-end delivery drops it by its place where nothing routed it live
+    // (#296; XML mode and membranes without roundContent).
+    const privateThinkRounds = new Set<number>();
+    // Those of them the turn was silenced at as they ended: their prose is
+    // counted as kept private, as holdSilencedProse counts it natively.
+    const silencedPrivateThinkRounds = new Set<number>();
+    // Those kept back only because their script hadn't returned, so may yet
+    // have called think: the turn-end log says so rather than "beside think()".
+    const unreturnedScriptRounds = new Set<number>();
     // The rounds of refusedWakeRounds that a skip_reply keeps private, as
     // opposed to a private think: under 'ask' their text is held where
     // nothing routed it live (skipHoldsAtEnd).
@@ -29949,13 +30464,17 @@ export class AgentFramework {
     // is decided by the paths themselves: `completed` by default; `aborted`
     // for a stream that a stop, the framework's cancel or a replacement
     // ended, as each case tells them; `failed` where a failure is
-    // established, in the `error` and `aborted` cases and the catch.
+    // established, in the `error` and `aborted` cases, a silent close and the catch.
     // Best-effort notifications — consumers dedupe by inferenceId and keep a
     // timeout.
     let lifecyclePhase: 'completed' | 'aborted' | 'failed' = 'completed';
     // Set by the complete / aborted / error cases: the stream SAID how it
     // ended. An iterator that just closes says nothing (see after the loop).
     let streamTerminal = false;
+    // Set where an uncancelled stream closes with no terminal event: the
+    // failure that end established, which its settlement, trace and log entry
+    // all name, whatever a listener of the trace does to the agent meanwhile.
+    let silentFailure: string | undefined;
     let preserveEventGateForSuccessor = false;
     this.hookOrchestrator?.emitLifecycle({
       inferenceId: outgoingInferenceId,
@@ -29979,6 +30498,39 @@ export class AgentFramework {
 
     const skipHoldsAtEnd = (): boolean => !liveProseRouting && !!this.channelRegistry && agent.getEffectiveSameRoundSkipReplyTextPolicy() === 'ask'
       && !trigger?.suppressProse && !streamRouting.silent && turnProseRouting !== 'disabled';
+    // The prose a private think's rounds keep back on the fallback path,
+    // counted as routeRound counts a private round's on the native path:
+    // suppressed under disabled routing; kept private where the turn was
+    // silenced as the round ended, a count explicit routing never reads;
+    // otherwise only logged. `base` is what this delivery drops anyway, so
+    // only the think's own runs count. A round that's both a private think's
+    // and a refused call's counts as the think's, as it does natively. Both
+    // ends of a fallback turn settle through here: the natural end, and the
+    // cancel path a permitted skip_reply takes under 'ask' (#640 R6-1).
+    const settlePrivateThinkRuns = (content: readonly ContentBlock[], base: ReadonlySet<number>): void => {
+      if (liveProseRouting || privateThinkRounds.size === 0) return;
+      const runsWithout = (rounds: ReadonlySet<number>): number => splitProseRuns(withoutRoundsProse(content, new Set([...base, ...rounds]))).length;
+      const runsBesideThink = runsWithout(new Set());
+      const withheld = runsBesideThink - runsWithout(privateThinkRounds);
+      if (withheld <= 0) return;
+      const kept = silencedPrivateThinkRounds.size > 0 ? runsBesideThink - runsWithout(silencedPrivateThinkRounds) : 0;
+      // Those kept back because a watched script hadn't returned: the native
+      // path's withhold counts a round's prose as suppressed then, whatever
+      // the routing, and never routes it to be counted again.
+      const unreturned = unreturnedScriptRounds.size > 0 ? runsBesideThink - runsWithout(unreturnedScriptRounds) : 0;
+      const besideWhat = [...privateThinkRounds].some((r) => unreturnedScriptRounds.has(r))
+        ? 'beside think() or a script that had not returned'
+        : 'beside think()';
+      console.error(
+        `[routing] ${agent.name}: ${withheld} prose segment(s) ${besideWhat} NOT routed (same_round_think_text_policy=private)`,
+      );
+      if (turnProseRouting === 'disabled') {
+        this.recordProseSuppression(streamRouting, withheld);
+      } else {
+        streamRouting.keptPrivate += kept;
+        if (unreturned > 0) this.recordProseSuppression(streamRouting, unreturned);
+      }
+    };
     const holdSkipRuns = async (
       runs: string[],
       admitted: AdmittedEnvelope[][],
@@ -30061,7 +30613,10 @@ export class AgentFramework {
           // As at a natural end: earlier deliveries, an earlier turn's
           // included, settle the router's state before this text meets it.
           await turnSpeechChain;
-          const runs = splitProseRuns(partial);
+          // A private think's rounds stay private here too: never held as
+          // drafts, counted as at the turn's natural end (#640 R6-1).
+          const runs = splitProseRuns(withoutRoundsProse(partial, privateThinkRounds));
+          settlePrivateThinkRuns(partial, new Set());
           const admitted = turnProseRouting === 'explicit' ? runs.map((run) => this.admitProse(run.trim(), streamRouting)) : [];
           try {
             await holdSkipRuns(runs, admitted, { routing: streamRouting, notice: 'later' }, resolveTurnLocus(), 'turn');
@@ -30137,6 +30692,25 @@ export class AgentFramework {
         // image) belong to the round before, and a response with nothing in
         // it moves nothing, so a channel_open just before an empty final
         // response doesn't start typing in a turn that is ending.
+        // RFC-017: a native call's arguments as the model writes them
+        // (membrane's emitToolInputDeltas). They go to the tool's server,
+        // where it asked for them, and nowhere else: they aren't the round's
+        // text, so they move no typing indicator and are never traced. A
+        // round the result guard may yet discard unseen streams nothing.
+        if (event.type === 'tokens' && event.meta.toolCallPart === 'input') {
+          if (event.meta.toolId && event.meta.toolName) {
+            this.toolInputStreams?.fragment(
+              agent.name, outgoingInferenceId, event.meta.toolId, event.meta.toolName, event.content,
+              !(agent.toolResultGuard.hasSubmittedPending || agent.toolResultGuard.recovering),
+            );
+          }
+          continue;
+        }
+        // Membrane's contract for those fragments: any of these events before
+        // a call's `tool-calls` means that call isn't coming.
+        if (event.type === 'retrying' || event.type === 'complete' || event.type === 'error' || event.type === 'aborted') {
+          this.toolInputStreams?.abortAll(agent.name, outgoingInferenceId);
+        }
         const modelContent = (event.type === 'tokens' && event.meta.type !== 'tool_result')
           || (event.type === 'block' && event.event.block.type !== 'tool_result');
         if (modelContent || event.type === 'retrying') followTurnLocus();
@@ -30279,11 +30853,9 @@ export class AgentFramework {
             // Whether this stream can carry messages injected with the round's
             // results: true on membrane's native path and false on its XML
             // prefill path. The tool boundary reads it from the agent's state.
-            agent.enterWaitingForTools(
-              calls,
-              stream,
-              (event.context as { supportsInjectedMessages?: boolean }).supportsInjectedMessages,
-            );
+            const carriesInjected = (event.context as { supportsInjectedMessages?: boolean }).supportsInjectedMessages;
+            if (carriesInjected === false) streamRouting.xmlPathSeen = true;
+            agent.enterWaitingForTools(calls, stream, carriesInjected);
 
             // Speak-while-acting: route THIS round's prose to the locus NOW
             // instead of batching every segment to the end of the turn. Long
@@ -30411,11 +30983,18 @@ export class AgentFramework {
               answer([]);
             };
             const routeRound = (calls: readonly RoundCall[]): void => {
-              if (!this.channelRegistry) return;
               const toolNames = calls.map((c) => c.name);
               const hasSameRoundPrivateThink =
                 toolNames.includes('think') &&
                 requestSnapshot.sameRoundThinkTextPolicy === 'private';
+              // Marked before the registry's return: a framework with no
+              // channels still keeps a private round's words out of the
+              // notice that asks for unposted words again (#640 R3-1).
+              if (hasSameRoundPrivateThink) {
+                privateThinkRounds.add(toolRound);
+                this.privateRoundBlocks.add(assistantBlocks);
+              }
+              if (!this.channelRegistry) return;
               const before = silence;
               // A refused skip_reply, called directly or from the round's
               // script, keeps its own round private and silences nothing
@@ -30445,6 +31024,7 @@ export class AgentFramework {
               const draftsCause = draftsRound
                 && !calls.some((c) => c.permitted && c.cause === 'send' && c.name !== 'drafts');
               const roundOpts: ProseRound = draftsRound ? { ...holdOpts, draftsRound } : holdOpts;
+              if (hasSameRoundPrivateThink && roundSilence) silencedPrivateThinkRounds.add(toolRound);
               const withoutSkip = mergeSilence(before, roundSilenceOf(calls.filter((c) => c.cause !== 'private'), toolRound));
               const heldUnder = (to: ChannelRef | null): boolean => withoutSkip === 'private' || (!!withoutSkip && !!sendHoldAt(withoutSkip, to));
               const keptBy = draftsCause && withoutSkip && withoutSkip !== 'private' ? withoutSkip : undefined;
@@ -30596,6 +31176,13 @@ export class AgentFramework {
                   const reached = sendsOf(answered(), toolRound);
                   silence = mergeSilence(silence, reached);
                   turnSends = mergeSends(turnSends, reached);
+                  // Its script may yet have called think, so where the turn's
+                  // end would route its prose, that prose stays back.
+                  if (requestSnapshot.sameRoundThinkTextPolicy === 'private') {
+                    privateThinkRounds.add(toolRound);
+                    this.privateRoundBlocks.add(assistantBlocks);
+                    unreturnedScriptRounds.add(toolRound);
+                  }
                   if (roundSegments.length === 0) return;
                   console.error(
                     `[routing] ${agent.name}: round [${roundToolNames.join(', ')}] -> ${roundSegments.length} prose segment(s) withheld: ${why}`,
@@ -30616,7 +31203,41 @@ export class AgentFramework {
               // the guard's refusal does, so a call the host refuses produces
               // no events.
               this.toolLifecycleEmitter?.register(agent.name, outgoingInferenceId, call);
-              this.dispatchToolCall(agent.name, call, streamRouting.turnId);
+              try {
+                this.dispatchToolCall(agent.name, call, streamRouting.turnId);
+              } catch (error) {
+                this.toolLifecycleEmitter?.open(agent.name, call.id);
+                this.toolLifecycleEmitter?.markDispatchFailure(agent.name, call.id);
+                const message = thrownText(error);
+                let stack: string | undefined;
+                try {
+                  const read: unknown = error instanceof Error ? error.stack : undefined;
+                  stack = typeof read === 'string' ? read : undefined;
+                } catch {
+                  stack = undefined;
+                }
+                this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error: message, stack });
+                console.error(
+                  `[tool-dispatch] agent=${agent.name} tool=${call.name} call=${call.id}: its dispatch threw, so the host ` +
+                  `queues a failed result for the call and the round goes on: ${describeFailureWithFrames(error)}`,
+                );
+                const result: ToolResult = { success: false, error: `${call.name} failed in the host: ${message}; it may have taken effect`, isError: true };
+                const waiting = this.scriptRounds.get(agent.name);
+                if (waiting?.pending.has(call.id)) this.scriptRoundOfResult.set(result, waiting);
+                this.pushEvent({
+                  type: 'tool-result',
+                  callId: call.id,
+                  toolName: call.name,
+                  agentName: agent.name,
+                  moduleName: 'framework',
+                  result,
+                });
+                continue;
+              } finally {
+                // RFC-017: a call whose input streamed and whose dispatch
+                // didn't send it on to that server (claim) isn't coming.
+                this.toolInputStreams?.abort(agent.name, call.id);
+              }
               if (!heldIds.has(call.id)) this.toolLifecycleEmitter?.open(agent.name, call.id);
             }
 
@@ -30638,18 +31259,20 @@ export class AgentFramework {
             const endPublished = publishedFrom(liveProseRouting || firstRoundRead === undefined ? finalRead : firstRoundRead);
             const durationMs = Date.now() - startTime;
             let response = event.response;
-            const guardCategory = (response.raw?.response as {
-              stop_details?: { category?: string };
-            } | undefined)?.stop_details?.category ?? 'unknown';
+            // stop_details lives on the raw PROVIDER response.
+            const stopDetails = (response.raw?.response as {
+              stop_details?: { category?: string | null; explanation?: string };
+            } | undefined)?.stop_details;
+            const providerCategory = stopDetails?.category;
+            const category = providerCategory ?? 'unknown';
             // A staged batch the strategy omitted from the request cannot
             // have caused this refusal: settle it and fall through to the
             // ordinary refusal handling (rewind/reaction) below.
-            if (response.stopReason === 'refusal') agent.toolResultGuard.settleUnsubmitted(guardCategory);
+            if (response.stopReason === 'refusal') agent.toolResultGuard.settleUnsubmitted(category);
             const guardRefusal = response.stopReason === 'refusal'
               && (agent.toolResultGuard.hasSubmittedPending || agent.toolResultGuard.recovering);
             if (guardRefusal) {
               discardGuardHeld();
-              const category = guardCategory;
               const withheld = agent.toolResultGuard.withhold(category);
               // Nothing from the abandoned physical attempt is published or
               // persisted as assistant speech, including a terminal refusal
@@ -30662,7 +31285,7 @@ export class AgentFramework {
                 // for the count, the log entry and the refusal note.
                 const abandoned: DetailedUsage | undefined = response.details?.usage ?? latestUsage ?? response.usage;
                 const tokenUsage = tokenUsageOf(abandoned);
-                this.noteRefusal(agent.name, category, tokenUsage);
+                this.noteRefusal(agent.name, providerCategory, tokenUsage);
                 countUsage(abandoned);
                 logStream({
                   success: false, error: 'Tool output withheld by the guard', errorWords: 'Tool output withheld by the guard',
@@ -30729,7 +31352,7 @@ export class AgentFramework {
                   source: trigger?.source ?? 'framework', timestamp: Date.now(),
                 };
                 delete retried.wakeChannels;
-                await this.startAgentStream(agent, withTurnCarry({ ...retried, ...this.wakeChannelsMark(streamRouting) }, { silence, sends: turnSends, read: carry.read }), attempt);
+                await this.startAgentStream(agent, withTurnCarry({ ...retried, ...this.wakeChannelsMark(streamRouting) }, { silence, sends: turnSends, read: carry.read }), attempt, false, true);
                 return;
               }
               const lastResult = response.content.reduce((last, block, index) =>
@@ -30876,17 +31499,70 @@ export class AgentFramework {
               }
             }
 
-            const cut = waitedAtComplete ? undefined : cutOffRound(response);
+            const cut = waitedAtComplete ? undefined : cutOffRound(response, {
+              // Once a round of the turn came on membrane's XML path, a cut
+              // inside an opener's name may be a tool block's, so under the
+              // private policy it is held (#640 R2-3, across streams R3-2).
+              // Prose that ends in `<f` or `<a` is held too, failing closed.
+              partialOpener: !!streamRouting.xmlPathSeen && requestSnapshot.sameRoundThinkTextPolicy === 'private',
+            });
             if (cut) response = { ...response, content: cut.content };
             const cutIds = new Set(cut?.calls.map((call) => call.id));
             const cutCalls = cut?.calls.map((call) => this.roundCallOf(agent.name, call, true)) ?? [];
             const cutPrivate = cutCalls.some((call) => call.refused);
-            // Not for XML-built calls: the same-round think policy applies only
-            // to a round with verbatim content, which membrane gives a native
-            // round and never an XML one, so it never reaches an XML round,
-            // cut or not.
-            const cutThinkPrivate = requestSnapshot.sameRoundThinkTextPolicy === 'private' && !!cut && !cut.xml
-              && cut.calls.some((call) => call.name === 'think');
+            // Under the private policy a round the cut left undecided is kept
+            // back as a think's is, erring only toward keeping words private
+            // (#640 R1-1): the cut came inside a tag that could still have
+            // become think's, or no call was named and no unfinished tag rules
+            // think out. A partial name that can't be think's routes as before.
+            const cutThinkPrivate = requestSnapshot.sameRoundThinkTextPolicy === 'private' && !!cut
+              && (cut.calls.some((call) => call.name === 'think') || cut.nextCall === 'may'
+                || (cut.unnamed && cut.nextCall === 'none'));
+            // An undecided cut with no call in it counts no round, so its words
+            // are kept back by their place here (the XML fallback only: native
+            // calls carry their whole name from their start).
+            const heldUndecided = cutThinkPrivate && !!cut?.unnamed && !liveProseRouting;
+            // Words held only because the cut left the next call undecided
+            // (not a think the round named) may have been meant to go out, so
+            // the agent is told they weren't posted (#640 R3-3): only where
+            // they would otherwise have been posted or held as drafts, since
+            // the sentence names the policy as the cause. Disabled routing (a
+            // silent turn's too), no channels and a refused call in the round
+            // keep them back on their own, but for a refused skip_reply under
+            // 'ask', which holds a round's words as drafts at the turn's end
+            // (#1024), so there the policy is the cause (#640 R6-2); locus,
+            // hybrid and locked routing
+            // send them (locked to its lock, or as drafts with none: #640
+            // R4-1), and explicit routing sends all but a `>>skip_reply`'s
+            // (R5-1). In hybrid a `>>>skip_reply` before them keeps them
+            // private, read from the hold and from this response's routable
+            // prose before them, which the turn's end hasn't parsed yet (R4-2).
+            const cutRuns = cut ? splitProseRuns(cut.content.slice(cut.start)) : [];
+            const heldUnsaid = cutThinkPrivate && !liveProseRouting && (!cutPrivate || skipHoldsAtEnd()) && !!this.channelRegistry
+              && turnProseRouting !== 'disabled'
+              && !cut!.calls.some((call) => call.name === 'think')
+              // `{{unsent}}` stands for a bounced draft only where it is substituted
+              // (explicit routing); elsewhere it would be posted as written (R6-3).
+              && cut!.content.slice(cut!.start).some((b) => {
+                const text = (b as { text?: string }).text ?? '';
+                return b.type === 'text' && !!(turnProseRouting === 'explicit' ? ownWords(text) : text.trim());
+              })
+              && (turnProseRouting !== 'explicit' || explicitWouldSend(cutRuns))
+              // The earlier rounds replayed as the turn's end will route them:
+              // under 'ask' a refused skip_reply's round is held, not dropped,
+              // and holding it moves the hybrid hold as sending would, so only
+              // a private think's rounds leave the replay then (R6, the fresh
+              // reader's find).
+              && (turnProseRouting !== 'hybrid' || hybridWouldSend(
+                streamRouting.hybridHold,
+                splitProseRuns(withoutRoundsProse(cut!.content.slice(0, cut!.start), skipHoldsAtEnd() ? privateThinkRounds : new Set([...refusedWakeRounds, ...privateThinkRounds]))),
+                cutRuns,
+              ));
+            // Explicit routing's sticky target lasts only the turn, so a resend
+            // names its destination (R5-1, the fresh reader's find).
+            const HELD_UNSAID = 'What you wrote before it wasn\'t posted either: under your same-round think policy it\'s kept back ' +
+              'in case it was written beside think, and nothing keeps it for you to send later. If that call wasn\'t think, ' +
+              `send what should go out again${turnProseRouting === 'explicit' ? ', with its `>>` destination' : ''}.`;
             const cutHeld = cutPrivate && !cutThinkPrivate && !cut?.xml && agent.getEffectiveSameRoundSkipReplyTextPolicy() === 'ask'
               && !trigger?.suppressProse && !streamRouting.silent && turnProseRouting !== 'disabled';
             const cutResults = cut && cut.calls.length > 0 ? await this.cutOffResults(agent, cut.calls) : undefined;
@@ -30902,10 +31578,14 @@ export class AgentFramework {
               }
               hadToolCalls = true;
               const cutRound = toolRounds++;
-              if (turnProseRouting !== 'disabled' && ((cutPrivate && !(cutHeld && !liveProseRouting)) || (cutThinkPrivate && !liveProseRouting))) {
+              if (turnProseRouting !== 'disabled' && cutPrivate && !(cutHeld && !liveProseRouting)) {
                 refusedWakeRounds.add(cutRound);
                 // Text beside a private think stays private: it isn't held.
                 if (!cutThinkPrivate) skipPrivateRounds.add(cutRound);
+              }
+              if (cutThinkPrivate && !liveProseRouting) {
+                privateThinkRounds.add(cutRound);
+                if (silence) silencedPrivateThinkRounds.add(cutRound);
               }
               if (liveProseRouting) silence = mergeSilence(silence, roundSilenceOf(cutCalls, cutRound));
               console.error(
@@ -30913,6 +31593,10 @@ export class AgentFramework {
                 `(${cut.calls.map((call) => call.name).join(', ')}); stored with refused results, not run`,
               );
             } else if (cut?.unnamed) {
+              if (heldUndecided) {
+                privateThinkRounds.add(toolRounds);
+                if (silence) silencedPrivateThinkRounds.add(toolRounds);
+              }
               console.error(
                 `[tool-boundary] agent=${agent.name}: response ended at max_tokens inside a tool-call block before any call was named; nothing ran`,
               );
@@ -30983,13 +31667,19 @@ export class AgentFramework {
               agent.toolResultGuard.storeResults(cutResults.blocks, cutResults.wire, cutResults.completed,
                 this.silentTurnRowMetadata(agent.name), cutResults.keptCap);
               agent.toolResultGuard.settleTurnEnded();
+              if (heldUnsaid) {
+                storeOwnRow(agent, 'user', [{
+                  type: 'text',
+                  text: `[${NOTICE_TAG.toolBoundary}] Your response was cut off at the output limit while a call after these was being written. ${HELD_UNSAID}`,
+                }], { system: true, kind: 'cut-off-held-words', ...this.silentTurnRowMetadata(agent.name) });
+              }
             } else if (cut?.unnamed) {
               // The agent's own row, as the contained-wrapper notice above is
               // (#291's audience stamp): presented to it as it is stored.
               storeOwnRow(agent, 'user', [{
                 type: 'text',
                 text: `[${NOTICE_TAG.toolBoundary}] Your response was cut off at the output limit inside a tool-call block, before any call in it ` +
-                  'was named, so nothing ran. To make a call, send less in one response.',
+                  'was named, so nothing ran. To make a call, send less in one response.' + (heldUnsaid ? ` ${HELD_UNSAID}` : ''),
               }], { system: true, kind: 'cut-off-tool-block', ...this.silentTurnRowMetadata(agent.name) });
             } else if (response.stopReason === 'max_tokens' && terminalReplyId !== undefined
               && terminalContent.some((b) => b.type === 'text' && b.text.trim().length > 0)) {
@@ -31021,8 +31711,11 @@ export class AgentFramework {
               ? []
               : response.content.filter(isTextBlock);
 
-            const speechContent = hadToolCalls ? [] : allText;
-            const thoughts = hadToolCalls ? allText : [];
+            // The words of an undecided cut kept back by their place are a
+            // round's, as a cut think's are, even where no call ran.
+            const proseTurn = hadToolCalls || heldUndecided;
+            const speechContent = proseTurn ? [] : allText;
+            const thoughts = proseTurn ? allText : [];
 
             // Explicit text is admitted as its round ends, before anything
             // below waits (a module's speech callback, the turn's earlier
@@ -31042,13 +31735,19 @@ export class AgentFramework {
                 ? splitProseRuns(response.content)
                 : speechRun.trim() ? [speechRun] : [];
             const finalSpeechSegments = finalSpeechRuns.map((run) => run.trim());
-            const finalGroups = !hadToolCalls || allText.length === 0
+            // The rounds whose prose the turn's end drops by their place: refused
+            // wakes, and on the fallback path a private think's. Under 'ask' a
+            // skip_reply's round is held as drafts instead, but never a private
+            // think's: text beside a private think stays private.
+            const proseDropped = new Set([...refusedWakeRounds, ...privateThinkRounds]);
+            const skipHeldRounds = new Set([...skipPrivateRounds].filter((r) => !privateThinkRounds.has(r)));
+            const finalGroups = !proseTurn || allText.length === 0
               ? []
               : liveProseRouting
                 ? [{ held: false, runs: splitProseRuns(terminalContent) }]
                 : skipHoldsAtEnd()
-                  ? proseRunGroups(response.content, skipPrivateRounds, refusedWakeRounds)
-                  : [{ held: false, runs: splitProseRuns(withoutRoundsProse(response.content, refusedWakeRounds)) }];
+                  ? proseRunGroups(response.content, skipHeldRounds, proseDropped)
+                  : [{ held: false, runs: splitProseRuns(withoutRoundsProse(response.content, proseDropped)) }];
             const admitFinal = turnProseRouting === 'explicit' && !!this.channelRegistry;
             // The final text is delivered under this turn's routing, as its
             // queued rounds are.
@@ -31069,12 +31768,19 @@ export class AgentFramework {
               return;
             }
 
+            // Take the stream's own answer before settlement and terminal traces.
+            const refusalContext = response.stopReason === 'refusal' && this.usedEphemeralAgentNames.get(agent.name) !== 'run'
+              ? { agentName: agent.name, agentInstanceId: this.refusalInstance(agent),
+                turnId: streamRouting.turnId, origin: streamRouting.answers?.origin }
+              : undefined;
+
             // Reset agent state before emitting inference:completed. Traces are
             // observability-only, but external synchronous listeners should
             // still see the terminal state at the terminal trace boundary.
             // Speech dispatch happens after but doesn't depend on the status
             // field.
             delete streamRouting.unpostedSpeech;
+            delete streamRouting.privateSpeechKept;
             agent.reset();
             if (this.agents.get(agent.name) === agent && agent.streamId === myStreamId) this.eventGate?.onInferenceEnded(agent.name);
             this.settleAgent(agent.name, {
@@ -31091,21 +31797,16 @@ export class AgentFramework {
 
             // Surface refusals instead of going silently mute: stderr line
             // (headless inference failures are otherwise under-logged) + an
-            // emoji reaction on the triggering Discord message, keyed by the
-            // refusal category from stop_details.
+            // emoji reaction on the answered Discord message, keyed by the
+            // refusal category from stop_details, unless a host has taken
+            // ownership through getMainRefusalBridge().
             if (response.stopReason === 'refusal') {
-              // stop_details lives on the raw PROVIDER response
-              // (response.raw is RawAccess = { request, response, headers }).
-              const stopDetails = (response.raw?.response as {
-                stop_details?: { category?: string; explanation?: string };
-              } | undefined)?.stop_details;
-              const category = stopDetails?.category ?? 'unknown';
               console.error(
                 `[inference-refusal] agent=${agent.name} category=${category}` +
                   (stopDetails?.explanation ? ` explanation=${stopDetails.explanation}` : ''),
               );
 
-              this.noteRefusal(agent.name, category, tokenUsage);
+              this.noteRefusal(agent.name, providerCategory, tokenUsage);
 
               // Rewind: excise the turn that fed the refusal, drop a
               // metadata-only marker, and retry — keeping the agent on its own
@@ -31183,18 +31884,28 @@ export class AgentFramework {
                 );
               }
 
-              // The reaction is the LAST resort: retries spent, rewind not
-              // applicable. That makes it an honest signal to humans that the
+              // Only the host sees handled refusals as well. A reaction is
+              // the LAST resort: retries spent, rewind not applicable.
+              // That makes it an honest signal to humans that the
               // border is close, rather than noise on every near-threshold
               // flip. (It must not re-enter any agent's context — the emoji
               // is suppressed at the surface via
               // DISCORD_SUPPRESSED_REACTIONS_BASELINE; without that, marking a
               // refusal feeds the next one.)
-              if (!handledByRewind) {
+              const handler = this.mainRefusalOwner?.handler;
+              if (handler) {
+                if (refusalContext) {
+                  void this.dispatchMainRefusal(handler, Object.freeze({
+                    ...refusalContext, category, rewind: handledByRewind ? 'handled' : 'unhandled',
+                  }));
+                }
+              } else if (!handledByRewind) {
                 void this.reactToRefusal(agent.name, category);
-                // The agent is told too, in its own context, where the
-                // reaction never reaches it: one note for a run of such
-                // turns (noteRefusedTurn).
+              }
+
+              // Reaction ownership does not change what the agent is told
+              // in its own context: one note for a run of such turns.
+              if (!handledByRewind) {
                 if (category === 'reasoning_extraction') this.noteRefusedTurn(agent, category);
                 // A turn refused untold ends the run: the next note counts from itself.
                 else this.refusedTurnsNote.delete(agent.name);
@@ -31305,22 +32016,23 @@ export class AgentFramework {
                   }
                 }
               }
-            } else if (this.channelRegistry && hadToolCalls && allText.length > 0) {
+            } else if (this.channelRegistry && proseTurn && allText.length > 0) {
               // Tool-call turn that also produced prose. When live routing was
               // active (native roundContent), each mid-turn round's prose was
               // already delivered when that round yielded — only the TRAILING
               // prose (blocks after the last tool round) remains here. On the
               // XML tool path (no roundContent, so nothing was live-routed)
-              // the whole turn's parsed segments are routed, once, now, in
-              // groups by round: under 'ask', a round a skip_reply kept
-              // private is held in its place (finalGroups). The global
+              // the historical behavior applies: the whole turn's parsed
+              // segments are routed, but for the rounds kept back by their place
+              // (refused wakes, private thinks), once, now, in groups by round:
+              // under 'ask', a round a skip_reply kept private is held in its
+              // place (finalGroups). The global
               // speech/thoughts split is left untouched (module/TUI rendering
               // unaffected) — this only governs what reaches the channel.
               //
               // Native round routing uses the live sticky flag, which a fresh
-              // injected message can reset. The XML tool path has no
-              // reliable round boundaries, so retain its historical turn-wide
-              // scan to avoid double-posting.
+              // injected message can reset. The XML tool path decides silence by
+              // its historical turn-wide scan, to avoid double-posting.
               const failedCallBlocks: ReadonlySet<object> = toolUsesOfRounds(response.content, failedCallRounds);
               const toolCalls = response.content
                 .filter((b) => b.type === 'tool_use')
@@ -31339,6 +32051,11 @@ export class AgentFramework {
                 : silence === 'private' || fallbackCause === 'private' || cutHeld ? 'private' : turnSends;
               const trailingWhen = liveProseRouting ? 'end' : 'turn';
               const trailingHold: ProseRound = { routing: finalRouting, notice: 'later', onPublished: endPublished };
+
+
+              // The runs a private think's rounds kept back, counted (settlePrivateThinkRuns).
+              settlePrivateThinkRuns(response.content, new Set([...refusedWakeRounds].filter((r) => !privateThinkRounds.has(r))));
+
               const thinkPrivate = cutThinkPrivate && liveProseRouting;
               const deliverRuns = async (runs: string[], admitted: AdmittedEnvelope[][]): Promise<boolean> => {
                 const segments = runs.map((run) => run.trim());
@@ -31577,13 +32294,13 @@ export class AgentFramework {
             // A hold takes the turn's retry, or, once stop() has closed
             // admission, the turn ends here (endFailureAtStop).
             if (ownsProviderGate && this.holdProviderAcceleration(agent, err, retry)) {
-              this.endFailureAtStop(agent.name, myTurnToken ?? -1, startTime, streamRouting);
+              this.endFailureAtStop(agent.name, myTurnToken ?? -1, startTime, streamRouting, myIncarnation);
               if (this.agents.get(agent.name) === agent && agent.streamId === myStreamId) this.eventGate?.onInferenceEnded(agent.name);
               break;
             }
             const statedWait = ownsProviderGate ? undefined : this.nonOwningProviderWait(agent, err, retry);
             if (statedWait === 'held') {
-              this.endFailureAtStop(agent.name, myTurnToken ?? -1, startTime, streamRouting);
+              this.endFailureAtStop(agent.name, myTurnToken ?? -1, startTime, streamRouting, myIncarnation);
               if (this.agents.get(agent.name) === agent && agent.streamId === myStreamId) this.eventGate?.onInferenceEnded(agent.name);
               break;
             }
@@ -31629,7 +32346,7 @@ export class AgentFramework {
                   return;
                 }
                 // Marked as its turn's retry, as at the start's failure.
-                await this.startAgentStream(agent, retry && this.turnRetryOf(retry, streamRouting), attempt + 1);
+                await this.startAgentStream(agent, retry && this.turnRetryOf(retry, streamRouting), attempt + 1, false, true);
               } else {
                 // The turn ends here, and its inference:failed doesn't say so,
                 // since a retry usually follows one: an inference:aborted
@@ -31645,6 +32362,7 @@ export class AgentFramework {
                     type: 'inference:aborted', agentName: agent.name,
                     durationMs: Date.now() - startTime, reason: this.providerAdmissionClosed ? RETRY_CANCELLED_BY_STOP : RETRY_AGENT_GONE,
                   });
+                  if (!this.providerAdmissionClosed) console.error(retryDroppedLine(agent.name));
                 }
               }
             } else {
@@ -31668,7 +32386,7 @@ export class AgentFramework {
                 // request's content or size, which a shed of the newest
                 // exchange may fix.
                 ...this.classifyInferenceError(err),
-              });
+              }, { carried: this.streamCarried.get(stream) ?? new Set() });
               if (this.agents.get(agent.name) === agent && agent.streamId === myStreamId) this.eventGate?.onInferenceEnded(agent.name);
               if (action.emit) {
                 this.pushEvent(action.emit);
@@ -31951,8 +32669,7 @@ export class AgentFramework {
       // operator's quiesce abandon settle as stops; endTurn writes its turn's
       // receipt and starts a continuation it was asked for; a budget restart
       // keeps the gate window its successor owns, which the finally would
-      // otherwise end. Only a silent end nobody asked for keeps the prior
-      // behaviour.
+      // otherwise end. A silent end nobody asked for is a failure (below).
       // Greptile on #172, 2026-09-28; Anarchid's review, 2026-10-12.
       if (!streamTerminal && this.agents.get(agent.name) === agent && agent.streamId === myStreamId) {
         const callerCancel = agent.takeCancel();
@@ -31968,6 +32685,31 @@ export class AgentFramework {
             closes: streamRouting,
             log: logStream,
           });
+        } else {
+          // Nobody cancelled the stream, and it ended without saying how:
+          // a failure (§10.5), settled as the `aborted` case settles one,
+          // so the agent stops streaming and a later wake starts a new
+          // inference. Nothing retries it or starts its turn again (#907).
+          lifecyclePhase = 'failed';
+          const terminal = 'Stream ended without a final response';
+          silentFailure = terminal;
+          this.abandonAgentScripts(agent.name, 'stream ended without a terminal event', streamRouting);
+          agent.reset();
+          this.noteFailedTurnEnd(agent, streamRouting);
+          this.settleAgent(agent.name, {
+            stopReason: 'exhausted',
+            speech: '',
+            error: terminal,
+          }, streamRouting);
+          this.emitTrace({
+            type: 'inference:exhausted',
+            agentName: agent.name,
+            error: terminal,
+            shownReason: terminal,
+          });
+          // Not transient, so nothing re-arms it; a re-armed turn's operator is told why its re-arming ends.
+          this.rearmExhaustedTurn(agent, new Error(terminal), trigger, ownsProviderGate, streamRouting, false);
+          if (this.agents.get(agent.name) === agent && agent.streamId === myStreamId) this.eventGate?.onInferenceEnded(agent.name);
         }
       }
     } catch (error) {
@@ -32025,7 +32767,7 @@ export class AgentFramework {
       if (ownsProviderGate && this.holdProviderAcceleration(agent, err, retry)) {
         // Once stop() has closed admission, nothing is held, and the turn
         // ends here (endFailureAtStop).
-        this.endFailureAtStop(agent.name, myTurnToken ?? -1, startTime, streamRouting);
+        this.endFailureAtStop(agent.name, myTurnToken ?? -1, startTime, streamRouting, myIncarnation);
         logStream({ success: false,
           ...failedEntry('Provider acceleration cooldown: ', err),
           request: compiledRequest ?? { note: 'streaming request rate-limited' }, durationMs });
@@ -32039,7 +32781,7 @@ export class AgentFramework {
       // says why it ends.
       const statedWait = ownsProviderGate ? undefined : this.nonOwningProviderWait(agent, err, retry);
       if (statedWait === 'held') {
-        this.endFailureAtStop(agent.name, myTurnToken ?? -1, startTime, streamRouting);
+        this.endFailureAtStop(agent.name, myTurnToken ?? -1, startTime, streamRouting, myIncarnation);
         logStream({ success: false,
           ...failedEntry('Provider wait: ', err),
           request: compiledRequest ?? { note: 'streaming request rate-limited' }, durationMs });
@@ -32060,7 +32802,7 @@ export class AgentFramework {
         error: err.message,
         ...shownReasonOf(err),
         ...this.classifyInferenceError(err),
-      });
+      }, { carried: this.streamCarried.get(stream) ?? new Set() });
       this.rearmExhaustedTurn(agent, err, trigger, ownsProviderGate, streamRouting, asTransient);
       // Postmortem 2026-05-28 P2 #7: catch-path failures (stream itself
       // threw) were previously only visible via in-memory trace listeners.
@@ -32086,16 +32828,18 @@ export class AgentFramework {
         // newer one, a disposed agent's stream) writes one now, as a failure
         // naming what ended it, so the log carries what the totals count. A
         // stop that reaches its terminal writes its own, through logStream.
-        // With no finished round there is nothing to carry, and no entry is
-        // written, as before.
-        if (countedUsage && !usageLogged) {
+        // A silent uncancelled end also logs its failure when no round
+        // finished, naming the failure it established even when a listener of
+        // its trace has since disposed the agent. Other ends without usage keep
+        // their prior no-entry behavior.
+        if (!usageLogged && (countedUsage !== undefined || silentFailure !== undefined)) {
           const replaced = this.agents.get(agent.name) !== agent;
           const superseded = generationLost || agent.streamId !== myStreamId;
-          const ended = replaced
+          const ended = silentFailure ?? (replaced
             ? 'Stream abandoned: its agent was disposed or replaced'
             : superseded
               ? 'Stream superseded: a newer stream of the agent took over'
-              : 'Stream ended without a final response';
+              : 'Stream ended without a final response');
           logStream({
             success: false,
             error: ended,
@@ -32128,7 +32872,7 @@ export class AgentFramework {
         this.agents.get(agent.name) === agent && agent.streamId === myStreamId;
       // Ephemeral completion resolves its caller before this finally runs, so
       // runEphemeralToCompletion may already have deregistered the name. The
-      // terminal frame still owns its typing/outgoing completion unless it was
+      // terminal frame still owns its outgoing completion unless it was
       // genuinely superseded or handed EventGate liveness to a budget restart.
       const disposedEphemeralWithoutSuccessor =
         generationLost &&
@@ -32150,6 +32894,8 @@ export class AgentFramework {
       // Scoped to this stream's own inference id: a budget-restart successor
       // may already be running for the same agent.
       this.toolLifecycleEmitter?.abortOpen(agent.name, [outgoingInferenceId]);
+      // RFC-017: and a call still being written when it ends isn't coming.
+      this.toolInputStreams?.abortAll(agent.name, outgoingInferenceId);
       this.hookOrchestrator?.emitLifecycle({
         inferenceId: outgoingInferenceId,
         conversationId: agent.name,
@@ -32187,9 +32933,11 @@ export class AgentFramework {
       }
       if (ownsProviderGate) this.releasePrimaryProviderGate(agent.name);
 
-      // Stop the typing indicator on every exit path (complete, error,
-      // exhausted, abort) so it never sticks after the turn ends.
-      if (frameReachedTerminal) this.channelRegistry?.stopTyping();
+      // Stop the turn's own typing indicator on every exit path (complete,
+      // error, exhausted, abort) so it never sticks after the turn ends,
+      // unless this frame handed the turn to a successor. The helper leaves
+      // the indicator to a newer stream under the name at the same address.
+      if (!preserveEventGateForSuccessor) this.stopTurnTyping(streamRouting, { agent, streamId: myStreamId });
 
       // A round of this stream still waiting for its code_execution calls
       // can't be routed now: whether its scripts would have silenced it is
@@ -33956,9 +34704,9 @@ export class AgentFramework {
         this.dispatchToolCall(agentName, call, turnId);
       } catch (error) {
         // Dispatch threw. Not a refusal (refusal sites call refuse() and
-        // answer): the tool may have done work first (sleep sets the gate,
-        // then formats its reply), so the call started and the host got no
-        // result — `failed`, as for a dispatch that rejects.
+        // answer): the tool may have done work first, so the call started
+        // and the host got no result — `failed`, as for a dispatch that
+        // rejects.
         if (origin) {
           this.toolLifecycleEmitter?.open(agentName, callId);
           this.toolLifecycleEmitter?.markDispatchFailure(agentName, callId);
@@ -34307,15 +35055,40 @@ export class AgentFramework {
     this.mcplServerCloses.set(serverId, (this.mcplServerCloses.get(serverId) ?? 0) + 1);
   }
 
-  /** Forget one server's RFC-008 class declarations (see the close handler). */
+  /** Forget one server's RFC-008 class declarations and RFC-017 stream-input
+   *  declarations (see the close handler). */
   private dropMcplToolClasses(serverId: string): void {
     // Tolerate partially-constructed frameworks (tests build them with
     // Object.create): nothing cached means nothing to forget.
-    if (!this.mcplToolClasses?.size) return;
     // The names the listing gives this server, as resolveMcplTool reads them.
     for (const [name, owner] of this.mcplToolServers ?? []) {
-      if (owner === serverId) this.mcplToolClasses.delete(name);
+      if (owner !== serverId) continue;
+      this.mcplToolClasses?.delete(name);
+      this.mcplToolStreamInputs?.delete(name);
     }
+  }
+
+  /**
+   * RFC-017: where the input of a call the model is writing may stream, by
+   * the name the model calls the tool by. Null unless the tool's server
+   * declared an argument for it under a `toolInput.streaming` grant, and
+   * nothing dispatch checks by name alone would refuse the call (the
+   * agent's permission, the server's tool policy, a dynamic tool called
+   * directly): nothing of a call the host won't run goes to its server
+   * early. Asked at each fragment, so a withdrawal ends the stream.
+   */
+  private toolInputRoute(agentName: string, toolName: string): ToolInputRoute | null {
+    const argument = this.mcplToolStreamInputs?.get(toolName);
+    if (argument === undefined || !this.mayCallTool(agentName, toolName)) return null;
+    const match = this.resolveMcplTool(toolName);
+    if (!match) return null;
+    const [serverId, prefix] = match;
+    const server = this.mcplServerRegistry?.getServer(serverId);
+    if (!server || !CapabilityGrant.of(server).has(TOOL_INPUT_STREAMING)) return null;
+    const name = toolName.slice(prefix.length + 2);
+    if (!isToolAllowed(name, this.mcplServerConfigs.get(serverId))) return null;
+    if (this.toolsetHub?.get(serverId)?.dynamicCallRefusal(name, toolName)) return null;
+    return { target: server, name, argument };
   }
 
   /**
@@ -34517,6 +35290,7 @@ export class AgentFramework {
     if (skipping) {
       skipping.privateEnd = true;
       delete skipping.unpostedSpeech;
+      delete skipping.privateSpeechKept;
     }
     const wake = readSkipReplyWake(enrichedCall.input);
     if (wake.kind === 'wake' && this.eventGate) {
@@ -36272,8 +37046,7 @@ export class AgentFramework {
     // As the store's own edit does: a malformed edit changes nothing.
     const malformed = malformedContentPlaces(content);
     if (malformed.length > 0) throw new MalformedContentError(`Edit of ${id} refused`, malformed);
-    const cm = agent.getContextManager();
-    cm.editMessage(this.storedIdOf(cm, id), content);
+    this.mutateStore(agent, { kind: 'edit', id, content });
   }
 
   private removeMessage(id: MessageId): void {
@@ -36281,9 +37054,88 @@ export class AgentFramework {
     if (!agent) {
       throw new Error('No agents configured');
     }
+    this.mutateStore(agent, { kind: 'remove', id });
+  }
+
+  private mutateStore(agent: Agent, mutation: HeldMutation['mutation']): void {
+    const kept = (): HeldMutation | undefined => {
+      const cm = agent.getContextManager();
+      const id = this.storedIdOf(cm, mutation.id);
+      const row = cm.getMessage(id);
+      if (!row) return undefined;
+      if (mutation.kind === 'edit' && row.bodyGroupId) throw shardEditRefused(id, row.bodyGroupId);
+      return {
+        mutation: mutation.kind === 'edit' ? { ...mutation, content: structuredClone(mutation.content) } : mutation,
+        heldFor: agent, heldAt: Date.now(), heldOrder: ++this.heldWritesKept,
+      };
+    };
+    if (this.surgeryHold || this.replayingHeld) {
+      const write = kept();
+      if (write) this.surgeryHeldWrites.push(write);
+      else this.storeMutation(agent, mutation);
+      return;
+    }
+    this.storeOrKeepMutation(agent, mutation, kept);
+  }
+
+  private storeOrKeepMutation(agent: Agent, mutation: HeldMutation['mutation'], kept: () => HeldMutation | undefined, skipAbsent = false): boolean {
+    if (this.waitsForRecovery(agent.name) || (skipAbsent && this.refusesItsWork(agent.name))) {
+      const write = kept();
+      if (!write) return this.storeMutation(agent, mutation, skipAbsent);
+      this.keepForRecovery(agent.name, write);
+      return true;
+    }
+    try {
+      return this.storeMutation(agent, mutation, skipAbsent);
+    } catch (error) {
+      if (!refusesUntilReinitialized(error)) throw error;
+      const write = kept();
+      if (!write) throw error;
+      this.keepForRecovery(agent.name, write, error);
+      return true;
+    }
+  }
+
+  private storeMutation(agent: Agent, mutation: HeldMutation['mutation'], skipAbsent = false): boolean {
     const cm = agent.getContextManager();
+    const id = this.storedIdOf(cm, mutation.id);
+    if (skipAbsent && !cm.getMessage(id)) return false;
+    if (mutation.kind === 'edit') cm.editMessage(id, mutation.content);
     // The row leaves every window that held it, not only the delivery agent's.
-    this.retractRemovedElsewhere(cm, removeStoredMessage(cm, this.storedIdOf(cm, id)), 'module');
+    else this.retractRemovedElsewhere(cm, removeStoredMessage(cm, id), 'module');
+    return true;
+  }
+
+  private moduleMutationsKept(): boolean {
+    const agent = this.deliveryAgent();
+    return !!this.surgeryHold || this.replayingHeld || (agent !== undefined && this.waitsForRecovery(agent.name));
+  }
+
+  private heldMutationsFor(agent: Agent): Map<MessageId, ContentBlock[] | null> | undefined {
+    const slot = this.registry.ownSlotOf(agent.name);
+    const reads = (write: HeldMutation): boolean =>
+      write.heldFor === agent || sameSlot(this.registry.ownSlotOf(write.heldFor.name), slot);
+    const mutations: HeldMutation[] = [];
+    for (const queue of [this.surgeryHeldWrites ?? [], ...(this.heldForRecovery?.values() ?? [])]) {
+      for (const write of queue) if ('mutation' in write && reads(write)) mutations.push(write);
+    }
+    mutations.sort((a, b) => a.heldOrder - b.heldOrder);
+    if (mutations.length === 0) return undefined;
+    const cm = agent.getContextManager();
+    const rows = new Map<MessageId, ContentBlock[] | null>();
+    for (const { mutation } of mutations) {
+      const id = this.storedIdOf(cm, mutation.id);
+      if (rows.get(id) === null) continue;
+      if (mutation.kind === 'edit') rows.set(id, mutation.content);
+      else for (const removed of storedRowsRemovedWith(cm, id)) rows.set(removed, null);
+    }
+    return rows;
+  }
+
+  private heldView<T extends { id: MessageId; content: ContentBlock[] }>(row: T, held: Map<MessageId, ContentBlock[] | null>): T | null {
+    const content = held.get(row.id);
+    if (content === null) return null;
+    return content ? { ...row, content: structuredClone(content) } : row;
   }
 
   private getMessage(id: MessageId): ModuleMessage | null {
@@ -36294,7 +37146,10 @@ export class AgentFramework {
     const cm = agent.getContextManager();
     const writeId = heldWriteId(id);
     const row = writeId === undefined ? cm.getMessage(id) : this.landedRow(cm, writeId);
-    return row ? asModuleRow(row, cm) : null;
+    if (!row) return null;
+    const held = this.heldMutationsFor(agent);
+    const shown = held ? this.heldView(row, held) : row;
+    return shown ? asModuleRow(shown, cm) : null;
   }
 
   /** The refusal of a module's `forAgent` that names no registered agent:
@@ -36317,9 +37172,15 @@ export class AgentFramework {
    *  store (the primary's, or the first agent's when none is primary), or
    *  the named agent's, which must be registered: an unknown name, or the
    *  empty one, throws, naming the registered ones, as a write's does. The
-   *  rows come in store order, each marked `held` where it isn't in that
-   *  agent's window (#291: stored and not yet presented to it, or taken out
-   *  of it as an undone turn's), and the count is the store's. */
+   *  rows come in store order, or newest first with `reverse`, at most
+   *  `limit` of them, each marked `held` where it isn't in that agent's
+   *  window (#291: stored and not yet presented to it, or taken out of it as
+   *  an undone turn's), and the count is every match's. Where the framework
+   *  keeps a module's changes in memory, the rows show them, and the count
+   *  leaves out the rows that a kept removal takes: the store is queried
+   *  without `limit` and `reverse` then, and they apply after the removals,
+   *  so a removed row never takes a place in the page (filter, overlay,
+   *  count, reverse, limit). */
   private queryMessages(filter: MessageQuery, opts?: { forAgent?: string }): { messages: ModuleMessage[]; totalCount: number } {
     // A name given is a name: it doesn't fall back to the primary, as
     // deliveryAgent's would for the empty one, which is refused, as a
@@ -36331,8 +37192,16 @@ export class AgentFramework {
       return { messages: [], totalCount: 0 };
     }
     const cm = agent.getContextManager();
-    const stored = cm.queryMessages(filter);
-    return { ...stored, messages: stored.messages.map((row) => asModuleRow(row, cm)) };
+    const held = this.heldMutationsFor(agent);
+    if (!held) {
+      const stored = cm.queryMessages(filter);
+      return { ...stored, messages: stored.messages.map((row) => asModuleRow(row, cm)) };
+    }
+    const { limit, reverse, ...match } = filter;
+    const rows = cm.queryMessages(match).messages.flatMap((row) => this.heldView(row, held) ?? []);
+    const ordered = reverse ? rows.reverse() : rows;
+    const page = limit !== undefined && limit < ordered.length ? ordered.slice(0, limit) : ordered;
+    return { messages: page.map((row) => asModuleRow(row, cm)), totalCount: rows.length };
   }
 
   /** A module's window lookup (ModuleContext.windowStatusOf, #291): where
@@ -36405,7 +37274,12 @@ export class AgentFramework {
     };
   }
 
-  private emitTrace(event: TraceEventInput): void {
+  /**
+   * `exhausted.carried`: for an `inference:exhausted` from a stream, the rows
+   * that the stream carried, which the poison-history breaker's shed may
+   * take. Listeners never get it with the event.
+   */
+  private emitTrace(event: TraceEventInput, exhausted?: { carried: ReadonlySet<MessageId> }): void {
     // Centralized inference-health observability. Every terminal failure path
     // funnels through an `inference:exhausted` trace and every successful model
     // response through `inference:completed`, so intercepting here is the one
@@ -36424,6 +37298,7 @@ export class AgentFramework {
           providerErrorCode: event.providerErrorCode as string | undefined,
           shownReason: event.shownReason as string | undefined,
         },
+        exhausted?.carried,
       );
     } else if (event.type === 'inference:completed') {
       // A completed turn, a tool-ended one included, shows the agent can
@@ -36842,9 +37717,10 @@ export class AgentFramework {
    */
   private noteRefusal(
     agentName: string,
-    category: string,
+    providerCategory: string | null | undefined,
     tokens?: { input: number; output: number },
   ): number {
+    const category = providerCategory ?? 'unknown';
     const stats = this.refusalStats.get(agentName)
       ?? { total: 0, byCategory: {}, lastAt: 0, lastCategory: '' };
     stats.total += 1;
@@ -36871,7 +37747,7 @@ export class AgentFramework {
         'refusal',
         agentName,
         `refusal streak ${streak}, category=${category}`,
-        { skipLog: true, data: { category, streak } },
+        { skipLog: true, data: providerCategory == null ? { streak } : { category: providerCategory, streak } },
       );
     }
     return streak;
@@ -36934,6 +37810,8 @@ export class AgentFramework {
     retryable?: boolean,
     rawErrorType?: string,
     detail?: { httpStatus?: number; providerErrorCode?: string; shownReason?: string },
+    /** The rows that the failing stream carried. A failure with no stream gives none. */
+    carried?: ReadonlySet<MessageId>,
   ): void {
     const ended = this.exhaustedTurns?.get(agentName);
     this.exhaustedTurns?.delete(agentName);
@@ -37126,7 +38004,7 @@ export class AgentFramework {
       // `retryable` is kept only for the trace.
       void retryable;
       if (agent && shedMayHelp(errorType, httpStatus)) {
-        this.quarantinePoisonedHistory(agent, wholeReason);
+        this.quarantinePoisonedHistory(agent, wholeReason, carried);
       }
     }
   }
@@ -37145,7 +38023,7 @@ export class AgentFramework {
    * At the cap (or with nothing left to shed) it stops — the agent stays up
    * and hard-down logging continues, but no further history is consumed.
    */
-  private quarantinePoisonedHistory(agent: Agent, wholeReason: string): void {
+  private quarantinePoisonedHistory(agent: Agent, wholeReason: string, carried?: ReadonlySet<MessageId>): void {
     const cap = Math.max(1, Math.min(10, agent.refusalHandling?.maxRewinds ?? 3));
     const used = this.exhaustionRewinds.get(agent.name) ?? 0;
     if (used >= cap) {
@@ -37156,12 +38034,14 @@ export class AgentFramework {
       return;
     }
 
-    const rec = this.shedNewestTurn(agent);
+    // After a stream fails, the shed may take only a row that the stream carried.
+    const rec = this.shedNewestTurn(agent, carried);
     if (!rec) {
-      console.error(
-        `[inference-rewind] agent=${agent.name} has nothing left to shed — ` +
-        `history holds only system markers and rows a request leaves empty. Manual repair needed.`,
-      );
+      console.error(carried
+        ? `[inference-rewind] agent=${agent.name} has no eligible exchange to shed for this failure — manual repair needed.`
+        : `[inference-rewind] agent=${agent.name} has nothing left to shed — history holds only rows a shed ` +
+          `passes over: system markers, system changes, rows the agent's view leaves out, and rows a request leaves empty. ` +
+          `Manual repair needed.`);
       return;
     }
 
@@ -37192,6 +38072,7 @@ export class AgentFramework {
         [RETRY_RANK]: this.stillSent(agentName, answers) ? 'sent' as const : 'aside' as const,
         ...(answers.messageId ? { answersMessageId: answers.messageId } : {}),
       } : {}),
+      ...refusalOriginMark(answers?.origin),
       ...this.wakeChannelsMark(wakes),
     };
   }
@@ -37524,6 +38405,9 @@ export class AgentFramework {
       // RFC-007: tools/lifecycle (metadata, and requested argument fields
       // under their own grant) plus the tools/observe filter.
       toolLifecycle: { observe: true, inputs: true },
+      // RFC-017: a tool's declared argument goes to its server as the model
+      // writes it (native tool mode; elsewhere the call arrives whole).
+      toolInput: { streaming: true },
       // modelInfo is NOT advertised: §12.2's result requires all four of
       // {id, vendor, contextWindow, capabilities} and the host has no
       // truthful source for contextWindow/capabilities (grep: none exists).
@@ -40727,9 +41611,10 @@ export class AgentFramework {
     const tools: import('./types/index.js').ToolDefinition[] = [];
     const toolFeatureSets = new Map<string, string>();
     const toolClasses = new Map<string, ToolClass[]>();
+    const toolStreamInputs = new Map<string, string>();
     const toolServers = new Map<string, string>();
     const listedServers = new Set<string>();
-    const results: Array<{ serverId: string; connection: McplServerConnection; staged: { tools: import('./types/index.js').ToolDefinition[]; featureSets: Map<string, string>; classes: Map<string, ToolClass[]>; servers: Map<string, string> }; error?: string }> = [];
+    const results: Array<{ serverId: string; connection: McplServerConnection; staged: { tools: import('./types/index.js').ToolDefinition[]; featureSets: Map<string, string>; classes: Map<string, ToolClass[]>; streamInputs: Map<string, string>; servers: Map<string, string> }; error?: string }> = [];
     const modernTools: import('./types/index.js').ToolDefinition[] = [];
     const closesOf = (serverId: string): number => this.mcplServerCloses?.get(serverId) ?? 0;
     // Each server's close count as its listing began.
@@ -40745,6 +41630,7 @@ export class AgentFramework {
         tools: [] as import('./types/index.js').ToolDefinition[],
         featureSets: new Map<string, string>(),
         classes: new Map<string, ToolClass[]>(),
+        streamInputs: new Map<string, string>(),
         servers: new Map<string, string>(),
       });
       const staged = stage();
@@ -40786,6 +41672,11 @@ export class AgentFramework {
           // the model (the definition below is unchanged by it).
           const declaredClasses = parseDeclaredClasses(attributedTool._meta, namespacedName);
           if (declaredClasses) staged.classes.set(namespacedName, declaredClasses);
+          // RFC-017: the argument this tool's server takes as it streams,
+          // under its grant. Never shown to the model either; the provider
+          // is asked to send the tool's arguments as they are written.
+          const streamInput = CapabilityGrant.of(server).has(TOOL_INPUT_STREAMING) ? parseStreamInput(attributedTool._meta) : undefined;
+          if (streamInput !== undefined) staged.streamInputs.set(namespacedName, streamInput);
           const featureSet = typeof attributedTool.featureSet === 'string'
             ? attributedTool.featureSet
             : typeof attributedTool._meta?.featureSet === 'string'
@@ -40798,6 +41689,7 @@ export class AgentFramework {
               name: namespacedName,
               description: tool.description ?? '',
               inputSchema: schema,
+              ...(streamInput !== undefined ? { eagerInputStreaming: true } : {}),
             });
           }
           if (featureSet !== undefined) {
@@ -40923,12 +41815,15 @@ export class AgentFramework {
           if (featureSet !== undefined) toolFeatureSets.set(name, featureSet);
           const classes = this.mcplToolClasses?.get(name);
           if (classes !== undefined) toolClasses.set(name, classes);
+          const streamInput = this.mcplToolStreamInputs?.get(name);
+          if (streamInput !== undefined) toolStreamInputs.set(name, streamInput);
         }
         kept.set(serverId, names.length);
       } else if (listedServers.has(serverId)) {
         appendAll(tools, staged.tools);
         for (const [name, featureSet] of staged.featureSets) toolFeatureSets.set(name, featureSet);
         for (const [name, classes] of staged.classes) toolClasses.set(name, classes);
+        for (const [name, streamInput] of staged.streamInputs) toolStreamInputs.set(name, streamInput);
         for (const [name, owner] of staged.servers) toolServers.set(name, owner);
       }
     }
@@ -40945,6 +41840,7 @@ export class AgentFramework {
     this.mcplPublishedConnections = publishedConnections;
     this.mcplToolFeatureSets = toolFeatureSets;
     this.mcplToolClasses = toolClasses;
+    this.mcplToolStreamInputs = toolStreamInputs;
     this.mcplToolServers = toolServers;
     this.mcplListedServers = listedServers;
     const offered = new Set(this.mcplTools.map((tool) => tool.name));
@@ -41383,7 +42279,13 @@ export class AgentFramework {
       }
     }
 
-    legacy.sendToolsCall(toolName, args, stateParams, act?.instance !== undefined ? { 'mcpl/instance': act.instance } : undefined)
+    // RFC-017: a call whose input streamed to this connection says so, and
+    // is that stream's end.
+    const streamed = this.toolInputStreams?.claim(agentName, call.id, legacy) === true;
+    const callMeta = act?.instance !== undefined || streamed
+      ? { ...(act?.instance !== undefined ? { 'mcpl/instance': act.instance } : {}), ...(streamed ? { [TOOL_CALL_ID_META_KEY]: call.id } : {}) }
+      : undefined;
+    legacy.sendToolsCall(toolName, args, stateParams, callMeta)
       .then(async (result) => {
         // RFC-014 §6.2: a call reports its own consequences, so the tool
         // change its result carried is told after the server's content, to
@@ -41706,7 +42608,7 @@ export class AgentFramework {
         // defensively, as releaseSurgeryHeldWrites is.
         getSurgeryHeldMessages: () => {
           const primary = this.primaryAgentName;
-          const forPrimary = (write: SurgeryHeldWrite) => !write.direct && (write.opts?.forAgent ?? primary) === primary;
+          const forPrimary = (write: HeldEntry): write is SurgeryHeldWrite => !('mutation' in write) && !write.direct && (write.opts?.forAgent ?? primary) === primary;
           return [...(primary ? this.heldForRecovery?.get(primary) ?? [] : []), ...(this.surgeryHeldWrites ?? [])]
             .filter(forPrimary)
             .map((write) => ({ participant: write.participant, content: write.content, metadata: write.metadata }));
@@ -41786,17 +42688,60 @@ export class AgentFramework {
         .some((name) => name != null && (this.waitsForRecovery(name) || this.refusesItsWork(name)));
   }
 
+  private remarkKeptWrites(): void {
+    const coordinator = this.tuneOutCoordinator;
+    if (!coordinator) return;
+    const marked = [...this.surgeryHeldWrites, ...[...this.heldForRecovery.values()].flat()].filter((write): write is SurgeryHeldWrite => {
+      if ('mutation' in write) return false;
+      const metadata = write.metadata as { tuneOut?: unknown; serverId?: unknown; channelId?: unknown } | undefined;
+      return !!metadata?.tuneOut && typeof metadata.serverId === 'string' && typeof metadata.channelId === 'string';
+    });
+    if (marked.length === 0) return;
+    const holds: Array<{ epochId: string } | null> = [];
+    try {
+      for (const write of marked) {
+        const metadata = write.metadata as { serverId: string; channelId: string };
+        holds.push(coordinator.holdFor(metadata.serverId, metadata.channelId));
+      }
+    } catch (error) {
+      const kept = marked.length === 1 ? '1 message held as it arrived keeps' : `${marked.length} messages held as they arrived keep`;
+      console.error(`[tune-out] the all-except hold of the branch moved to could not be read, so ${kept} the tune-out it was held under, and one that the branch moved to doesn't hold won't reach the resident, unless it waits for an agent's recovery and a later move re-marks it:`, error);
+      return;
+    }
+    marked.forEach((write, i) => {
+      const metadata = write.metadata as { tuneOut?: unknown };
+      const hold = holds[i];
+      if (hold) {
+        metadata.tuneOut = { epochId: hold.epochId };
+      } else {
+        delete metadata.tuneOut;
+        if (write.opts?.heldFrom) write.opts = { ...write.opts, audience: [...write.opts.heldFrom] };
+      }
+    });
+  }
+
+  private tuneOutsOnRecordHere(): boolean {
+    if (!this.channelRegistry) return false;
+    try {
+      return this.channelRegistry.tuneOutsOnRecord().length > 0
+        || this.channelRegistry.readCoordinatorState(allExceptStateId(this.primaryAgentName)) != null;
+    } catch {
+      return true;
+    }
+  }
+
   /**
    * No reader is configured, so nothing can watch or end a hold: each hold
    * on record (one 0.32's `tuneOut.enabled` left, or one whose reader the
    * recipe no longer has) ends now, and its backlog goes to the resident,
    * the per-channel holds and the all-except scope alike, through a
    * coordinator made for that alone: at a start, or, where no MCPL server
-   * was configured, when the first one connects. One whose release fails
+   * was configured, when the first one connects, or after a move to a
+   * branch that holds some (followBranchMove). One whose release fails
    * stays on record for the next start.
    */
   private releaseTuneOutsWithoutReader(): void {
-    if (!this.channelRegistry || this.tuneOutCoordinator) return;
+    if (!this.channelRegistry || this.tuneOutCoordinator || this.channelLogsUnread) return;
     // A cancel asked while writes are held waits for them (deferCancel), on
     // the coordinator it was asked of, and runs when they are stored
     // (releaseSurgeryHeldWrites runs this.tuneOutCoordinator's). One made
@@ -42958,7 +43903,7 @@ export class AgentFramework {
     /** Where the event came from, so a turn it wakes speaks there (as the lane's own wake would). */
     channelId?: string;
     answersMessageId?: string;
-  }): void {
+  } & ReturnType<typeof admittedRefusalOrigin>): void {
     try {
       const d = event.gateDecision;
       if (!this.wakeDecisions || !this.eventGate) return;
@@ -43015,7 +43960,7 @@ export class AgentFramework {
           reason: 'wake-onboarding',
           source: event.serverId,
           timestamp: Date.now(),
-          ...(event.channelId ? { channelId: event.channelId, channelServerId: event.serverId, ...(event.answersMessageId ? { answersMessageId: event.answersMessageId } : {}) } : {}),
+          ...(event.channelId ? { channelId: event.channelId, channelServerId: event.serverId, ...(event.answersMessageId ? { answersMessageId: event.answersMessageId } : {}), ...refusalOriginMark(refusalOriginOf(event)) } : {}),
           addressed: isAddressedMessage(event.tags as string[] | undefined),
           ...this.readsRowFor(placements.get(agentName) ?? placement, agentName),
         });
@@ -43162,6 +44107,14 @@ export class AgentFramework {
     const seconds = Number(input.seconds);
     if (!Number.isFinite(seconds) || seconds <= 0) {
       finish({ success: false, error: 'sleep: `seconds` must be a positive number', isError: true });
+      return;
+    }
+    if (Date.now() + seconds * 1000 > LAST_SLEEP_END_MS) {
+      finish({
+        success: false,
+        error: "sleep: that sleep would end beyond the host's date range. Your sleep settings haven't changed. Use a smaller number of seconds.",
+        isError: true,
+      });
       return;
     }
 

@@ -399,6 +399,44 @@ describe("the persistent subconscious's window start whose keeping failed, acros
     assert.equal(state?.inForce, pastBefore, 'and kept as the start in force');
   });
 
+  it("is not fixed on a branch moved to whose channel decisions the move couldn't read: nothing the branch left held is kept there (AF #619 R2-1)", { timeout: 120_000 }, async () => {
+    const h = await boot(place());
+    h.residentRow('PRE-1 before the tune-out');
+    await h.framework.runUntilIdle();
+    h.bump();
+    const store = h.framework.getStore() as unknown as { currentBranch(): { name: string }; currentSequence(): number; createBranchAt(name: string, from: string, at: number): unknown };
+    const beforeEnter = store.currentSequence();
+    const registry = h.internals.channelRegistry as unknown as Internals['channelRegistry'] & { store: { getStateJson(id: string): unknown } };
+    const write = registry.writeCoordinatorState.bind(registry);
+    let refused = 0;
+    registry.writeCoordinatorState = (id: string, value: unknown) => {
+      if (id === STARTS && refused === 0) { refused++; throw new Error('injected write failure'); }
+      write(id, value);
+    };
+    const errors = console.error;
+    console.error = () => {};
+    try {
+      const t1 = h.internals.tuneOutCoordinator.enter('disc', CHANNEL, { cadenceSeconds: 3600, backlogCap: 10, maxWakes: 5 }, 'agent-tool');
+      assert.ok(t1.ok);
+      assert.equal(refused, 1, "premise: T1's start was fixed at its enter, and keeping it failed, so it waits to be fixed again");
+      store.createBranchAt('side', store.currentBranch().name, beforeEnter);
+      const read = registry.store.getStateJson.bind(registry.store);
+      registry.store.getStateJson = (id: string) => {
+        if (id === 'mcpl/channel-lifecycle') throw new Error('injected read failure');
+        return read(id);
+      };
+      try {
+        await h.framework.switchBranch('side');
+      } finally { registry.store.getStateJson = read; }
+      assert.equal(store.currentBranch().name, 'side', 'premise: the store moved');
+      h.residentRow('SIDE-1 after the move');
+      await h.framework.runUntilIdle();
+      const state = registry.readCoordinatorState(STARTS) as { starts?: Record<string, number>; inForce?: number } | null;
+      assert.equal(state?.starts?.[t1.params.epochId], undefined, "T1's start isn't kept on the branch moved to");
+      assert.equal(state?.inForce, undefined, 'and no start is set in force there');
+    } finally { console.error = errors; }
+  });
+
   it("(m) is fixed, after the move's own presentation of the subconscious's rows, from the window of the branch moved to", { timeout: 120_000 }, async () => {
     const h = await boot(place());
     h.residentRow('PRE-1 before the tune-out');
@@ -644,6 +682,36 @@ describe('SubconsciousWindowAnchor', () => {
     assert.deepEqual(h.fixed.slice(2), [{ epochIds: ['t2'], ordinal: 3 }], "only t2, still active, is fixed again there, on the window it presents on");
     assert.deepEqual(h.calls.filter((c) => c.startsWith('setAnchorOrdinal')), ['setAnchorOrdinal(1)'],
       "t1's start, fixed on the branch left, isn't set in force on the one moved to");
+  });
+
+  it("a start not yet fixed, for tune-outs none of which is active on the branch moved to, is dropped there, so no later presentation sets it (AF #619)", () => {
+    const h = host({ rows: [{ sequence: 10, ordinal: 0 }] });
+    h.state.owed = [20];
+    h.anchor.set({ sequence: 50, epochIds: ['t1'] }, [{ sequence: 50, epochIds: ['t1'] }]);
+    assert.deepEqual(h.fixed, [], 'premise: t1 waits for a row stored before it');
+    h.anchor.branchMoved([]);
+    h.state.owed = [];
+    h.state.rows.push({ sequence: 20, ordinal: 1 });
+    h.anchor.presented();
+    assert.deepEqual(h.fixed, []);
+    assert.deepEqual(h.calls.filter((c) => c.startsWith('setAnchorOrdinal')), []);
+  });
+
+  it("control: a switch to the branch the store is on keeps a start not yet fixed, its tune-outs active or not (AF #619)", () => {
+    const fixedAfter = (switched: boolean) => {
+      const h = host({ rows: [{ sequence: 10, ordinal: 0 }] });
+      h.state.owed = [20];
+      h.anchor.set({ sequence: 50, epochIds: ['t1'] }, [{ sequence: 50, epochIds: ['t1'] }]);
+      assert.deepEqual(h.fixed, [], 'premise: t1 waits for a row stored before it');
+      if (switched) h.anchor.branchMoved([], true);
+      h.state.owed = [];
+      h.state.rows.push({ sequence: 20, ordinal: 1 });
+      h.anchor.presented();
+      return h.fixed;
+    };
+    const unswitched = fixedAfter(false);
+    assert.ok(unswitched.length > 0, 'premise: without the switch, fixed at the next presentation');
+    assert.deepEqual(fixedAfter(true), unswitched);
   });
 
   it("a start in force only (a cancelled tune-out's, set by its kept ordinal) whose setting failed isn't fixed again from the active tune-out's start after a branch move (AF #844 review 3, #44)", () => {

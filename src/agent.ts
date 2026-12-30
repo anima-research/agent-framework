@@ -196,7 +196,7 @@ export function assertThinkingBinding(setting: string, value: AgentConfig['think
 }
 
 /**
- * Refuse an agent config whose `promptCaching`, `toolResultGuard`,
+ * Refuse an agent config whose `promptCaching`, `floatingCacheMarker`, `toolResultGuard`,
  * `toolWrapperProseGuard`, `primaryWaitsForAuxiliary`, `turnInputsPin`, `thinking.enabled`, `thinkingBinding.dropBlock`,
  * `thinkingBinding.binds` or `refusalHandling.autoRewind` holds anything but true or false
  * (assertBooleanSetting, where null counts as left out), or whose `thinking`, `thinkingBinding` or
@@ -217,6 +217,12 @@ export function assertAgentSwitches(config: AgentConfig): void {
     `${agent} promptCaching`,
     config.promptCaching,
     'true or leaving it out marks requests for prompt caching, and false leaves the markers off, for transports that refuse them',
+  );
+  assertBooleanSetting(
+    `${agent} floatingCacheMarker`,
+    config.floatingCacheMarker,
+    'true asks membrane to float a cache marker onto each later round of a native tool loop, false asks it not to, ' +
+      'and leaving it out keeps membrane\'s default',
   );
   if (holdsSettings(`${agent} thinking`, config.thinking, '{ enabled: true }')) {
     assertBooleanSetting(
@@ -394,6 +400,8 @@ export class Agent {
   readonly cacheTtl: NonNullable<AgentConfig['cacheTtl']>;
   /** Emit prompt-cache markers on requests (see AgentConfig.promptCaching). */
   readonly promptCaching: boolean;
+  /** Sent as the request's floatingCacheMarker when set (see AgentConfig.floatingCacheMarker). */
+  private readonly floatingCacheMarker: boolean | undefined;
   /** Prefill scaffold user message (see AgentConfig.prefillUserMessage). */
   readonly prefillUserMessage?: string;
   /** Provider-specific request parameters forwarded unchanged by Membrane. */
@@ -535,6 +543,7 @@ export class Agent {
     this.clock = resolveClockConfig(config.name, config.clock);
     this.cacheTtl = config.cacheTtl ?? '1h';
     this.promptCaching = config.promptCaching !== false;
+    this.floatingCacheMarker = config.floatingCacheMarker ?? undefined;
     this.pinsTurnInputs = config.turnInputsPin !== false;
     this.prefillUserMessage = config.prefillUserMessage;
     this.providerParams = config.providerParams;
@@ -2337,14 +2346,14 @@ export class Agent {
 
   /**
    * The request fields that come from this agent's own settings: its model
-   * config, thinking binding, prompt caching and cache TTL, prefill message,
+   * config, thinking binding, prompt caching settings, prefill message,
    * provider parameters and participant name. Every request the agent sends
    * takes them from here, a framework turn's (assembleActivationRequest) and
    * the direct API's (runInferenceWithInjections), so a setting reaches both
    * or neither.
    */
   private requestSettings(): Pick<NormalizedRequest,
-    'config' | 'promptCaching' | 'cacheTtl' | 'prefillUserMessage' | 'providerParams' | 'assistantParticipant'> {
+    'config' | 'promptCaching' | 'cacheTtl' | 'floatingCacheMarker' | 'prefillUserMessage' | 'providerParams' | 'assistantParticipant'> {
     const thinking = this.requestThinking();
     return {
       config: {
@@ -2355,6 +2364,7 @@ export class Agent {
       },
       promptCaching: this.promptCaching,
       cacheTtl: this.cacheTtl,
+      ...(this.floatingCacheMarker !== undefined && { floatingCacheMarker: this.floatingCacheMarker }),
       ...(this.prefillUserMessage && { prefillUserMessage: this.prefillUserMessage }),
       ...(this.providerParams && { providerParams: this.providerParams }),
       assistantParticipant: this.presentAs,
@@ -2560,6 +2570,12 @@ export class Agent {
       emitTokens: true,
       emitBlocks: false,
       emitUsage: true,
+      // MCPL RFC-017: where a tool's server takes an argument as it streams,
+      // the framework needs the call's fragments (it sends them nowhere
+      // else). Off otherwise, so every other turn's events are as they were.
+      // Read structurally: a membrane before `eagerInputStreaming` has no
+      // such field, and one before 0.10.0 ignores the option.
+      ...(request.tools?.some((tool) => (tool as { eagerInputStreaming?: boolean }).eagerInputStreaming) ? { emitToolInputDeltas: true } : {}),
       // A caller that retries itself (the framework's turns: errorPolicy,
       // provider holds, stated waits, each attempt a fresh compile a stop can
       // cancel) has membrane send a failed round once and hand the error up:

@@ -45,7 +45,7 @@
  * its requests never carry. For an agent's call, another agent's own rows
  * (its rounds, its notes, its stored injections) that it isn't shown are
  * left out unless it observes that agent (decision 1), counted as
- * `leftOut`; without an author filter extract's `offset` counts them, so a
+ * `leftOut`; without an author or row-kind filter extract's `offset` counts them, so a
  * caller pages on by `returned + leftOut`, and with one it counts only the
  * rows the filter keeps, which a caller pages on by `resume`. A row stored before the audience stamp, whose owner
  * isn't recorded, is nobody's own and isn't left out: it carries `window`
@@ -78,7 +78,7 @@ import type { ToolDefinition, ToolCall, ToolResult, ProcessEvent } from '../../t
 import type { EventResponse, ProcessState } from '../../types/module.js';
 import type { SearchWorkerMessage, SearchWorkerMatch } from './search-regex-worker.js';
 import type { ChannelRegistry } from '../../mcpl/channel-registry.js';
-import { ERROR_MARK, EmbedServiceError, SemanticIndexClient, SemanticIndexer, messageIndexText, parseSummaryKey, summaryIndexText, type SearchResponse, type SemanticIndexConfig, type SyncReport, type PendingChanges, type SyncCursors } from './semantic.js';
+import { ERROR_MARK, EmbedServiceError, SemanticIndexClient, SemanticIndexer, messageIndexText, messageToItem, parseSummaryKey, summaryIndexText, type SearchResponse, type SemanticIndexConfig, type SyncReport, type PendingChanges, type SyncCursors } from './semantic.js';
 import { unknownToolMessage } from '../unknown-tool.js';
 import { speechOf } from '../../send-tools.js';
 import { safeSlice } from '../../safe-slice.js';
@@ -108,8 +108,11 @@ interface ExtractInput {
   format?: 'text' | 'raw';
   author?: AuthorSpec;
   excludeAuthor?: AuthorSpec;
+  /** Keep only rows whose `rowKind` is one of these / drop rows whose is — see `rowKindOf`. */
+  rowKind?: string[];
+  excludeRowKind?: string[];
   maxScan?: number;
-  /** Resume point of an author-filtered scan (from a previous `resume`). */
+  /** Resume point of a filtered scan (author or row kind; from a previous `resume`). */
   windowOffset?: number;
   /** Id of the message just before `windowOffset` (from a previous `resume`). */
   afterId?: string | null;
@@ -131,6 +134,8 @@ interface SearchInput {
   channelId?: string;
   author?: AuthorSpec;
   excludeAuthor?: AuthorSpec;
+  rowKind?: string[];
+  excludeRowKind?: string[];
   order?: 'oldest' | 'newest';
   /** Continuation only (from a previous `resume`): messages at exactly the
    *  resume bound's millisecond whose sequence lies in [lo, hi] were already
@@ -187,8 +192,8 @@ const EXTRACT_MAX_LIMIT = 200;
 const NATIVE_OFFSET_MAX = 0xffffffff; // 4294967295
 
 /**
- * `extract` with an author filter can't lean on a native index (chronicle
- * indexes time and channel, not author), so it pages through the time/channel
+ * `extract` with an author or row-kind filter can't lean on a native index (chronicle
+ * indexes time and channel, not author or kind), so it pages through the time/channel
  * window and filters in-process. Bounded like `search`'s maxScan, with the
  * same explicit truncated/scannedThrough signal when the window is larger.
  */
@@ -302,6 +307,23 @@ const AUTHOR_SCHEMA = {
 const EXCLUDE_AUTHOR_SCHEMA = {
   ...AUTHOR_SPEC_JSON_SCHEMA,
   description: 'Drop messages written by any of these authors (an array of names or ids). Same matching as `author`.',
+};
+
+const ROW_KIND_SCHEMA = {
+  type: 'array',
+  items: { type: 'string' },
+  description:
+    'Keep only rows of these kinds (an array of 1 to 32, exact match). A row\'s kind is the `rowKind` it is returned ' +
+    'with: "injection:<namespace>" for a stored context injection (such as "injection:notes"), otherwise its ' +
+    'metadata.kind (such as "clock"). Plain conversation has no kind, so it never matches. Filtered in-process like ' +
+    '`author`, so maxScan and `resume` apply.',
+};
+const EXCLUDE_ROW_KIND_SCHEMA = {
+  type: 'array',
+  items: { type: 'string' },
+  description:
+    'Drop rows of these kinds (an array of 1 to 32, exact match, as for `rowKind`). Rows without a kind, such as plain ' +
+    'conversation, are kept.',
 };
 
 export class HistoryModule implements Module {
@@ -743,11 +765,14 @@ export class HistoryModule implements Module {
           'other tool calls, tool results, thinking and images as bracketed labels, a tool result flagged as an error ending ", error"). ' +
           'format:"raw" keeps structured content, including text, tool arguments and tool results, ' +
           'but leaves out private thinking blocks, including in recognized copies of older extracts. ' +
+          'Each row carries `rowKind` when it has a kind ("injection:<namespace>" for a stored context injection, ' +
+          'otherwise its metadata.kind) and `tags` (its metadata.tags, such as an MCPL event\'s) when it has those; ' +
+          'plain conversation has neither. ' +
           'Two extra modes: (1) aroundId — pass a message id (e.g. from `search`) to get the conversation ' +
           'around it: `before` messages before it, the message itself (anchor:true), and `after` messages ' +
           'after it, in the anchor\'s own channel unless channelId/allChannels says otherwise; from/to/offset/limit ' +
           'do not apply in this mode (at most before+after+1 messages). (2) author/excludeAuthor — keep only (or drop) messages by these ' +
-          'authors; this is filtered in-process over at most maxScan messages of the window, so a response ' +
+          'authors, and rowKind/excludeRowKind — keep only (or drop) rows of these kinds (exact match on `rowKind`); this is filtered in-process over at most maxScan messages of the window, so a response ' +
           'may report truncated:true with a `resume` object ({windowOffset, offset, afterId}) — repeat the call with ' +
           'those fields added to continue exactly where it stopped. If messages were added or removed in the window ' +
           'meanwhile, the resume re-anchors on afterId and says so (windowChanged), or fails loudly when it can\'t.' +
@@ -760,14 +785,16 @@ export class HistoryModule implements Module {
             channelId: { type: 'string', description: 'Restrict to one channel. Accepts a channel label (e.g. "#general") or the raw internal channel id.' },
             author: AUTHOR_SCHEMA,
             excludeAuthor: EXCLUDE_AUTHOR_SCHEMA,
+            rowKind: ROW_KIND_SCHEMA,
+            excludeRowKind: EXCLUDE_ROW_KIND_SCHEMA,
             aroundId: { type: 'string', description: 'Message id to center on (as returned by search/extract; a "msg:<id>" hit id works too). Returns the surrounding conversation instead of a range.' },
             before: { type: 'number', description: `With aroundId: messages to include before the anchor (default ${AROUND_DEFAULT}, cap ${AROUND_MAX}).` },
             after: { type: 'number', description: `With aroundId: messages to include after the anchor (default ${AROUND_DEFAULT}, cap ${AROUND_MAX}).` },
             allChannels: { type: 'boolean', description: 'With aroundId: interleave every channel around the anchor\'s time instead of staying in its channel (default false).' },
             limit: { type: 'number', description: `Max messages to return (default ${EXTRACT_DEFAULT_LIMIT}, hard cap ${EXTRACT_MAX_LIMIT}). Must be a non-negative integer.` },
             offset: { type: 'number', description: `Number of matching messages to skip (default 0, capped to ${NATIVE_OFFSET_MAX}). Must be a non-negative integer.` },
-            maxScan: { type: 'number', description: `With author/excludeAuthor: max window messages to examine (default ${EXTRACT_FILTER_DEFAULT_MAX_SCAN}, hard cap ${EXTRACT_FILTER_MAX_MAX_SCAN}).` },
-            windowOffset: { type: 'number', description: 'With author/excludeAuthor: resume a truncated scan at this position of the window — copy it from the previous response\'s `resume`.' },
+            maxScan: { type: 'number', description: `With author/excludeAuthor/rowKind/excludeRowKind: max window messages to examine (default ${EXTRACT_FILTER_DEFAULT_MAX_SCAN}, hard cap ${EXTRACT_FILTER_MAX_MAX_SCAN}).` },
+            windowOffset: { type: 'number', description: 'With a scanned filter (author, rowKind…): resume a truncated scan at this position of the window — copy it from the previous response\'s `resume`.' },
             seqMark: { type: 'number', description: 'With windowOffset and no channelId: copy it from `resume`. Lets a resume find messages added behind it since the previous call.' },
             afterId: { type: 'string', description: 'With windowOffset: id of the last message the previous call scanned — copy it from `resume`. Lets a resume notice messages added or removed since, instead of silently skipping one.' },
             format: { type: 'string', enum: ['text', 'raw'], description: 'Content rendering (default "text").' },
@@ -785,7 +812,7 @@ export class HistoryModule implements Module {
           'carries a `resume` object ({from|to, skipSequences}): repeat the call with its fields to continue ' +
           '(scannedThrough is the same instant, for reading). ' +
           'order:"newest" scans the most recent maxScan messages of the window first — usually what you want ' +
-          'for "when did this last come up". author/excludeAuthor narrow by who wrote the message; ' +
+          'for "when did this last come up". author/excludeAuthor narrow by who wrote the message, rowKind/excludeRowKind by the row\'s kind (a match carries `rowKind` when its row has a kind, and `tags`, its metadata.tags, when it has those); ' +
           'wholeWord:true stops "mission" from matching inside "uncommissioned". Each match carries an `id` ' +
           'you can hand to extract({aroundId}) to read the conversation around it. ' +
           'regex:true matching runs under a wall-clock deadline and is cleanly failed ' +
@@ -803,6 +830,8 @@ export class HistoryModule implements Module {
             channelId: { type: 'string', description: 'Restrict to one channel. Accepts a channel label (e.g. "#general") or the raw internal channel id.' },
             author: AUTHOR_SCHEMA,
             excludeAuthor: EXCLUDE_AUTHOR_SCHEMA,
+            rowKind: ROW_KIND_SCHEMA,
+            excludeRowKind: EXCLUDE_ROW_KIND_SCHEMA,
             order: { type: 'string', enum: ['oldest', 'newest'], description: 'Scan and return oldest-first (default) or newest-first.' },
             limit: { type: 'number', description: `Max matches to return (default ${SEARCH_DEFAULT_LIMIT}, hard cap ${SEARCH_MAX_LIMIT}). Must be a non-negative integer.` },
             maxScan: { type: 'number', description: `Max candidate messages to scan (default ${SEARCH_DEFAULT_MAX_SCAN}, hard cap ${SEARCH_MAX_MAX_SCAN}). Must be a whole number, 1 or more.` },
@@ -884,8 +913,8 @@ export class HistoryModule implements Module {
         'background sync is already running, the search waits for that run to finish instead). ' +
         'Purely a read: nothing is written to your history. Hits are checked against your current branch ' +
         `before they come back: ${windowed ? 'a message or ' : 'a message you undid or '}a summary from a branch you left is dropped and ` +
-        'counted in index.droppedOffBranch; a message edited down to nothing searchable is dropped and ' +
-        'counted in index.droppedStale. When that leaves fewer than `limit` hits and the index may hold more, it ' +
+        'counted in index.droppedOffBranch; a message with nothing searchable or whose current channel tag no longer ' +
+        'matches the filter is dropped and counted in index.droppedStale. When that leaves fewer than `limit` hits and the index may hold more, it ' +
         'searches again, deeper, down to its first 200 hits; if a search after the first fails, the hits found so ' +
         'far come back, with why in index.searchAgainError. Message snippets ' +
         'always show the current text of the message.' +
@@ -897,7 +926,7 @@ export class HistoryModule implements Module {
           limit: { type: 'number', description: `Max hits (default ${SEMANTIC_DEFAULT_LIMIT}, cap ${SEMANTIC_MAX_LIMIT}).` },
           from: { type: 'string', description: 'ISO 8601 inclusive lower bound on the message timestamp / summary span start. Omit for open-ended.' },
           to: { type: 'string', description: 'ISO 8601 inclusive upper bound. Omit for open-ended.' },
-          channelId: { type: 'string', description: 'Only raw messages from this channel (label like "#general" or the raw internal id). Summaries are not per-channel and are excluded when this is set; combining it with kinds="summaries" or level is an error.' },
+          channelId: { type: 'string', description: 'Match raw messages by semantic channel tag (label like "#general" or raw id). The tag can be inferred from a send destination as written, not proof of delivery, and may not match history--search or history--extract channel filters, which use stored metadata. Summaries are excluded when this is set; combining it with kinds="summaries" or level is an error.' },
           kinds: { type: 'string', enum: ['messages', 'summaries', 'both'], description: 'What to search: raw messages, compression summaries, or both (default).' },
           level: { type: 'number', description: 'Only summaries of this exact level (implies kinds=summaries).' },
           minScore: { type: 'number', description: 'Drop hits below this cosine score (0..1). Default none.' },
@@ -1127,17 +1156,17 @@ export class HistoryModule implements Module {
     const limit = clampCount(input.limit, EXTRACT_DEFAULT_LIMIT, EXTRACT_MAX_LIMIT, 'limit', 'read');
     const offset = clampCount(input.offset, 0, NATIVE_OFFSET_MAX, 'offset', 'read');
     const format = input.format ?? 'text';
-    const authorFilter = buildAuthorFilter(input.author, input.excludeAuthor);
+    const authorFilter = buildScanFilter('read', input);
 
     const cm = this.cm as ContextManager;
     const resumeOnly = (['windowOffset', 'afterId', 'seqMark'] as const).filter((k) => input[k] !== undefined);
     if (!authorFilter && resumeOnly.length > 0) {
       const one = resumeOnly.length === 1;
       throw new Error(
-        `Nothing was read: ${quotedList(resumeOnly, 'and')} ${one ? 'resumes' : 'resume'} an author-filtered ` +
-          `extract, so ${one ? 'it goes' : 'they go'} with the "author" or "excludeAuthor" of the call that returned ` +
-          `${one ? 'it' : 'them'}: repeat that call with the fields of its "resume". To page through a range without an ` +
-          'author filter, use "offset".',
+        `Nothing was read: ${quotedList(resumeOnly, 'and')} ${one ? 'resumes' : 'resume'} a filtered extract ` +
+          `(one with "author", "excludeAuthor", "rowKind" or "excludeRowKind"), so ${one ? 'it goes' : 'they go'} with ` +
+          `the same arguments as the call that returned ${one ? 'it' : 'them'}: repeat that call with the fields of its ` +
+          '"resume". To page through a range without such a filter, use "offset".',
       );
     }
 
@@ -1161,7 +1190,7 @@ export class HistoryModule implements Module {
       // channel-scoped window pages in append order, and Discord catch-up
       // appends old-timestamped messages late, so "continue from the last
       // timestamp seen" would skip them.
-      // An author-filtered extract has to examine at least 1 message.
+      // A filtered extract has to examine at least 1 message.
       const maxScan = clampCount(
         input.maxScan, EXTRACT_FILTER_DEFAULT_MAX_SCAN, EXTRACT_FILTER_MAX_MAX_SCAN, 'maxScan', 'read', 1,
       );
@@ -1335,7 +1364,7 @@ export class HistoryModule implements Module {
                       ? 'More matching messages exist. '
                       : `Stopped after scanning ${scanned} messages of the window without reaching its end` +
                         (page.length === 0 ? ', so returning none is not a negative result for the window. ' : '. ')) +
-                    `Continue by repeating this call with the same from/to/channelId/author plus ` +
+                    `Continue by repeating this call with the same arguments plus ` +
                     `the fields of \`resume\` (windowOffset:${resume.windowOffset}, offset:${resume.offset}, afterId).`,
                 };
               })()
@@ -1387,6 +1416,12 @@ export class HistoryModule implements Module {
       throw new Error(
         `Nothing was read: "aroundId" picks its own window, so it doesn't take ${quotedList(windowFields, 'or')}. Size ` +
           'the window with "before" and "after", or leave out "aroundId" to read a range.',
+      );
+    }
+    if (input.rowKind !== undefined || input.excludeRowKind !== undefined) {
+      throw new Error(
+        'Nothing was read: "aroundId" reads the whole conversation around one message, so row-kind filters don\'t apply ' +
+          'to it. To find rows of a kind, use history--search or history--extract with "rowKind".',
       );
     }
     if (input.author !== undefined || input.excludeAuthor !== undefined) {
@@ -1490,6 +1525,7 @@ export class HistoryModule implements Module {
       participant: msg.participant,
       author: authorName(msg),
       channelId: getChannelId(msg) ?? null,
+      ...rowClass(msg),
       ...windowField(view?.mark(msg)),
       content: format === 'raw' ? msg.content : flattenContent(msg.content, this.failedSpeech(msg)),
     }));
@@ -1566,7 +1602,7 @@ export class HistoryModule implements Module {
           'expression, write \\b around the pattern instead, or set "regex" to false.',
       );
     }
-    const authorFilter = buildAuthorFilter(input.author, input.excludeAuthor);
+    const authorFilter = buildScanFilter('searched', input);
 
     // Validate regex SYNTAX up front — an invalid pattern is a clean tool
     // error, not a crash mid-scan. This does NOT bound match TIME (a
@@ -1646,6 +1682,8 @@ export class HistoryModule implements Module {
       const leftOut = scanned > 0 && scanned < candidates.length ? leftOutBefore[scanned - 1]! : leftOutOfPool;
       return {
         candidatePoolSize,
+        // afterAuthorFilter: the count after the call's filters, author and
+        // row kind alike; the name predates the row-kind filter.
         ...(authorFilter ? { afterAuthorFilter: byAuthor.length } : {}),
         ...(leftOut > 0 ? { leftOut } : {}),
         order,
@@ -1661,7 +1699,7 @@ export class HistoryModule implements Module {
       if (!stoppedEarly && !truncated) return {};
       // Stopped at limit: the last candidate actually looked at. Scanned the
       // whole (truncated) pool: the pool's own far edge — which may lie past
-      // the last author-filtered candidate.
+      // the last filtered candidate.
       const last = stoppedEarly ? candidates[scanned - 1] : windowMessages[windowMessages.length - 1];
       if (!last) return {};
       const at = last.timestamp.toISOString();
@@ -1744,6 +1782,7 @@ export class HistoryModule implements Module {
         participant: msg.participant,
         author: authorName(msg),
         channelId: getChannelId(msg) ?? null,
+        ...rowClass(msg),
         ...windowField(view?.mark(msg)),
         snippet: this.hitSnippet(msg, text, hit.index, hit.length),
       });
@@ -1875,6 +1914,7 @@ export class HistoryModule implements Module {
           participant: msg.participant,
           author: authorName(msg),
           channelId: getChannelId(msg) ?? null,
+          ...rowClass(msg),
           ...windowField(view?.mark(msg)),
           snippet: this.hitSnippet(msg, text, matchIndex, matchLength),
         };
@@ -2022,19 +2062,18 @@ export class HistoryModule implements Module {
     // its creation time too, and a hit whose time isn't this branch's
     // summary's is another branch's. k is small, so this is at most `limit`
     // local lookups.
-    // A message hit whose current text has nothing left to index (edited
-    // blank, delete not yet applied) is dropped too, so its stale snippet is
-    // never served. Dropped hits are replaced by over-fetching: when the
-    // top k held droppable entries, re-query with a larger k (service cap
-    // 200) so lower-ranked on-branch matches still fill `limit`.
+    // A message hit is stale if nothing remains searchable or its current
+    // channel no longer matches the filter. Dropped hits are replaced by
+    // over-fetching: when the top k held droppable entries, re-query with a
+    // larger k (service cap 200) so lower-ranked matches still fill `limit`.
     const cm = this.cm as ContextManager;
     const includePrivate = this.semanticCfg.includePrivateTools ?? true;
-    // A message hit's snippet is rebuilt from the CURRENT local text, never
-    // the remote copy: an edit not yet synced (or one the index never got)
-    // must not leak a passage the edit removed. Only the ranking can be stale.
+    // A message hit's snippet and channel come from the CURRENT local item,
+    // never the remote copy. The remote index can still rank by old text
+    // or miss messages whose channel has changed since it indexed them.
     // A summary hit's snippet is rebuilt from the local summary too, so a
     // service that keeps only vectors and ids (no text) still yields one.
-    const currentText = new Map<string, { text: string; shown: string }>();
+    const currentText = new Map<string, { text: string; shown: string; channel?: string | null }>();
     // Each message hit's mark for the caller (viewFor), by the hit's id.
     const marks = new Map<string, WindowMark>();
     const keep = (h: { id: string }): 'ok' | 'offBranch' | 'stale' | 'superseded' | 'leftOut' => {
@@ -2046,10 +2085,11 @@ export class HistoryModule implements Module {
         if (view?.leaves(m)) return 'leftOut';
         const mark = view?.mark(m);
         if (mark !== undefined) marks.set(h.id, mark);
-        const text = safeSlice(messageIndexText(m, includePrivate), 0, this.semanticCfg!.maxChars ?? 32_000);
-        if (!text) return 'stale';
+        const item = messageToItem(m, this.semanticCfg!);
+        if (!item?.text || (channelId && item.channel !== channelId)) return 'stale';
+        const { text, channel } = item;
         const failed = this.failedSpeech(m);
-        currentText.set(h.id, { text, shown: failed.size ? safeSlice(messageIndexText(m, includePrivate, failed), 0, this.semanticCfg!.maxChars ?? 32_000) : text });
+        currentText.set(h.id, { text, channel, shown: failed.size ? safeSlice(messageIndexText(m, includePrivate, failed), 0, this.semanticCfg!.maxChars ?? 32_000) : text });
         return 'ok';
       }
       if (sum !== null) {
@@ -2142,6 +2182,7 @@ export class HistoryModule implements Module {
       const id = sum ? `sum:${sum.id}` : h.id;
       const missing = [...(h.ts !== null && timestamp === null ? ['ts'] : []), ...(meta === null ? ['meta'] : [])];
       if (missing.length > 0) unread.push(`${shown(id)} (${missing.join(' and ')})`);
+      const local = currentText.get(h.id);
       return {
         id,
         /** Raw message id for a `msg:` hit (null for summaries) — pass it to extract({ aroundId }). */
@@ -2150,12 +2191,12 @@ export class HistoryModule implements Module {
         level: h.level,
         score: h.score,
         timestamp,
-        channelId: h.channel,
+        channelId: local?.channel === undefined ? h.channel : local.channel,
         ...windowField(marks.get(h.id)),
         participant: meta?.participant ?? null,
         author: meta?.author ?? null,
-        snippet: currentText.has(h.id) ? snippetOf(currentText.get(h.id)!.shown) : (h.text ?? ''),
-        chars: currentText.has(h.id) ? currentText.get(h.id)!.text.length : h.chars,
+        snippet: local ? snippetOf(local.shown) : (h.text ?? ''),
+        chars: local ? local.text.length : h.chars,
       };
     });
     if (unread.length > 0) {
@@ -2795,8 +2836,8 @@ const WINDOW_NOTE =
   'to be shown again; another agent\'s own turns and notes that aren\'t in your context are left out unless you ' +
   'observe that agent, and how many were is `leftOut`.';
 
-/** extract's addition to it: without an author filter its offset counts the rows left out, as its page's place in the window does; with one, only the rows the filter keeps. */
-const EXTRACT_OFFSET_NOTE = ' Without an author filter, `offset` counts the messages left out too: to page on, advance it by returned + leftOut. ' +
+/** extract's addition to it: without an author or row-kind filter its offset counts the rows left out, as its page's place in the window does; with one, only the rows the filter keeps. */
+const EXTRACT_OFFSET_NOTE = ' Without an author or row-kind filter, `offset` counts the messages left out too: to page on, advance it by returned + leftOut. ' +
   'With one, it counts only the messages the filter keeps: page on by `resume`.';
 
 /** semantic_search's form of it. */
@@ -2906,6 +2947,8 @@ interface SearchMatch {
   /** Display name from metadata.author (null when absent — e.g. the agent's own turns; see participant). */
   author: string | null;
   channelId: string | null;
+  rowKind?: string;
+  tags?: string[];
   /** Set only for a row the caller's window doesn't hold (#291; WindowMark). */
   window?: WindowMark;
   snippet: string;
@@ -3086,6 +3129,63 @@ function buildAuthorFilter(include: AuthorSpec | undefined, exclude: AuthorSpec 
     if (inc && !keys.some((k) => inc.has(k))) return false;
     if (exc && keys.some((k) => exc.has(k))) return false;
     return true;
+  };
+}
+
+// ============================================================================
+// row classification
+// ============================================================================
+
+/** A row's kind: "injection:<namespace>" for a stored context injection, else
+ *  metadata.kind when it is a string. Undefined for plain conversation. */
+function rowKindOf(msg: StoredMessage): string | undefined {
+  const mark = storedInjectionMarkOf(msg.metadata);
+  if (mark) return `injection:${mark.namespace}`;
+  const kind = (msg.metadata as { kind?: unknown } | undefined)?.kind;
+  return typeof kind === 'string' && kind !== '' ? kind : undefined;
+}
+
+/** metadata.tags when a non-empty array of strings. */
+function rowTagsOf(msg: StoredMessage): string[] | undefined {
+  const tags = (msg.metadata as { tags?: unknown } | undefined)?.tags;
+  return Array.isArray(tags) && tags.length > 0 && tags.every((t) => typeof t === 'string') ? (tags as string[]) : undefined;
+}
+
+/** The `rowKind` and `tags` fields of a returned row, each only where present. */
+function rowClass(msg: StoredMessage): { rowKind?: string; tags?: string[] } {
+  const rowKind = rowKindOf(msg);
+  const tags = rowTagsOf(msg);
+  return { ...(rowKind !== undefined ? { rowKind } : {}), ...(tags ? { tags } : {}) };
+}
+
+const ROW_KIND_MAX_ENTRIES = 32;
+
+function toRowKindSet(v: unknown, name: string, verb: string): Set<string> | null {
+  if (v === undefined) return null;
+  if (!Array.isArray(v) || v.length === 0 || v.length > ROW_KIND_MAX_ENTRIES || v.some((k) => typeof k !== 'string' || k === '')) {
+    throw new Error(
+      `Nothing was ${verb}: "${name}" is an array of 1 to ${ROW_KIND_MAX_ENTRIES} non-empty strings, such as ` +
+        `["injection:notes"] or ["clock"]; it's ${shown(v)}. Leave "${name}" out to filter nothing by kind.`,
+    );
+  }
+  return new Set(v as string[]);
+}
+
+/** The author filter and the row-kind filters as one predicate, or null when
+ *  the call has none — so extract and search scan, resume and truncate alike. */
+function buildScanFilter(verb: 'read' | 'searched', input: {
+  author?: AuthorSpec; excludeAuthor?: AuthorSpec; rowKind?: unknown; excludeRowKind?: unknown;
+}): ((m: StoredMessage) => boolean) | null {
+  const byAuthor = buildAuthorFilter(input.author, input.excludeAuthor);
+  const inc = toRowKindSet(input.rowKind, 'rowKind', verb);
+  const exc = toRowKindSet(input.excludeRowKind, 'excludeRowKind', verb);
+  if (!byAuthor && !inc && !exc) return null;
+  return (m) => {
+    if (byAuthor && !byAuthor(m)) return false;
+    if (!inc && !exc) return true;
+    const kind = rowKindOf(m);
+    if (inc && (kind === undefined || !inc.has(kind))) return false;
+    return !(exc && kind !== undefined && exc.has(kind));
   };
 }
 

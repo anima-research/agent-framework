@@ -58,6 +58,9 @@ Agents can opt into the [tool result guard](docs/tool-result-guard.md) through
 setting persists across restarts; withheld results remain recoverable in
 Chronicle's audit history.
 
+Hosts can opt into the experimental [main-refusal bridge](docs/main-refusal-bridge.md)
+to take over reactions to final main refusals.
+
 ```typescript
 {
   name: 'researcher',
@@ -118,7 +121,7 @@ interface Module {
 }
 ```
 
-An `EventResponse` can add/edit/remove messages, update module state, request inference, and signal tool changes. The framework applies its message changes, then its state update, then its inference request; when one of these throws, what came before it stays applied, that step may have taken effect in part, and the rest of that response isn't:
+An `EventResponse` can add/edit/remove messages, update module state, request inference, and signal tool changes. The framework applies its message changes, then its state update, then its inference request; when one of these throws, what came before it stays applied, that step may have taken effect in part, and the rest of that response isn't. While a branch move holds the store, or while the agent's context manager refuses its work, the edits and removals wait in memory, so the state update comes before they reach the store:
 
 ```typescript
 return {
@@ -150,7 +153,30 @@ Each agent has a `ContextManager` (from `@connectome/context-manager`) that main
 
 A turn keeps the messages it opened with whole: at a start that opens a turn, the framework pins raw (`pinRange`, named `agent-framework:turn-inputs`) the rows of the agent's window (#291) that it sees after both the newest of its own messages there and its consumed watermark, in the window's order, starting at the first such row that holds more than tool results, and removes the pin when the turn ends. Those are the rows presented to it since the mark, a row stored before the mark and presented after it included, and a row presented to it again, also when the mark was taken before its window was written down; a row stored and not yet presented is in neither its window nor the pin. The pinned rows' tokens count against the budget. If a committing compile refuses as over budget with the pin held, the pin is removed and the compile runs once more, so the turn goes on as it would have without it. A silent heartbeat tick pins nothing, and neither does a strategy without pins, or an agent whose configuration sets `turnInputsPin: false`.
 
-Before inference, modules and MCPL hooks can inject additional context via `gatherContext()`. An `afterUser` injection is stored in the agent's window, as the message `compile()` would have placed after the last user message, so it stays where the agent saw it: the replies after it keep their thinking, and the cache keeps the turns before it. A source's unchanged content isn't stored again while the copy the agent will read as current has it whole: the one its last request held, or a newer one a start stored whose compile then didn't record (it threw, or the start failed before it); once a fold has summarized it or the strategy's window has passed it, it's stored again, as one more row. Where a changed one lands right after the agent's own latest message, with no one else's message between, `[Continue]` still ends the request, after it. A stored row is history to the strategy, capped, sharded, budgeted and folded like any message. Its metadata carries `system: true`, `kind: 'context-injection'` and `contextInjection: { agent, namespace, contentHash, part, parts }`, which `storedInjectionMarkOf` reads, and every other agent's view leaves it out. A module's injection can set `placedEachCompile: true` to be placed by `compile()` at each start instead, near the end, at the cost of the thinking of every reply after its old place.
+Before inference, modules and MCPL hooks can inject additional context via `gatherContext()`. An `afterUser` injection is stored in the agent's window, as the message `compile()` would have placed after the last user message, so it stays where the agent saw it: the replies after it keep their thinking, and the cache keeps the turns before it. A source's unchanged content isn't stored again while the copy the agent will read as current has it whole: the one its last request held, or a newer one a start stored whose compile then didn't record (it threw, or the start failed before it); once a fold has summarized it or the strategy's window has passed it, it's stored again, as one more row. Where a changed one lands right after the agent's own latest message, with no one else's message between, `[Continue]` still ends the request, after it. A stored row is history to the strategy, capped, sharded, budgeted and folded like any message. Its metadata carries `system: true`, `kind: 'context-injection'` and `contextInjection: { agent, namespace, contentHash, part, parts, source? }`, which `storedInjectionMarkOf` reads, and every other agent's view leaves it out. `source` is the `{ id, revision? }` an injection gives in `metadata.source`, kept on every row of it, shards included, so a host can find where a record was placed without matching text; an id over 256 characters is dropped, and a revision over 128 is dropped with the id kept (`injectionSourceOf`). The same-content check compares sources too: the same text from another source id or revision is stored again. A module's injection can set `placedEachCompile: true` to be placed by `compile()` at each start instead, near the end, at the cost of the thinking of every reply after its old place.
+
+#### Floating cache marker for tool loops
+
+`floatingCacheMarker` in an agent's `AgentConfig` is sent as the request's
+`floatingCacheMarker`, which asks membrane to float a cache marker onto the
+later rounds of a native tool loop. With kv-unified, context-manager marks the
+initial compile but not the tool results appended between rounds.
+
+`true` asks for the float and `false` turns it off. Either overrides the
+Membrane's `defaultFloatingCacheMarker`. Left out (or `null`), nothing is sent,
+the request is as before, and membrane's default applies: the Membrane's
+`defaultFloatingCacheMarker` when it sets one; otherwise on for requests whose
+markers membrane places, and off for kv-unified's.
+The per-agent setting is for a Membrane shared by agents whose loops differ.
+
+A float needs prompt caching on and a native tool loop. XML-mode requests and
+direct calls do not float. On kv-unified requests membrane floats from 0.10.0;
+the 0.8 and 0.9 lines ignore the setting there. The dependency range is
+unchanged. Whether a round gets a float, and where it lands, is membrane's and
+the adapter's call. Membrane drops another marker to make room only for an
+eligible float; which marker it drops is also its call.
+
+Hosts that build `AgentConfig` from recipes must forward the setting.
 
 #### Legacy reasoning-loss notices
 
@@ -620,6 +646,42 @@ state's size, after a write that failed, after a branch move, at a clean
 stop, and at a start that finds changes since. Audit lines are
 `mcpl:coalescing` trace events.
 
+#### Streamed tool input (RFC-017 draft)
+
+The host advertises `toolInput.streaming`. A server that advertises it too,
+and declares `_meta["mcpl/streamInput"]: "<argument>"` on a tool, is sent
+that top-level string argument as the model writes the call, before the call
+exists: `tools/input/chunk` notifications (`toolCallId`, the server's tool
+`name`, a per-call `index`, the `argument`, its next decoded `delta`, `last`
+on the chunk that completes the argument, and on index 0 the call's other
+`arguments` that were complete before the declared one began; one written
+after it is known only at the call). Every
+stream that sent a chunk ends once. The call ends it when it follows: its
+`tools/call` carries `_meta["mcpl/toolCallId"]`, and its `arguments` are the
+authority. Otherwise `tools/input/abort` ends it: the attempt was refused and
+retried, the response ended without the call, or the host didn't run it.
+
+Chunks go out only for a tool the agent may call, on a serving connection
+whose grant has the path, and never for a dynamic tool called directly.
+That is rechecked at each fragment: when it stops holding while the argument
+is being written, the stream is aborted and the call, if it is still sent, is
+an ordinary one. Once the argument is complete the call ends the stream as
+usual. `disabledCapabilities: ['toolInput.streaming']` turns it
+off for a server. The tool is sent to the provider with membrane's
+`eagerInputStreaming` (Anthropic's `eager_input_streaming`), and a turn asks
+membrane for argument fragments only when it offers such a tool. Native tool
+mode with membrane's Anthropic or Bedrock adapter only: elsewhere the call
+arrives whole, as before. So it does on a membrane before 0.10.0, which
+reports no fragments. A membrane before `ToolDefinition.eagerInputStreaming`
+reports them without asking the provider for eager input, so an argument
+arrives in one chunk, just before the call. Fragments are never traced.
+
+A round the tool result guard may still discard streams nothing. With the
+guard on for an agent (`toolResultGuard`), that is every round that follows
+a tool result: the results stay pending until the next round is accepted.
+So only a call in the first round of a turn streams there, and a later one
+arrives whole.
+
 #### Tool presence and toolsets (RFC-014)
 
 Every MCPL server is offered `experimental.mcpl.toolHints` unless its
@@ -981,7 +1043,7 @@ A turn whose stream is cancelled this way, or by `agent.cancelStream()`, ends as
 
 A caller's stop and an operator's quiesce abandon also reach a turn that has no live stream: one running its modules' `gatherContext`, its MCPL hooks or its compile, one waiting to retry a failed inference or compile (`abortInference()` and an operator's abandon end the wait, and a stop through `Agent.cancelStream()` waits for it to run out), and one whose tool-result guard is waiting to retry after a refusal, which holds only the round's finished stream. The turn ends at its next check, before it sends anything more, as a stop on a live stream ends it, and a turn whose compile fails after the stop ends at the failure, before a provider hold, the error policy's retry or `inference:exhausted`. A caller's stop there also writes a `[turn]` line on stderr, which says where the turn was. A caller's stop leaves the note saying the turn was stopped before it sent anything or before it finished, and an operator's abandon leaves none, except the `[speech-not-posted]` notice when the turn's rounds left speech unposted. `abortInference()` returns `true` for such a turn. In the guard's wait, `stop()` ends the turn as a stop with reason `shutdown`, and an operator's abandon ends it as the abandon, even when a caller's stop came first; with both, it ends as `stop()`'s. `stop()` drops a turn in its hooks, its compile or a wait to retry before it sends anything, as before, and drops one whose compile fails while it runs, once a caller's stop has reached it, rather than ending it as that stop. While the failure of a turn's stream is reported (`inference:failed`), the agent no longer holds that stream, so `abortInference()` from a listener reports `false`. A failure to build a turn's request is reported while the turn's check is still ahead, so there `abortInference()` reports `true`, and the turn ends at that check. A caller's stop made where no check of a turn is ahead stops nothing, and doesn't end the agent's next turn: while the agent is idle, except for a turn a budget hold keeps (below), while a turn finishes its last delivery, and while a non-streaming turn's tool results wait to start the turn's next call. A turn whose continuation (a budget restart's, or a tool-result guard's retry) waits to start, or whose failed call a provider-capacity hold or a provider's stated wait keeps for its retry, is ended by `abortInference()`, by an operator's quiesce abandon and by `stop()`: the continuation or retry is dropped, and the turn ends with the caller's reason, `quiesce_abandoned` or `shutdown`. After `abortInference()` or an abandon, wakes that arrived meanwhile still run (after the abandon, once the host resumes): those a hold keeps beside the retry, and those the scheduler merged into the retry's or the continuation's start before that start began, which the stop or the abandon puts back in the queue. A stop through `Agent.cancelStream()` stops nothing there. A turn a budget hold keeps waiting for compression is idle: `abortInference()` and `stop()` end it with one `inference:aborted`, and after `abortInference()` the wakes that joined it go back in the queue; a quiesce has nothing of it to abandon. Once released, a first start is a queued wake until its start begins, which `abortInference()` leaves to run, and a continuation is a queued continuation, which it ends.
 
-In XML tool mode, or with a membrane that gives a tool round no `roundContent`, such a round's speech reaches a channel only when its stream completes. When the stream ends any other way (a failure, a stop, a tool that ends the turn, an error policy's retry, a context-budget or tool-result-guard restart, a quiesce abandon or `stop()`), the rounds' words are already in the agent's context, and a `[speech-not-posted]` notice tells the agent that nothing it wrote before its tool calls in those rounds was posted, so it can send what should go out again. It's written once for those rounds: where the turn ends, or before a retry's or a restart's request is sent. A turn its own `skip_reply` ends, a silent turn, a round still waiting on its tools when its stream ends (which never reaches the context) and the rounds of a stream that completes get none. In XML tool mode with thinking on, a round whose text was only thinking gets the notice too, since the framework has only the round's raw text there. A failed turn's `[inference-failed]` note says that its earlier rounds ran when any round reached the context with its results, and that a round's tool calls were started and may have taken effect when any of its streams ended before that round's results came back; a caller's stop says the latter in its `[turn-interrupted]` note too. A turn writes no `[delivered]` receipt when it fails or when a caller stops it. Instead, the turn's note lists the channels that its live speech reached. After a failure the note is `[inference-failed]`, and after a stop it is `[turn-interrupted]`. Live speech is plain speech posted during a tool round. This happens in native tool mode, under locus, locked or hybrid routing. A server confirmed each delivery on the list before the turn ended. It takes the same form as a `[delivered]` line. The note also says that no `[delivered]` line was written for that speech. Some listed channels may be ones that the agent closed or declined. For each of those, the note also says that the channel stays closed, as a `[delivered]` line does. When some of its speech was still being routed as the turn ended, the note also says it may yet be posted and to check the channel before sending it again. A delivery that finished undelivered gets neither: a channel delivery's `[discord-send-failed]` note, or a refused `>>>` envelope's bounce, already says what happened. A quiesce abandon and `stop()` write neither note.
+In XML tool mode, or with a membrane that gives a tool round no `roundContent`, such a round's speech reaches a channel only when its stream completes. When the stream ends any other way (a failure, a stop, a tool that ends the turn, an error policy's retry, a context-budget or tool-result-guard restart, a quiesce abandon or `stop()`), the rounds' words are already in the agent's context, and a `[speech-not-posted]` notice tells the agent that nothing it wrote before its tool calls in those rounds was posted, so it can send what should go out again. It's written once for those rounds: where the turn ends, or before a retry's or a restart's request is sent. A turn its own `skip_reply` ends, a silent turn, a round still waiting on its tools when its stream ends (which never reaches the context) and the rounds of a stream that completes get none. A round whose words stay private under `sameRoundThinkTextPolicy: 'private'` (one that called `think`, or one whose script hadn't returned) asks for none either; when another round's words were left unposted, the notice says the private round's words stay private and to leave them out. In XML tool mode with thinking on, a round whose text was only thinking gets the notice too, since the framework has only the round's raw text there. A failed turn's `[inference-failed]` note says that its earlier rounds ran when any round reached the context with its results, and that a round's tool calls were started and may have taken effect when any of its streams ended before that round's results came back; a caller's stop says the latter in its `[turn-interrupted]` note too. A turn writes no `[delivered]` receipt when it fails or when a caller stops it. Instead, the turn's note lists the channels that its live speech reached. After a failure the note is `[inference-failed]`, and after a stop it is `[turn-interrupted]`. Live speech is plain speech posted during a tool round. This happens in native tool mode, under locus, locked or hybrid routing. A server confirmed each delivery on the list before the turn ended. It takes the same form as a `[delivered]` line. The note also says that no `[delivered]` line was written for that speech. Some listed channels may be ones that the agent closed or declined. For each of those, the note also says that the channel stays closed, as a `[delivered]` line does. When some of its speech was still being routed as the turn ended, the note also says it may yet be posted and to check the channel before sending it again. A delivery that finished undelivered gets neither: a channel delivery's `[discord-send-failed]` note, or a refused `>>>` envelope's bounce, already says what happened. A quiesce abandon and `stop()` write neither note.
 
 A failed turn writes its `[inference-failed]` note only when it got partway: when one of its rounds reached the agent's context with its results, or had its tool calls started and cut off. A turn that failed before either writes no note. Everything else its failure does is as before: stderr's `[inference-failed] agent=…` line, `failures.log`'s `inference-exhausted` record, the consecutive-failure streak, the `inference:exhausted` trace, the hard-down alert, and, when the poison-history breaker sheds history, its `[turns-set-aside]` note. So a failure that comes back at every turn's first call, such as a provider that's down or a context that's too long, no longer adds a note per turn to the agent's context. A turn that got partway gets one note, which says how far it got, the reason when the failure is a bound's cut, a stream's abort or context-manager's refusal of a compile, and, when its last call timed out, that a reply still owed can be given now. `SUPPRESS_INFERENCE_FAILED_MARKER=1` leaves that note out, and with it the list of channels that the turn's live speech reached. Notes already in a store stay.
 

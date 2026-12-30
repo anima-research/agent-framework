@@ -717,6 +717,26 @@ test("65 follow-up (Isaac-3593): a reader fork whose queued note can't be delive
   }
 });
 
+test("AF #619: a kept loss notice is written at the next release even while a branch move's channel decisions are unread", () => {
+  const errors = mock.method(console, 'error', () => {});
+  const h = epochSetup();
+  try {
+    h.enter();
+    h.state.held = true;
+    h.coordinator.cancel('disc', 'disc:guild:a', 'subconscious', 'by Subconscious', 'Someone asked for you.', 'Subconscious');
+    h.state.noticeFails = true;
+    ownRunLosesNote(h);
+    assert.deepEqual(h.lossNotices(), [], 'premise: the note and the notice of its loss were both refused');
+    (h.coordinator as unknown as { branchMoved(sameBranch: boolean, before: undefined, logsUnread: boolean): void }).branchMoved(false, undefined, true);
+    h.state.noticeFails = false;
+    h.coordinator.runDeferredCancels();
+    assert.equal(h.lossNotices().length, 1, 'the kept notice is written');
+  } finally {
+    h.coordinator.stop();
+    errors.mock.restore();
+  }
+});
+
 test("65 follow-up (Isaac-3593, round 3): a loss notice that can't be written is traced at its first failure, kept, and written at the next release; the cancel still ends the hold", () => {
   const errors = mock.method(console, 'error', () => {});
   const h = epochSetup();
@@ -938,7 +958,7 @@ test("65 follow-up (Isaac-3593, round 3): a kept notice of a cancel dropped for 
     mock.timers.tick(60_000);
     assert.deepEqual(h.lossNotices().map((m) => textOf(m.content)), [
       '[Tune-out: the note you left with your cancel of disc:guild:a was not delivered to scout. That tune-out ended '
-      + 'without your cancel while it waited, so your cancel was dropped, and the note with it. A later tune-out of '
+      + 'without your cancel while it waited, so your cancel was dropped, and the note with it. Another tune-out of '
       + 'disc:guild:a, which your cancel was not for, was in force when your cancel was dropped, and has ended since.]',
     ], 'the later hold as it is when the notice is written');
   } finally {
@@ -1002,7 +1022,7 @@ test("65 follow-up (Isaac-3593): a queued cancel whose hold ended without it tel
     assert.equal(typeof told[0]!.metadata?.lossNoticeId, 'string', 'the row names the notice it is (review 3, #64)');
     assert.equal(textOf(told[0]!.content),
       '[Tune-out: the note you left with your cancel of disc:guild:a was not delivered to scout. That tune-out ended '
-      + 'without your cancel while it waited, so your cancel was dropped, and the note with it. A later tune-out of '
+      + 'without your cancel while it waited, so your cancel was dropped, and the note with it. Another tune-out of '
       + 'disc:guild:a is in force now, which your cancel was not for.]');
     assert.deepEqual(h.wakes, [['Subconscious', 'tune-out note not delivered: disc:guild:a']], 'a turn to read it, as nothing else gives one');
     assert.deepEqual(h.dropped().map((t) => [t.reason, t.noteAuthor]), [['hold-ended', 'Subconscious']]);
