@@ -1094,7 +1094,7 @@ import {
 import { SuppressionReview, type ReviewRuleInfo, type SuppressionReviewSummary } from './gate/suppression-review.js';
 import { EPHEMERAL_USAGE_NAME, UsageTracker, persistedUsageProblem, type PersistedUsageState } from './usage/usage-tracker.js';
 import type { SessionUsageSnapshot, UsageUpdatedEvent } from './usage/types.js';
-import { McplRequestError, McplUnreapedLaunchError, stderrTailOf, toolsetDeclarationsOf, withStderr, type McplConnectionCloseInfo, type McplNoGrantEnd, type McplNoGrantRefusal, type McplServerConnection } from './mcpl/server-connection.js';
+import { McplRequestError, McplUnreapedLaunchError, stderrTailOf, toolsetDeclarationsOf, withStderr, type McplConnectionCloseInfo, type McplLostAuthority, type McplNoGrantEnd, type McplNoGrantRefusal, type McplServerConnection } from './mcpl/server-connection.js';
 import { ToolsetHub, TOOLSETS_MODULE, META_TOOL_NAMES, type ToolsetController } from './mcpl/toolset-host.js';
 import { HostPresentation, BUILTIN_TOOLSET, type HostActTarget } from './host-presentation.js';
 import { isEmptyChange, type Presence } from './mcpl/tool-presence.js';
@@ -5245,9 +5245,10 @@ export class AgentFramework {
   // MCPL subsystems (null when no mcplServers configured)
   private mcplServerRegistry: McplServerRegistry | null = null;
   private featureSetManager: FeatureSetManager | null = null;
-  /** Each closed MCPL server's last grant (McplServerConnection.lastGrant):
-   *  the registry drops a connection that won't reconnect. */
-  private closedGrants = new Map<string, CapabilityGrant>();
+  /** McplServerConnection.lostAuthority of each configured server that dropped
+   *  with no reconnect to come, since the registry no longer has it. Gone once
+   *  an operator disconnects, restarts or connects the server. */
+  private lostMcplAuthority = new Map<string, McplLostAuthority>();
   private hookOrchestrator: HookOrchestrator | null = null;
   /** MCPL RFC-007: `tools/lifecycle` to observing servers. Created with the
    *  MCPL subsystem; inert (no tracking) while no connection holds
@@ -9770,6 +9771,7 @@ export class AgentFramework {
    *  in the reference registry, where a reference's stub reads it. */
   private setMcplServerConfig(config: McplServerConfig): void {
     this.mcplServerConfigs.set(config.id, config);
+    this.lostMcplAuthority.delete(config.id);
     referenceRegistry.setServerAddress(config.id, serverAddressOf(config), this);
     // The gate's rule-order notes read which sources are servers.
     this.eventGate?.sourcesChanged();
@@ -22527,8 +22529,8 @@ export class AgentFramework {
       authorized: (occ) => this.coalescedAuthorized(occ),
       audience: (occ) => this.coalescedAudience(occ),
       render: (occ, params) => {
-        const server = this.coalescingPeer(occ.serverId);
-        if (!server) throw new Error('server disconnected');
+        const server = this.mcplServerRegistry?.getServer(occ.serverId);
+        if (!server?.isConnected || !server.policyEstablished) throw new Error('server disconnected');
         return server.sendPushRender(params);
       },
       audit: (record) => {
@@ -22814,62 +22816,32 @@ export class AgentFramework {
     }
   }
 
-  /** The server's connection, if it's connected and its policy exchange has
-   *  ended, with a grant or without. Null for one that's down, gone from the
-   *  registry, or reconnected with the exchange still to end: none of these
-   *  can be asked for a render, and none says that authority was revoked. */
-  private coalescingPeer(serverId: string): McplServerConnection | null {
-    const server = this.mcplServerRegistry?.getServer(serverId);
-    return server?.isConnected && (server.policyEstablished || server.noGrantEnd !== null) ? server : null;
-  }
-
   private coalescedAuthorized(occ: CoalescedOccurrence<CoalescedDelivery>): boolean {
-    const server = this.coalescingPeer(occ.serverId);
-    if (!server) return this.coalescedAuthorizedWhileDown(occ);
-    if (!server.policyEstablished) return false;
+    const server = this.mcplServerRegistry?.getServer(occ.serverId);
+    const live = !!server?.isConnected && server.policyEstablished;
+    // A disconnect revokes nothing (§3.2): until the server's next policy
+    // exchange ends, its work is judged by what it had when it dropped, and a
+    // batch delivers its fallback (§5.3). Its channels stay registered.
+    const lost = server ? server.lostAuthority : this.lostMcplAuthority.get(occ.serverId);
+    const grant = live ? server.grant : lost?.grant;
+    if (!grant) return false;
     // §3.2: work admitted under another binding (the id since reassigned to a
     // different endpoint) never acquires the replacement peer's authority —
     // and its private notice data is never sent to that peer.
     if (occ.binding !== this.coalescingBinding(occ.serverId)) return false;
     if (occ.event.lane === 'push') {
-      if (!server.grant.has('pushEvents')) return false;
-      try { this.featureSetManager?.validateInbound(occ.serverId, occ.event.event.featureSet); } catch { return false; }
+      if (!grant.has('pushEvents')) return false;
+      const { featureSet } = occ.event.event;
+      if (!live && !lost?.featureSets?.has(featureSet)) return false;
+      if (live) try { this.featureSetManager?.validateInbound(occ.serverId, featureSet); } catch { return false; }
     }
     if (occ.scope.kind === 'channel' || occ.event.lane === 'channel') {
       // §3.2 / §5.4 rule 4: the channel's CURRENT authority, whichever lane.
-      if (!server.grant.has('channels.incoming')) return false;
+      if (!grant.has('channels.incoming')) return false;
       if (occ.event.lane === 'push') return this.channelRegistry?.isDeclaredChannel(occ.serverId, occ.scope.id) ?? false;
       // This server's own registration: another server's channel with the
       // same id carries none of this server's authority.
       return !!this.channelRegistry?.getDescriptor({ serverId: occ.serverId, channelId: occ.scope.id });
-    }
-    return true;
-  }
-
-  /**
-   * coalescedAuthorized for a server that can't be asked now (coalescingPeer).
-   * A disconnect is no reason to discard accepted work (§3.2): its batch
-   * delivers the fallback (§5.3), unless its authority had lapsed. That is
-   * read from the server's configuration as it is now, the grant and feature
-   * sets it had when it disconnected, and the channels it removed. None of
-   * the last three outlives the host's process: after a restart of the host,
-   * until the server has connected, the configuration alone decides.
-   */
-  private coalescedAuthorizedWhileDown(occ: CoalescedOccurrence<CoalescedDelivery>): boolean {
-    const config = this.mcplServerConfigs.get(occ.serverId);
-    if (!config || occ.binding !== this.coalescingBinding(occ.serverId)) return false;
-    const allowed = computeGrant(maskNegotiatedCapabilities({ version: '0.5', pushEvents: true, channels: { incoming: true } }, config).capabilities, config);
-    const last = this.mcplServerRegistry?.getServer(occ.serverId)?.lastGrant ?? this.closedGrants.get(occ.serverId);
-    const granted = (path: string): boolean => allowed.has(path) && (last?.has(path) ?? true);
-    if (occ.event.lane === 'push') {
-      const { featureSet } = occ.event.event;
-      if (!granted('pushEvents') || this.featureSetManager?.lastEnabled(occ.serverId, featureSet) === false) return false;
-      const configured = new FeatureSetManager();
-      configured.initializeServer(occ.serverId, { version: '0.5', featureSets: { [featureSet]: { description: '', uses: [] } } }, config);
-      if (!configured.isEnabled(occ.serverId, featureSet)) return false;
-    }
-    if (occ.scope.kind === 'channel' || occ.event.lane === 'channel') {
-      return granted('channels.incoming') && !this.channelRegistry?.isWithdrawnChannel(occ.serverId, occ.scope.id);
     }
     return true;
   }
@@ -40445,6 +40417,7 @@ export class AgentFramework {
       // Channel entries go first: removing them cancels the server's queued
       // lifecycle work, which must not run against the closing connection.
       this.channelRegistry?.removeServer(id);
+      this.lostMcplAuthority.delete(id);
       // Close what the id has now, so a connect in flight ends rather than
       // being waited out: a modern connect is ended by its close, a legacy
       // one still in its handshake (or a WebSocket dial waiting for its
@@ -41503,8 +41476,10 @@ export class AgentFramework {
       // a registration on the next transport can't come first and lose its
       // own to this (ChannelRegistry.transportClosed).
       this.channelRegistry?.transportClosed(connection.id);
+      const lost = connection.lostAuthority;
+      if (lost) lost.featureSets ??= new Set(this.featureSetManager?.getEnabledFeatureSets(connection.id));
+      if (lost && !connection.willReconnect) this.lostMcplAuthority.set(connection.id, lost);
       this.featureSetManager?.removeServer(connection.id);
-      if (connection.lastGrant) this.closedGrants.set(connection.id, connection.lastGrant);
       // RFC-008: a closed provider's class hints are stale — on reconnect it
       // may class its tools differently. Until the next tools/list its tools
       // are unclassed, the restrictive answer (RFC-007 §4.3). A listing

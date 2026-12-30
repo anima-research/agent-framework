@@ -130,9 +130,6 @@ export class FeatureSetManager {
   /** Per-server state, keyed by server ID. */
   private servers = new Map<string, ServerState>();
 
-  /** What each removed server's state was at its last removal. */
-  private removed = new Map<string, ServerState>();
-
   /**
    * @param emitTrace Receives an `mcpl:feature-set-disabled` trace beside
    *   each §6.4 disablement's console line, so hosts that keep per-server
@@ -280,18 +277,7 @@ export class FeatureSetManager {
    * Called when a server disconnects.
    */
   removeServer(serverId: string): void {
-    const state = this.servers.get(serverId);
-    if (state) this.removed.set(serverId, state);
     this.servers.delete(serverId);
-  }
-
-  /**
-   * Whether a feature set is enabled for a server or, for one that
-   * disconnected, was when it did. Undefined for a server never initialized
-   * here. Not for validating what a server sends: that's validateInbound.
-   */
-  lastEnabled(serverId: string, featureSet: string): boolean | undefined {
-    return (this.servers.get(serverId) ?? this.removed.get(serverId))?.enabled.has(featureSet);
   }
 
   /**

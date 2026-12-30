@@ -43,6 +43,7 @@ export async function fixture(options: { server?: Record<string, unknown>; frame
   const acknowledged: Array<Record<string, unknown>> = [];
   const requests: string[] = [];
   const heldMethods = new Set<string>();
+  const answers = new Map<string, (params: unknown) => unknown>();
   const heldReplies: Array<(fail: boolean) => void> = [];
   let renderer: (params: Record<string, unknown>) => Promise<unknown> = async () => ({ content: [{ type: 'text', text: 'document_diff' }] });
   wss.on('connection', (ws) => {
@@ -59,7 +60,9 @@ export async function fixture(options: { server?: Record<string, unknown>; frame
           : answer(result));
       };
       requests.push(m.method);
-      if (m.method === 'initialize') {
+      const own = answers.get(m.method);
+      if (own) reply(own(m.params));
+      else if (m.method === 'initialize') {
         hostCaps.push(m.params.capabilities.experimental.mcpl);
         reply({ protocolVersion: '2024-11-05', capabilities: { tools: {}, experimental: { mcpl: {
           version: '0.5', pushEvents: true, inferenceRequest: true,
@@ -108,6 +111,9 @@ export async function fixture(options: { server?: Record<string, unknown>; frame
   await create();
   return {
     get framework() { return framework; }, membrane, renders, hostCaps, published, acknowledged, requests, create, send, dir,
+    /** Answer the host's requests of this method with what `result` returns. */
+    answer: (method: string, result: (params: unknown) => unknown) => { answers.set(method, result); },
+    notify: (method: string, params: unknown) => socket.send(JSON.stringify({ jsonrpc: '2.0', method, params })),
     holdReplies(method: string) { heldMethods.add(method); },
     releaseReplies(options: { fail?: boolean } = {}) { heldMethods.clear(); for (const answer of heldReplies.splice(0)) answer(options.fail === true); },
     port: (wss.address() as AddressInfo).port,

@@ -616,11 +616,11 @@ on a create lets the host know the subject's history is complete, so a create â†
 edit â†’ delete that nobody read leaves no trace. `deferred: true` (push only)
 holds a batch of notices outside context and asks the server for the content
 with `push/render` when a turn is assembled. If the render fails or times out,
-or the server is disconnected, the text the push came with is delivered instead;
-a batch is dropped if its grant, feature set or channel was revoked first, or if
-the server's configuration no longer allows it. After a restart of the host,
-until the server has connected again, only the configuration is known. Each render describes what changed
-since the one before it, so neither a later render nor a notice replaces an
+or the server is disconnected then, the content of the latest notice is
+delivered instead, and the batch isn't rendered later. A batch whose grant,
+feature set or channel was withdrawn is dropped, and so is one whose server was
+stopped by the operator, or hasn't connected since the host started. Each
+render describes what changed since the one before it, so neither a later render nor a notice replaces an
 earlier render the model hasn't read: the newer render lands after it, and a
 retraction or a later plain occurrence withdraws the unread renders, newest
 first.
