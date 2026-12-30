@@ -40075,7 +40075,7 @@ export class AgentFramework {
     );
     // After a reconnect: what the drop left to judge pending work by loses
     // now what this policy takes away, and gains nothing from it.
-    connection.narrowLostAuthority(grant, this.featureSetManager!.getEnabledFeatureSets(config.id));
+    if (connection.lostAuthority) connection.narrowLostAuthority(grant, this.featureSetManager!.getEnabledFeatureSets(config.id));
 
     // §5.3: initial policy MUST be a Request, MUST precede first fan-out,
     // and MUST be sent even when nothing is enabled or disabled — a server
