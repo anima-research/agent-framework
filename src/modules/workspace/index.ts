@@ -6310,8 +6310,9 @@ export class WorkspaceModule implements Module {
       }
       mountsToMaterialize = [{ name: input.mount, mount: m }];
     } else {
-      // Every writable mount, one whose config names no mode included. Not a
-      // mount running direct, whose writes are on disk already.
+      // Every mount not configured read-only, one whose config names no mode
+      // included. Not a mount running direct, whose writes are on disk
+      // already; one configured direct that runs as 'chronicle' is covered.
       mountsToMaterialize = [...this.mounts.entries()]
         .filter(([, m]) => m.config.mode !== 'read-only' && !m.direct)
         .map(([name, mount]) => ({ name, mount }));
