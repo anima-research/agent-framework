@@ -693,6 +693,23 @@ function inboundOnlySpeechNote(serverId: string): string {
 }
 
 /**
+ * What a routing notice adds of a hybrid turn's `>>>` envelopes, which
+ * outrank the turn's locus: `unless` ends a sentence on where plain speech
+ * goes, `also` is a sentence of its own. Empty in the other modes. It gives
+ * the rule, not the destination: a round's words are routed after its calls
+ * are dispatched, and a post still out can fail, so the turn's `>>>` state
+ * when a notice is written may not be the one its next words meet.
+ */
+function envelopesDecide(proseRouting: string): { unless: string; also: string } {
+  if (proseRouting !== 'hybrid') return { unless: '', also: '' };
+  const lasts = 'each lasts until the next one or the end of the turn';
+  return {
+    unless: `, unless a \`>>>\` you wrote earlier this turn still decides where it goes, if anywhere: ${lasts}`,
+    also: ` A \`>>>\` you wrote earlier this turn can still decide where your plain speech goes, if anywhere: ${lasts}.`,
+  };
+}
+
+/**
  * Explicit delivery tools whose successful use into a closed channel OPENS
  * it where speech opens it: not where the agent closed or declined it
  * itself or a module closed it, nor on a server that's up but whose
@@ -26935,51 +26952,12 @@ export class AgentFramework {
   }
 
   /**
-   * What a notice about a turn's plain speech says for the turn's `>>>`
-   * envelopes, which outrank its locus in hybrid mode. `speech` is a verb
-   * phrase after "plain speech", decided in deliverHybridEnvelope's order (the
-   * hold, then the sticky destination), or undefined where plain speech goes
-   * to `channel`: no envelope outranks the locus, or the destination is
-   * `channel` itself. Without `channel`, any destination is named.
-   * `unrouted` is a sentence to add while words of the turn may still be
-   * waiting to be routed, since a `>>>` among them hasn't set anything yet:
-   * a queued delivery, a round waiting on its scripts or sends, or membrane's
-   * XML tool path, which routes a turn's words at its end.
-   */
-  private envelopeSpeech(agent: Agent, routing: TurnRouting, channel?: ChannelRef): { speech?: string; unrouted: string } {
-    if (this.proseRoutingOf(agent) !== 'hybrid') return { unrouted: '' };
-    const { hybridHold, pin } = routing;
-    const until = 'until another `>>>` names a channel or the turn ends';
-    const speech = hybridHold === 'private' ? `still stays private, as your \`>>>skip_reply\` asked, ${until}`
-      : hybridHold === 'failed' ? `is still held as drafts, since your last \`>>>\` wasn't confirmed delivered, ${until}`
-        : pin && !sameChannel(pin, channel) ? `still goes to ${this.channelShown(pin)}, the channel your last \`>>>\` named, ${until}`
-          : undefined;
-    const waiting = (routing.speechRouting ?? 0) > 0 || routing.xmlPathSeen || this.scriptRounds.has(agent.name);
-    return {
-      ...(speech ? { speech } : {}),
-      unrouted: waiting ? ' If words you wrote earlier this turn are still waiting to be routed, the last `>>>` among them decides instead.' : '',
-    };
-  }
-
-  /**
-   * A round's words are queued just after its calls dispatch, so in hybrid mode
-   * a call that answers at once would read the turn's `>>>` state ahead of
-   * them (envelopeSpeech). Resolves once a queue with nothing slow in it has
-   * started on them.
-   */
-  private async roundSpeechStarted(agentName: string): Promise<void> {
-    const agent = this.agents.get(agentName);
-    if (agent && this.proseRoutingOf(agent) === 'hybrid') await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-
-  /**
    * Move a turn's locus to the channel its conversation moved to: an
    * addressed message, or a follow-up in a channel the turn engaged (the
    * addressed re-pin, repinChannel). Ambient chatter never moves it. Leaves
    * a durable `[routing]` notice in the window and updates
    * lastAnnouncedLocus once it's stored, so the next turn's announce-on-change
-   * diffs against what the agent was last told; a notice that says a `>>>`
-   * still decides (envelopeSpeech) leaves it. Returns the notice as stored, for a live
+   * diffs against what the agent was last told. Returns the notice as stored, for a live
    * stream to inject with its boundary's other messages. Returns undefined
    * when the locus is already there, and when the notice couldn't be
    * stored. The locus has moved then too, but the announce baseline hasn't,
@@ -26997,27 +26975,22 @@ export class AgentFramework {
     noteTurnChannel(routing, channel);
     const shown = this.channelShown(channel);
     const inboundOnlyServer = this.channelRegistry?.inboundOnlyServer(channel);
-    const { speech, unrouted } = this.envelopeSpeech(agent, routing, channel);
+    const { unless, also } = envelopesDecide(this.proseRoutingOf(agent));
     const content: ContentBlock[] = [{
       type: 'text',
-      text: (speech
-        ? `[${NOTICE_TAG.routing}] The conversation moved to ${shown}. ${inboundOnlyServer ? `${inboundOnlySpeechNote(inboundOnlyServer)} ` : ''}` +
-          `Your plain speech ${speech}.`
-        : inboundOnlyServer
-          ? `[${NOTICE_TAG.routing}] The conversation moved to ${shown}. ${inboundOnlySpeechNote(inboundOnlyServer)} ` +
-            'Other channels need an explicit send tool.'
-          : `[${NOTICE_TAG.routing}] The conversation moved to ${shown} — your plain ` +
-            'speech now lands there for the rest of this turn. Other ' +
-            'channels need an explicit send tool.') + unrouted,
+      text: inboundOnlyServer
+        ? `[${NOTICE_TAG.routing}] The conversation moved to ${shown}. ${inboundOnlySpeechNote(inboundOnlyServer)}${also} ` +
+          'Other channels need an explicit send tool.'
+        : `[${NOTICE_TAG.routing}] The conversation moved to ${shown} — your plain ` +
+          `speech now lands there for the rest of this turn${unless}. Other ` +
+          'channels need an explicit send tool.',
     }];
     const metadata = asOwnRow({ system: true, kind: 'routing-notice' } as MessageMetadata, agent.name);
     try {
       // Presented as it is stored: it rides this boundary's injection, or is
       // in this start's compile.
       const id = storeOwnRow(agent, 'user', content, metadata);
-      // A notice that names a `>>>` instead leaves the baseline: a later turn
-      // that speaks here is told so.
-      if (!speech) this.rememberAnnouncedLocus(agent.name, channel);
+      this.rememberAnnouncedLocus(agent.name, channel);
       this.emitTrace({ type: 'message:added', messageId: id, source: 'routing-notice' });
       console.error(`[routing] ${agent.name}: ${cause} re-pin ${prevPin ? qualifiedChannelName(prevPin) : '(none)'} -> ${qualifiedChannelName(channel)}`);
       return { participant: 'user', content, metadata, id };
@@ -27048,14 +27021,13 @@ export class AgentFramework {
     const pin = routing.locked ? this.turnSpeaksAt(routing) : routing.locus ?? null;
     const key = destinationKey(channel);
     if (sameChannel(channel, pin) || routing.addressedElsewhere.has(key)) return undefined;
-    // A hybrid turn's `>>>` may point at the very channel they wrote from.
-    const { speech, unrouted } = this.envelopeSpeech(agent, routing);
-    const reached = !!speech && sameChannel(routing.pin, channel);
     // A locked turn's speech stays where it is past this turn too, so the
     // notice doesn't say "this turn" of it.
     const where = pin
       ? `still lands in ${this.channelShown(pin)}`
       : routing.locked ? 'is held as drafts' : 'stays in your archive (no channel)';
+    // A hybrid turn's `>>>` may point at the very channel they wrote from.
+    const { unless } = envelopesDecide(this.proseRoutingOf(agent));
     const content: ContentBlock[] = [{
       type: 'text',
       text:
@@ -27063,8 +27035,8 @@ export class AgentFramework {
         // line, its notice openings marked); the channel is shown as
         // channelShown gives it.
         `[${NOTICE_TAG.routing}] ${suppliedValue(who)} addressed you from ${this.channelShown(channel)} ${when}. ` +
-        `Your plain speech ${speech ?? `${where}${routing.locked ? '' : ' this turn'}`}; ` +
-        `${reached ? 'it reaches them there' : 'reaching them takes an explicit send'}.${unrouted}`,
+        `Your plain speech ${where}${routing.locked ? '' : ' this turn'}${unless}` +
+        `${unless ? '. Reaching them otherwise' : '; reaching them'} takes an explicit send.`,
     }];
     const metadata = asOwnRow({ system: true, kind: 'routing-notice' } as MessageMetadata, agent.name);
     const before = this.storedCountOf(agent);
@@ -42993,8 +42965,7 @@ export class AgentFramework {
     this.channelRegistry!.handleChannelToolCall(call.name, channelInput, {
       kind: 'agent', agentName, own: callingTurn ? this.ownChannels(callingTurn) : [], ...(callingTurn ? { inTurn: true } : {}), ...(earlierWake ? { earlierWake } : {}),
     }, published)
-      .then(async (result) => {
-        if (call.name === 'channel_open') await this.roundSpeechStarted(agentName);
+      .then((result) => {
         const destination = published.outcome?.status === 'delivered' ? published.outcome.destination : undefined;
         const credited = readThrough?.release() ?? null;
         if (publisher && destination) publisher.notePublished(destinationKey(destination), credited);
@@ -43050,20 +43021,17 @@ export class AgentFramework {
               && this.openLogical.get(agentName) === callingTurn) {
               callingTurn.locus = opened;
               noteTurnChannel(callingTurn, opened);
+              this.rememberAnnouncedLocus(agentName, opened);
               const inboundOnlyServer = this.channelRegistry?.inboundOnlyServer(opened);
-              const { speech, unrouted } = this.envelopeSpeech(openerAgent, callingTurn, opened);
-              // As in repinTurnLocus.
-              if (!speech) this.rememberAnnouncedLocus(agentName, opened);
+              const { unless, also } = envelopesDecide(openerMode);
               // The routing word comes first, ahead of any backscroll, so a
               // result cut for being long keeps it in its head.
               result = {
                 ...result,
                 data: {
-                  routing: (speech
-                    ? `${inboundOnlyServer ? `${inboundOnlySpeechNote(inboundOnlyServer)} ` : ''}Your plain speech ${speech}.`
-                    : inboundOnlyServer
-                      ? `${inboundOnlySpeechNote(inboundOnlyServer)} Other channels need an explicit send tool.`
-                      : 'Your plain speech now lands in this channel. Other channels need an explicit send tool.') + unrouted,
+                  routing: inboundOnlyServer
+                    ? `${inboundOnlySpeechNote(inboundOnlyServer)}${also} Other channels need an explicit send tool.`
+                    : `Your plain speech now lands in this channel${unless}. Other channels need an explicit send tool.`,
                   ...(result.data as Record<string, unknown> | undefined),
                 },
               };
@@ -43652,7 +43620,6 @@ export class AgentFramework {
         durationSeconds: input.durationSeconds,
       }, 'agent-tool');
       if (!r.ok) return { success: false, error: r.error, isError: true };
-      await this.roundSpeechStarted(agentName);
       const speaker = this.agents.get(agentName);
       const home = this.homeOf(agentName);
       const open = turn && this.openLogical.get(agentName) === turn ? turn : undefined;
@@ -43672,13 +43639,6 @@ export class AgentFramework {
           : open && (open.noChannel || open.heartbeat)
             ? "This turn has no channel, so its plain speech goes to none; from your next turn it lands in the excepted channel while this holds, except on a turn that has no channel, such as a heartbeat's."
             : "Your plain speech lands in the excepted channel while this holds, except on a turn that has no channel, such as a heartbeat's.";
-      // A hybrid turn's `>>>` outranks all of these for the rest of the turn.
-      const envelopes = speaker && open ? this.envelopeSpeech(speaker, open) : undefined;
-      const told = envelopes?.speech
-        ? `Your plain speech ${envelopes.speech}; from your next turn it ${home
-          ? `stays in ${this.channelShown(home)}, your conversation's channel.`
-          : "lands in the excepted channel while this holds, except on a turn that has no channel, such as a heartbeat's."}`
-        : speech;
       return {
         success: true,
         data: {
@@ -43689,7 +43649,7 @@ export class AgentFramework {
           cadenceSeconds: r.params.cadenceSeconds,
           backlogCap: r.params.backlogCap,
           maxWakes: r.params.maxWakes,
-          note: `${told}${envelopes?.unrouted ?? ''} Reader wakes pause, not cancel, when the budget is spent.`,
+          note: `${speech} Reader wakes pause, not cancel, when the budget is spent.`,
         },
       };
     }
