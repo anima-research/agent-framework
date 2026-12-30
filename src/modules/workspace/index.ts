@@ -6310,9 +6310,10 @@ export class WorkspaceModule implements Module {
       }
       mountsToMaterialize = [{ name: input.mount, mount: m }];
     } else {
-      // Not a mount running direct, whose writes are on disk already.
+      // Every writable mount, one whose config names no mode included. Not a
+      // mount running direct, whose writes are on disk already.
       mountsToMaterialize = [...this.mounts.entries()]
-        .filter(([, m]) => m.config.mode === 'read-write' && !m.direct)
+        .filter(([, m]) => m.config.mode !== 'read-only' && !m.direct)
         .map(([name, mount]) => ({ name, mount }));
     }
 
@@ -6341,7 +6342,7 @@ export class WorkspaceModule implements Module {
       }
       if (mount.config.mode === 'read-only') {
         // Only a mount the caller named gets here read-only (a bare
-        // materialize takes the read-write ones): say why nothing was written.
+        // materialize takes the writable ones): say why nothing was written.
         blocked.push({ mount: name, reason: 'a read-only mount: materialize writes nothing to it' });
         continue;
       }
