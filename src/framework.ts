@@ -685,28 +685,27 @@ function injectedBlockTokens(block: ContentBlock): number {
  * registry, which publishes nothing there). ChannelRegistry.inboundOnlyServer
  * names the declaring server.
  */
-function inboundOnlySpeechNote(serverId: string): string {
+function inboundOnlySpeechNote(serverId: string, channel = 'this channel'): string {
   return (
-    `${serverId} declared this channel inbound-only, so plain speech there is refused ` +
+    `${serverId} declared ${channel} inbound-only, so plain speech there is refused ` +
     `and stays in your archive. To speak there, use ${serverId}'s own tools.`
   );
 }
 
 /**
- * What a routing notice adds of a hybrid turn's `>>>` envelopes, which
- * outrank the turn's locus: `unless` ends a sentence on where plain speech
- * goes, `also` is a sentence of its own. Empty in the other modes. It gives
- * the rule, not the destination: a round's words are routed after its calls
- * are dispatched, and a post still out can fail, so the turn's `>>>` state
- * when a notice is written may not be the one its next words meet.
+ * What a hybrid turn's routing notice says of plain speech: `byDefault`, a
+ * sentence on the turn's default channel (its locus), what that channel's
+ * server refuses there if it's inbound-only (inboundOnlySpeechNote), and the
+ * rule by which the turn's `>>>` envelopes outrank it. The rule, not the
+ * destination: a round's words are routed after its calls are dispatched, and
+ * a post still out can fail, so the router's state when a notice is written
+ * may not be the one the next words meet.
  */
-function envelopesDecide(proseRouting: string): { unless: string; also: string } {
-  if (proseRouting !== 'hybrid') return { unless: '', also: '' };
-  const lasts = 'each lasts until the next one or the end of the turn';
-  return {
-    unless: `, unless a \`>>>\` you wrote earlier this turn still decides where it goes, if anywhere: ${lasts}`,
-    also: ` A \`>>>\` you wrote earlier this turn can still decide where your plain speech goes, if anywhere: ${lasts}.`,
-  };
+function hybridSpeechNote(byDefault: string, inboundOnly?: string): string {
+  return `${byDefault} ${inboundOnly ? `${inboundOnly} ` : ''}` +
+    'The last `>>>` the router acted on this turn decides instead (`>>>skip_reply` or a failed one holds speech back), ' +
+    'until it acts on another or the turn ends. A `>>>` in text that a think or skip_reply call keeps private ' +
+    "doesn't count. To choose the channel, write a new `>>>destination` or use a send tool.";
 }
 
 /**
@@ -26975,15 +26974,17 @@ export class AgentFramework {
     noteTurnChannel(routing, channel);
     const shown = this.channelShown(channel);
     const inboundOnlyServer = this.channelRegistry?.inboundOnlyServer(channel);
-    const { unless, also } = envelopesDecide(this.proseRoutingOf(agent));
+    const refused = inboundOnlyServer && inboundOnlySpeechNote(inboundOnlyServer);
     const content: ContentBlock[] = [{
       type: 'text',
-      text: inboundOnlyServer
-        ? `[${NOTICE_TAG.routing}] The conversation moved to ${shown}. ${inboundOnlySpeechNote(inboundOnlyServer)}${also} ` +
-          'Other channels need an explicit send tool.'
-        : `[${NOTICE_TAG.routing}] The conversation moved to ${shown} — your plain ` +
-          `speech now lands there for the rest of this turn${unless}. Other ` +
-          'channels need an explicit send tool.',
+      text: this.proseRoutingOf(agent) === 'hybrid'
+        ? `[${NOTICE_TAG.routing}] ${hybridSpeechNote(`The conversation moved to ${shown}, now your default channel for plain speech.`, refused)}`
+        : refused
+          ? `[${NOTICE_TAG.routing}] The conversation moved to ${shown}. ${refused} ` +
+            'Other channels need an explicit send tool.'
+          : `[${NOTICE_TAG.routing}] The conversation moved to ${shown} — your plain ` +
+            'speech now lands there for the rest of this turn. Other ' +
+            'channels need an explicit send tool.',
     }];
     const metadata = asOwnRow({ system: true, kind: 'routing-notice' } as MessageMetadata, agent.name);
     try {
@@ -27026,17 +27027,20 @@ export class AgentFramework {
     const where = pin
       ? `still lands in ${this.channelShown(pin)}`
       : routing.locked ? 'is held as drafts' : 'stays in your archive (no channel)';
-    // A hybrid turn's `>>>` may point at the very channel they wrote from.
-    const { unless } = envelopesDecide(this.proseRoutingOf(agent));
+    const inboundOnlyServer = pin && this.channelRegistry?.inboundOnlyServer(pin);
+    const speech = this.proseRoutingOf(agent) !== 'hybrid'
+      ? `Your plain speech ${where}${routing.locked ? '' : ' this turn'}; reaching them takes an explicit send.`
+      : pin
+        ? hybridSpeechNote(`Your default channel for plain speech is still ${this.channelShown(pin)}.`,
+          inboundOnlyServer ? inboundOnlySpeechNote(inboundOnlyServer, this.channelShown(pin)) : undefined)
+        : hybridSpeechNote("You have no default channel for plain speech this turn, so it isn't posted.");
     const content: ContentBlock[] = [{
       type: 'text',
       text:
         // The author's name is a value someone supplied (main's #852: one
         // line, its notice openings marked); the channel is shown as
         // channelShown gives it.
-        `[${NOTICE_TAG.routing}] ${suppliedValue(who)} addressed you from ${this.channelShown(channel)} ${when}. ` +
-        `Your plain speech ${where}${routing.locked ? '' : ' this turn'}${unless}` +
-        `${unless ? '. Reaching them otherwise' : '; reaching them'} takes an explicit send.`,
+        `[${NOTICE_TAG.routing}] ${suppliedValue(who)} addressed you from ${this.channelShown(channel)} ${when}. ${speech}`,
     }];
     const metadata = asOwnRow({ system: true, kind: 'routing-notice' } as MessageMetadata, agent.name);
     const before = this.storedCountOf(agent);
@@ -43023,15 +43027,17 @@ export class AgentFramework {
               noteTurnChannel(callingTurn, opened);
               this.rememberAnnouncedLocus(agentName, opened);
               const inboundOnlyServer = this.channelRegistry?.inboundOnlyServer(opened);
-              const { unless, also } = envelopesDecide(openerMode);
+              const refused = inboundOnlyServer && inboundOnlySpeechNote(inboundOnlyServer);
               // The routing word comes first, ahead of any backscroll, so a
               // result cut for being long keeps it in its head.
               result = {
                 ...result,
                 data: {
-                  routing: inboundOnlyServer
-                    ? `${inboundOnlySpeechNote(inboundOnlyServer)}${also} Other channels need an explicit send tool.`
-                    : `Your plain speech now lands in this channel${unless}. Other channels need an explicit send tool.`,
+                  routing: openerMode === 'hybrid'
+                    ? hybridSpeechNote('This channel is now your default for plain speech.', refused)
+                    : refused
+                      ? `${refused} Other channels need an explicit send tool.`
+                      : 'Your plain speech now lands in this channel. Other channels need an explicit send tool.',
                   ...(result.data as Record<string, unknown> | undefined),
                 },
               };

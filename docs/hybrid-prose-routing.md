@@ -36,13 +36,17 @@ retry's, a budget restart's or the compile a provider-capacity hold defers
 the turn to. They govern publication, and with it the outgoing stream, which
 carries only what delivery publishes, where delivery publishes it.
 
-They outrank the turn's locus, even one that moves later in the turn, as with
-the agent's own `channel_open`. So in hybrid mode the `channel_open` result, and
-the `[routing]` notices that the conversation moved or that someone addressed
-the agent from another channel, name the locus and add that an earlier `>>>` of
-the turn can still decide instead, and how long each lasts. They give the rule
-rather than the destination, since the turn's words may not all be routed when
-a notice is written.
+Only a `>>>` the router acts on counts. One in text that a `think` or
+`skip_reply` call keeps private sets neither a destination nor a hold, and
+leaves an earlier one standing.
+
+A destination or hold outranks the turn's locus, even one that moves later in
+the turn, as with the agent's own `channel_open`. So in hybrid mode the
+`channel_open` result, and the `[routing]` notices that the conversation moved
+or that someone addressed the agent from another channel, name the locus as the
+default channel for plain speech and give this rule. They don't name the
+destination, since the turn's words may not all be routed when a notice is
+written.
 
 This is publication routing only. It creates no privacy meaning for `<think>`
 or other prose tags, and grants no channel authority beyond the existing
