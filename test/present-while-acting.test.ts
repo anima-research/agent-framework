@@ -594,6 +594,162 @@ describe('present while acting', () => {
     await framework.stop();
   });
 
+  // -------------------------------------------------------------------------
+  // A hybrid turn's `>>>` envelopes outrank its locus, so a notice of where
+  // plain speech goes names what they set (#713, #757).
+  // -------------------------------------------------------------------------
+
+  /** Round 1 writes `first` and calls a tool; round 2's plain text is 'After the notice.'. */
+  async function hybridNotice(kind: 're-pin' | 'channel_open' | 'addressed elsewhere', first: string, setup?: (registry: Record<string, unknown>) => void) {
+    membrane.pushResponse(createMockResponse([
+      { type: 'text', text: first },
+      kind === 'channel_open'
+        ? { type: 'tool_use', id: 'c1', name: 'channel_open', input: { channelId: 'discord:dm:antra' } }
+        : { type: 'tool_use', id: 'c1', name: 'robot--move', input: { dir: 'north' } },
+    ] as ContentBlock[], 'tool_use'));
+    membrane.pushResponse(createMockResponse([{ type: 'text', text: 'After the notice.' }] as ContentBlock[]));
+    const framework = await createFramework({ proseRouting: 'hybrid', ...(kind === 're-pin' ? LEGACY : {}) });
+    const { routed } = watchShown(framework);
+    const registry = (framework as unknown as { channelRegistry: Record<string, unknown> }).channelRegistry;
+    registry.handleChannelToolCall = async () => ({ success: true, data: { channelId: 'discord:dm:antra', serverId: 'stub' } });
+    // The turn's own stream: a bounce wakes another turn after it.
+    let stream: ReturnType<MockMembrane['streamYielding']> | undefined;
+    const provide = membrane.streamYielding.bind(membrane);
+    membrane.streamYielding = (request, options) => { const s = provide(request, options); stream ??= s; return s; };
+    setup?.(registry);
+    if (kind !== 'channel_open') addressedFromDm();
+    trigger(framework);
+    await framework.runUntilIdle();
+    const received = stream as unknown as NonNullable<MockMembrane['lastStream']>;
+    const notice = kind === 'channel_open'
+      ? (JSON.parse((received.receivedToolResults.flat()[0] as { content: string }).content) as { routing: string }).routing
+      : received.receivedToolResultOptions.flatMap((o) => o?.injectedMessages ?? [])
+        .flatMap((m) => m.content as Array<{ text?: string }>).map((b) => b.text ?? '').find((t) => t.startsWith('[routing]'));
+    await framework.stop();
+    return { notice, after: routed.filter((r) => r.text === 'After the notice.').map((r) => r.locus) };
+  }
+
+  const UNTIL = 'until another `>>>` names a channel or the turn ends';
+  const envelopeStates = [
+    { first: '>>>#cafe First words.', speech: `still goes to discord:g:cafe, the channel your last \`>>>\` named, ${UNTIL}`, after: ['discord:g:cafe'] },
+    { first: '>>>skip_reply A private aside.', speech: `still stays private, as your \`>>>skip_reply\` asked, ${UNTIL}`, after: [] },
+    { first: '>>>#nowhere First words.', speech: `is still held as drafts, since your last \`>>>\` wasn't confirmed delivered, ${UNTIL}`, after: [] },
+  ];
+  for (const { first, speech, after } of envelopeStates) {
+    for (const [kind, expected] of [
+      ['re-pin', `[routing] The conversation moved to discord:dm:antra. Your plain speech ${speech}.`],
+      ['channel_open', `Your plain speech ${speech}.`],
+      ['addressed elsewhere', `[routing] Someone addressed you from discord:dm:antra while you were busy. Your plain speech ${speech}; reaching them takes an explicit send.`],
+    ] as const) {
+      it(`hybrid mode: after ${JSON.stringify(first)}, the ${kind} notice says where plain speech really goes`, async () => {
+        const seen = await hybridNotice(kind, first);
+        assert.equal(seen.notice, expected);
+        assert.deepEqual(seen.after, after, 'and it goes there');
+      });
+    }
+  }
+
+  for (const [kind, expected] of [
+    ['re-pin', '[routing] The conversation moved to discord:dm:antra — your plain speech now lands there for the rest of this turn. Other channels need an explicit send tool.'],
+    ['channel_open', 'Your plain speech now lands in this channel. Other channels need an explicit send tool.'],
+    ['addressed elsewhere', '[routing] Someone addressed you from discord:dm:antra while you were busy. Your plain speech still goes to discord:dm:antra, ' +
+      `the channel your last \`>>>\` named, ${UNTIL}; it reaches them there.`],
+  ] as const) {
+    it(`hybrid mode: a \`>>>\` that named the notice's own channel is where the ${kind} notice says plain speech goes`, async () => {
+      const seen = await hybridNotice(kind, '>>>#dm First words.', (registry) => {
+        registry.resolveProseTarget = () => stub('discord:dm:antra');
+      });
+      assert.equal(seen.notice, expected);
+      assert.deepEqual(seen.after, ['discord:dm:antra']);
+    });
+  }
+
+  for (const kind of ['re-pin', 'channel_open'] as const) {
+    it(`hybrid mode: with no \`>>>\` this turn, the ${kind} notice still says plain speech lands in the new channel`, async () => {
+      const seen = await hybridNotice(kind, 'First words.');
+      assert.match(seen.notice!, /plain speech now lands (there for the rest of this turn|in this channel)\. Other channels need an explicit send tool\.$/);
+      assert.deepEqual(seen.after, ['discord:dm:antra']);
+    });
+
+    it(`hybrid mode: the ${kind} notice of an inbound-only channel says so, and where the \`>>>\` still sends plain speech`, async () => {
+      const seen = await hybridNotice(kind, '>>>#cafe First words.', (registry) => {
+        registry.inboundOnlyServer = (channel: Ref) => (channel.channelId === 'discord:dm:antra' ? 'chat' : undefined);
+      });
+      assert.ok(seen.notice!.endsWith("chat declared this channel inbound-only, so plain speech there is refused and stays in your archive. " +
+        `To speak there, use chat's own tools. Your plain speech ${envelopeStates[0]!.speech}.`), seen.notice);
+      assert.deepEqual(seen.after, ['discord:g:cafe']);
+    });
+
+    it(`hybrid mode: while a \`>>>\` is queued behind a slow post, the ${kind} notice says it may still decide`, async () => {
+      // The first paragraph's post is still out when the tool returns, so the
+      // `>>>` after it hasn't set the destination yet.
+      let posted!: () => void;
+      const out = new Promise<void>((resolve) => { posted = resolve; });
+      const seen = await hybridNotice(kind, 'First words.\n>>>#cafe And these.', (registry) => {
+        const route = registry.routeSpeech as (...args: unknown[]) => Promise<unknown>;
+        registry.routeSpeech = async (...args: unknown[]) => { if (args[1] !== 'After the notice.') await out; return route(...args); };
+        const provide = membrane.streamYielding.bind(membrane);
+        membrane.streamYielding = (request, options) => {
+          const stream = provide(request, options);
+          const results = stream.provideToolResults.bind(stream);
+          stream.provideToolResults = (...args: Parameters<typeof results>) => { results(...args); posted(); };
+          return stream;
+        };
+      });
+      assert.ok(seen.notice!.endsWith(' If words you wrote earlier this turn are still waiting to be routed, the last `>>>` among them decides instead.'), seen.notice);
+      assert.deepEqual(seen.after, ['discord:g:cafe'], 'as it does');
+    });
+  }
+
+  for (const kind of ['re-pin', 'channel_open'] as const) {
+    it(`hybrid mode: after a ${kind} notice that named the \`>>>\` instead, the next turn that speaks in the new channel is told so`, async () => {
+      membrane.pushResponse(createMockResponse([
+        { type: 'text', text: '>>>#cafe First words.' },
+        kind === 'channel_open'
+          ? { type: 'tool_use', id: 'c1', name: 'channel_open', input: { channelId: 'discord:dm:antra' } }
+          : { type: 'tool_use', id: 'c1', name: 'robot--move', input: { dir: 'north' } },
+      ] as ContentBlock[], 'tool_use'));
+      membrane.pushResponse(createMockResponse([{ type: 'text', text: 'Still in the cafe.' }] as ContentBlock[]));
+      const framework = await createFramework({ proseRouting: 'hybrid', ...LEGACY });
+      const { routed } = watchShown(framework);
+      const registry = (framework as unknown as { channelRegistry: Record<string, unknown> }).channelRegistry;
+      registry.handleChannelToolCall = async () => ({ success: true, data: { channelId: 'discord:dm:antra', serverId: 'stub' } });
+      let locus = stub('discord:g:general');
+      registry.resolveLocus = () => locus;
+      if (kind === 're-pin') addressedFromDm();
+      trigger(framework);
+      await framework.runUntilIdle();
+      locus = stub('discord:dm:antra');
+      membrane.pushResponse(createMockResponse([{ type: 'text', text: 'Now in the DM.' }] as ContentBlock[]));
+      trigger(framework);
+      await framework.runUntilIdle();
+
+      assert.deepEqual(routed.at(-1), { text: 'Now in the DM.', locus: 'discord:dm:antra' }, 'control: the next turn speaks there');
+      const notices = framework.getAgent('assistant')!.getContextManager().getAllMessages()
+        .flatMap((m) => m.content).map((b) => (b as { text?: string }).text ?? '').filter((t) => t.startsWith('[routing]'));
+      assert.equal(notices.at(-1), '[routing] Your plain speech now lands in discord:dm:antra. Other channels need an explicit send tool.');
+      await framework.stop();
+    });
+  }
+
+  it("hybrid mode: on membrane's XML tool path, which routes a turn's words at its end, channel_open says an earlier `>>>` may still decide", async () => {
+    membrane.supportsInjectedMessages = false;
+    const provide = membrane.streamYielding.bind(membrane);
+    membrane.streamYielding = (request, options) => {
+      const stream = provide(request, options);
+      const events = stream[Symbol.asyncIterator].bind(stream);
+      stream[Symbol.asyncIterator] = async function* () {
+        for await (const event of { [Symbol.asyncIterator]: events }) {
+          yield event.type === 'tool-calls' ? { ...event, context: { ...event.context, roundContent: undefined } } : event;
+        }
+      } as typeof events;
+      return stream;
+    };
+    const seen = await hybridNotice('channel_open', '>>>#cafe First words.');
+    assert.equal(seen.notice, 'Your plain speech now lands in this channel. Other channels need an explicit send tool.' +
+      ' If words you wrote earlier this turn are still waiting to be routed, the last `>>>` among them decides instead.');
+  });
+
   it('under the default locus rule an addressed mid-turn injection is announced — who, from where — but does not move the pin', async () => {
     // `speech.locus: 'delivery'` (architecture channel §3 carve-out,
     // 2026-10-06): incoming traffic never moves the locus, mid-turn

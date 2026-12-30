@@ -36,6 +36,15 @@ retry's, a budget restart's or the compile a provider-capacity hold defers
 the turn to. They govern publication, and with it the outgoing stream, which
 carries only what delivery publishes, where delivery publishes it.
 
+They outrank the turn's locus, which still moves: with the agent's own
+`channel_open`, with a conversation that moves mid-turn, or with a focus. So
+the notices that say where plain speech goes (the `channel_open` result, the
+`[routing]` notices of a moved conversation or of someone addressing the agent
+from another channel, and the `focus` or all-except `tune_out` result) name the
+sticky destination or the hold while one stands. Where words written earlier in
+the turn may still be waiting to be routed, as behind a slow post or in XML tool
+mode, the notice adds that the last `>>>` among them decides instead.
+
 This is publication routing only. It creates no privacy meaning for `<think>`
 or other prose tags, and grants no channel authority beyond the existing
 registry/resolver.

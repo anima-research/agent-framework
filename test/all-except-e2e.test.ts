@@ -111,6 +111,27 @@ describe('tune-out, all-except scope', () => {
     } finally { await f.close(); }
   });
 
+  it("a hybrid turn whose `>>>` named another channel is told its speech still goes there when it focuses, and it does", async () => {
+    const f = await fixture({ agents: [{ name: 'agent', model: 'test', systemPrompt: 'test', primaryWaitsForAuxiliary: true, proseRouting: 'hybrid' }], framework: { subconscious: SUB } as Partial<FrameworkConfig> });
+    try {
+      await registerOpen(f, 'work', 'noisy', 'cafe');
+      f.membrane.responses.length = 0; // the fixture pre-scripts an `ok`
+      (f.membrane as unknown as { responseIndex: number }).responseIndex = 0;
+      f.membrane.pushResponse(createMockResponse([
+        { type: 'text', text: '>>>cafe zz-first' },
+        { type: 'tool_use', id: 'fx', name: 'focus', input: { channelId: 'noisy', durationSeconds: 120 } },
+      ] as ContentBlock[], 'tool_use'));
+      f.membrane.pushResponse(createMockResponse([{ type: 'text', text: 'zz-still in cafe' }] as ContentBlock[]));
+      await incoming(f, 'work', 'w1', 'agent, are you there?', MENTION);
+      await f.framework.runUntilIdle();
+      await eventually(() => f.published.some((p) => JSON.stringify(p).includes('zz-still in cafe')), 'the speech went out');
+      assert.equal(f.published.find((p) => JSON.stringify(p).includes('zz-still in cafe'))!.channelId, 'cafe');
+      const told = stored(f).map((m) => JSON.stringify(m.content)).find((c) => c.includes('all-except'));
+      assert.ok(told?.includes('Your plain speech still goes to cafe, the channel your last `>>>` named, until another `>>>` names a channel or the turn ends; from your next turn it lands in the excepted channel while this holds'), told);
+      assert.ok(!told!.includes('still lands in work'), told);
+    } finally { await f.close(); }
+  });
+
   it("a focus whose call no open turn made, as a script's left from an earlier turn, leaves the open turn's speech where it was", async () => {
     const f = await fixture({ framework: { subconscious: SUB } as Partial<FrameworkConfig> });
     try {
