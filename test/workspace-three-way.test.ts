@@ -7397,6 +7397,24 @@ describe('on-agent-action', () => {
     assert.match(data.note, /^The path is in conflict with disk \(unknown-provenance\): this read shows the workspace's copy\./);
   });
 
+  test("a read on a read-only mount shows a draft written over an unknown-provenance conflict after another branch synced the path", async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    env.legacyEntry('a.txt', 'old\n');
+    env.writeDisk('a.txt', 'new\n');
+    assert.equal((await entryOf(m, 'a.txt'))?.conflict?.kind, 'unknown-provenance');
+    env.store.createBranch('other', env.store.currentBranch().name);
+    await call(m, 'sync', { path: 'work/a.txt' });
+    env.store.switchBranch('other');
+    await call(m, 'write', { path: 'work/a.txt', content: 'a draft\n' });
+
+    m = await env.restart(m, { mode: 'read-only' });
+    env.store.switchBranch('other');
+    const data = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(data.content, '     1\ta draft');
+    assert.match(data.note, /^The path is in conflict with disk \(unknown-provenance\): this read shows the workspace's copy\./);
+  });
+
   test("a read whose disk check gives up on a branch that keeps changing says it shows the workspace's copy, and why", async (t) => {
     const env = new Env(t);
     const m = await env.open();

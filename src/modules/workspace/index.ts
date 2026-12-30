@@ -4032,13 +4032,17 @@ export class WorkspaceModule implements Module {
               : this.notInWorkspace(path, report, mount),
         };
       }
-      // On a read-only mount such a copy is most likely one disk held before
-      // the evidence was kept, but it may be a draft from when the mount took
-      // writes: disk's text is shown, and the copy stays until a sync of the
-      // path. One a tool wrote (store origin) is a draft, and is shown.
+      // On a read-only mount, a copy nothing accounts for is most likely one
+      // disk held before the evidence was kept, but it may be a draft from
+      // when the mount took writes: disk's text is shown, and the copy stays
+      // until a sync of the path. One marked store origin is a tool's write,
+      // and is shown. So is one where the path has evidence, which another
+      // branch may have recorded since the conflict: a tool's write sets no
+      // origin there, so the copy may be a draft all the same.
       let diskNotShown: string | null = null;
       if (mount.config.mode === 'read-only' && report?.state === 'conflict' && report.conflict?.kind === 'unknown-provenance'
-        && report.diskNow === 'file' && this.intents.get(mount.config.name)!.get(relativePath)?.origin !== 'store') {
+        && report.diskNow === 'file' && this.intents.get(mount.config.name)!.get(relativePath)?.origin !== 'store'
+        && this.agreementOrThrow().get(mount.config.name, relativePath) === undefined) {
         const disk = await this.bytesOnDisk(mount, relativePath, path);
         if ('bytes' in disk) return { bytes: disk.bytes, notes: [diskReadOverStored(path)] };
         diskNotShown = disk.error;
@@ -7655,7 +7659,7 @@ function namedFiles<T>(files: Map<string, T>, detail: (value: T) => string): str
   return `${shown.join(', ')}${rest > 0 ? `, and ${rest} more; narrow with path or glob` : ''}`;
 }
 
-/** What a note says of a conflict's disk version, which read doesn't show. */
+/** What a note says of a conflict's disk version, which read shows only as bytesOf says. */
 const ofVersion = (version: GrepText['version']): string =>
   version === 'conflicting-disk' || version === 'recorded-disk' ? ` in its ${version} version` : '';
 
@@ -7666,7 +7670,8 @@ const ofVersion = (version: GrepText['version']): string =>
  * them. The CR note gives each file's ends, CRLF or mixed, and either note
  * names a conflict's disk version as that version. The note says a
  * character read shows it in the workspace's copy, since grep also searches a
- * conflict's disk version, which read doesn't show. A direct mount keeps no
+ * conflict's disk version, which read shows only on a read-only mount, where
+ * nothing accounts for the workspace's copy (bytesOf). A direct mount keeps no
  * workspace copy, and its read shows disk's file, so on a host with one
  * (`direct`) the note names that too, as the tools' descriptions mention
  * direct mounts only on such a host.

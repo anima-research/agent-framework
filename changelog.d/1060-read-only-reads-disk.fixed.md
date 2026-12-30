@@ -4,6 +4,6 @@
   a note says so (#1060). It used to show the stored copy, so an agent could read
   months-old files. Nothing in the store changes: the stored copy and the
   conflict stay until the path is synced by name, and a change recorded as the
-  agent's own is still the one shown. Where disk's copy can't be shown (a binary
-  file, for example), the read shows the stored copy, and says that it's probably
+  agent's own is still the one shown. Where disk's copy is binary or over the
+  mount's size limit, the read shows the stored copy, and says that it's probably
   out of date and why disk's isn't shown.

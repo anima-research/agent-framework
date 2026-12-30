@@ -21,7 +21,9 @@ export interface MountConfig {
    * - 'chronicle': the workspace keeps the mount's files in its store, where
    *   writes and edits land first, and takes in disk's changes under the
    *   three-way rule as `read`, listings, searches, syncs and scans reach
-   *   them. Its tools read the store's copy.
+   *   them. Its tools read the store's copy, except that on a read-only mount
+   *   `read` shows disk's file where the two differ and nothing records where
+   *   the store's copy came from.
    * - 'direct': for a checkout, such as a git one, whose history is its
    *   own. Every read, listing and search is disk's own copy as it is when
    *   it runs, and none of its files go into the store. No scan or watcher
