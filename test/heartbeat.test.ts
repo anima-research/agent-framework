@@ -710,14 +710,16 @@ describe('the framework\'s heartbeat', () => {
         assert.equal(results.get(id)?.isError, true, `${name}: ${JSON.stringify(results.get(id))}`);
         assert.ok(results.get(id)!.content.includes(`${name} is not available to scout`), results.get(id)!.content);
       }
-      assert.ok(!results.get('status')?.isError, JSON.stringify(results.get('status')));
+      const status = results.get('status');
+      assert.ok(status && !status.isError, JSON.stringify(status));
+      assert.match(status.content, /^Heartbeat ACTIVE/);
       // An in-process call (executeToolCall) is refused by each name too.
       for (const name of [denied, other]) {
-        const result = await framework.executeToolCall({ id: `x-${name}`, name, input, callerAgentName: 'scout' } as never);
+        const result = await framework.executeToolCall({ id: `x-${name}`, name, input, callerAgentName: 'scout' });
         assert.equal(result.success, false, `${name}: ${JSON.stringify(result)}`);
         assert.match(result.error!, /is not available to scout/);
       }
-      const listed = await framework.executeToolCall({ id: 'list', name: 'heartbeat--reminder_list', input: {}, callerAgentName: 'scout' } as never);
+      const listed = await framework.executeToolCall({ id: 'list', name: 'heartbeat--reminder_list', input: {}, callerAgentName: 'scout' });
       assert.match(String(listed.data), /No reminders set/, 'no refused call set a reminder');
     });
   }
