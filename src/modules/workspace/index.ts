@@ -1520,8 +1520,7 @@ export class WorkspaceModule implements Module {
         // mountpoint at the next start would read as every file deleted.
         // Such a store gains its evidence from its first pass instead: a
         // file disk agrees with is recorded, and anything else is a conflict
-        // or unknown provenance, never an adoption, but for a read-only
-        // mount, which takes disk's copy where disk has one.
+        // or unknown provenance, never an adoption.
         // watcherReadyAt intentionally not restored — each session must
         // observe its own watcher attach, otherwise a stale timestamp
         // would hide a new-session attach failure.
@@ -2173,8 +2172,7 @@ export class WorkspaceModule implements Module {
               description: 'Take each mount\'s root as it is now when it is not the directory disk last agreed with: '
                 + 'a directory replaced on purpose, or a drive that came back under a new device number (default false). '
                 + 'What was recorded about the old one is set aside, so every file is compared afresh: a file disk '
-                + 'and the workspace agree on agrees again, a differing one is a conflict (on a read-only mount, '
-                + 'disk\'s copy is taken instead, unless the workspace changed the file), and a workspace file the '
+                + 'and the workspace agree on agrees again, a differing one is a conflict, and a workspace file the '
                 + 'root lacks stays in the workspace. Not with path. Leave it off while a drive is merely unplugged: '
                 + 'its empty mountpoint would become the root.',
             },
@@ -3991,9 +3989,11 @@ export class WorkspaceModule implements Module {
   /**
    * A file's bytes for read, and the notes that say which copy they are. On a
    * 'chronicle' mount it's the workspace's copy, after a pass over the path
-   * takes disk's change to it in first. On a direct mount it's disk's file as
-   * it is now (bytesOnDisk), with no notes, since nothing else is kept. An
-   * error says why there are none to read.
+   * takes disk's change to it in first; but on a read-only mount, where that
+   * copy differs from disk's and nothing records where it came from, it's
+   * disk's file, and the workspace's copy is kept as it is (#1060). On a
+   * direct mount it's disk's file as it is now (bytesOnDisk), with no notes,
+   * since nothing else is kept. An error says why there are none to read.
    */
   private async bytesOf(mount: MountState, relativePath: string, path: string): Promise<{ bytes: Buffer; notes: string[] } | { error: string }> {
     if (mount.direct) {
@@ -4032,14 +4032,27 @@ export class WorkspaceModule implements Module {
               : this.notInWorkspace(path, report, mount),
         };
       }
+      // On a read-only mount such a copy is most likely one disk held before
+      // the evidence was kept, but it may be a draft from when the mount took
+      // writes: disk's text is shown, and the copy stays until a sync of the
+      // path. One a tool wrote (store origin) is a draft, and is shown.
+      let diskNotShown: string | null = null;
+      if (mount.config.mode === 'read-only' && report?.state === 'conflict' && report.conflict?.kind === 'unknown-provenance'
+        && report.diskNow === 'file' && this.intents.get(mount.config.name)!.get(relativePath)?.origin !== 'store') {
+        const disk = await this.bytesOnDisk(mount, relativePath, path);
+        if ('bytes' in disk) return { bytes: disk.bytes, notes: [diskReadOverStored(path)] };
+        diskNotShown = disk.error;
+      }
       const contents = await this.contentsOf(mount, relativePath, path, entry);
       if ('lost' in contents) return { error: nothingToRead(contents.lost) };
+      if (diskNotShown !== null) return { bytes: contents.bytes, notes: [storedReadForDisk(path, diskNotShown)] };
       return { bytes: contents.bytes, notes: [...whichCopyRead(report, took('modified'), mount.config.mode === 'read-only'), ...again] };
     });
   }
 
   /**
-   * A direct mount's file for read: its bytes on disk as they are now,
+   * A direct mount's file for read, or a read-only mount's whose stored copy
+   * nothing accounts for (bytesOf): its bytes on disk as they are now,
    * through the mount's boundary as readFileFromDisk reaches them
    * (openContainedFile), whose refusals are the answer. What a 'chronicle'
    * mount never stores, it doesn't show either: a file over the mount's
@@ -6660,10 +6673,7 @@ export class WorkspaceModule implements Module {
   /**
    * Take the mount's root as it is now (acceptRoot), when it is a directory
    * other than the one disk last agreed under. Its evidence is set aside:
-   * it described another directory. On a read-only mount, where disk is
-   * adopted over an entry nothing accounts for, what that evidence shows as
-   * the workspace's own on this branch is marked as store origin first.
-   * Returns whether a root was accepted.
+   * it described another directory. Returns whether a root was accepted.
    */
   private async acceptRootUnlocked(mount: MountState): Promise<boolean> {
     const runtime = await this.runtime(mount);
@@ -6672,10 +6682,6 @@ export class WorkspaceModule implements Module {
     const agreement = this.agreementOrThrow();
     const recorded = agreement.rootIdentity(mount.config.name);
     if (recorded && sameRootIdentity(recorded, found.identity, found.bornFixed)) return false;
-    if (recorded && mount.config.mode === 'read-only') {
-      const intents = this.intents.get(mount.config.name)!;
-      for (const path of this.entriesByEvidence(mount).owed) intents.update(path, (cur) => ({ ...cur, origin: 'store' }));
-    }
     if (recorded) agreement.acceptRoot(mount.config.name, found.identity);
     else agreement.recordRootIdentity(mount.config.name, found.identity);
     agreement.barrier();
@@ -7511,7 +7517,8 @@ function storedButUnfinished(
  * What a read says about the copy it shows, when that isn't simply the one the
  * workspace last agreed on with disk: disk's newer text, taken in first; the
  * workspace's copy, because disk's couldn't be checked or disk has none that
- * anything accounts for; or a draft in conflict with disk's change. A file
+ * anything accounts for; or a draft in conflict with disk's change. (Where
+ * a read-only mount's read shows disk's copy instead: diskReadOverStored.) A file
  * the workspace didn't hold has no older copy, so taking it in needs no word.
  * A conflict's note names the ways to settle it that work on the path's mount.
  */
@@ -7538,6 +7545,18 @@ function whichCopyRead(report: PathReport | undefined, tookChange: boolean, read
     return [`The path is in conflict with disk (${kind}): this read shows the workspace's copy. ${settle[0]!.toUpperCase()}${settle.slice(1)}`];
   }
   return [];
+}
+
+/** What a read says where it shows disk's copy and the workspace keeps another, of unknown provenance. */
+function diskReadOverStored(path: string): string {
+  return 'This read shows disk\'s copy. The workspace also keeps a different copy, probably an older one, though nothing records where it came from '
+    + `(conflict: unknown-provenance). A sync of ${JSON.stringify(path)} drops the workspace's copy; a sync of the whole mount keeps it.`;
+}
+
+/** What a read says where it would show disk's copy so, but can't, and shows the workspace's. */
+function storedReadForDisk(path: string, why: string): string {
+  return 'This read shows the workspace\'s copy, which is probably out of date: disk holds a different one, and nothing records where the workspace\'s came from '
+    + `(conflict: unknown-provenance). Disk's copy can't be shown: ${sentence(why)} A sync of ${JSON.stringify(path)} takes disk's state and drops the workspace's copy.`;
 }
 
 function settleConflict(diskNow: PathReport['diskNow'], readOnly: boolean): string {

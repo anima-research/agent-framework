@@ -10,12 +10,9 @@
  *    tombstone beside an entry that's still there, left by a change that
  *    stopped partway (commitToolChanges), is no deletion, and guards nothing.
  *  - origin 'store': the entry was created through workspace tools and disk
- *    has never agreed with it, or it's a draft a read-only mount held when
- *    acceptRoot set its evidence aside.
+ *    has never agreed with it.
  *  - conflict: disk and workspace diverged in a way no rule may resolve
- *    silently; kept until a path sync, a forced materialize, or convergence
- *    (on a read-only mount, an 'unknown-provenance' one with no origin and
- *    no disk evidence, until the next pass that sees disk's copy adopts it).
+ *    silently; kept until a path sync, a forced materialize, or convergence.
  *
  * Each record is a small JSON blob addressed from the tree, so reading one is
  * treeGet + getBlob and writing one is storeBlob + treeSet.

@@ -10,9 +10,7 @@
  *    or — for a binary/oversize disk version — drop S so the path reads
  *    disk-only); all three differing is a conflict.
  *  - P unknown: a tombstone, then store origin, then legacy entries decide;
- *    otherwise a new disk file is ingested or listed disk-only. A legacy
- *    entry that differs from disk is a conflict, but on a read-only mount
- *    disk is adopted over it.
+ *    otherwise a new disk file is ingested or listed disk-only.
  *  - P pending (an intent whose effect may or may not have landed) resolves
  *    first; P interrupted is a sticky conflict until it's resolved explicitly
  *    or disk and the store agree. Another branch's pending adoption is left
@@ -740,9 +738,8 @@ function resolvePending(
 }
 
 /**
- * The store takes disk's state. For an explicit path sync, whatever the
- * evidence, a pending push's included: that chooses disk; it doesn't certify
- * the push. For a read-only mount's legacy entry, where there is none.
+ * An explicit path sync: the store takes disk's state, whatever the evidence
+ * — a pending push's included. That chooses disk; it doesn't certify the push.
  */
 function adoptDisk(d: Extract<DiskFact, { kind: 'absent' | 'file' }>, s: StoreSide | null): Verdict {
   if (d.kind === 'absent') {
@@ -771,7 +768,6 @@ function decide(
   bi: BranchIntent | null,
   branchId: string,
   adopt: boolean,
-  readOnly: boolean,
 ): Verdict {
   // A branch intent that can't be read may have held a tombstone or a
   // conflict: nothing is decided over it, until a path sync replaces it.
@@ -810,7 +806,7 @@ function decide(
     // conflict given up for a disk copy the workspace can't hold changes no
     // tree entry, and is listed all the same.
     if (taken.adopt || taken.mode === 'adopt' || (bi && taken.intent !== undefined)) {
-      const kept = decide(d, s, pIn, bi, branchId, false, readOnly);
+      const kept = decide(d, s, pIn, bi, branchId, false);
       if (WORKSPACE_KEPT.has(kept.state)) taken.discards = kept.state;
       if (taken.adopt && kept.prior) taken.prior = kept.prior;
     }
@@ -878,19 +874,7 @@ function decide(
     return verdict({ state: 'synced', ...(mode ? { mode } : {}), ...(mode === 'adopt' ? { op: 'modified' as const } : {}), ...(stale ? { p: agreed } : {}), ...settles });
   }
 
-  // On a read-only mount, an entry nothing records as the workspace's own work
-  // is taken for an old copy of disk's file, so disk is adopted, over the
-  // conflict an earlier version recorded for it too. A store origin says it is
-  // such work, from when the mount took writes: a tool write sets it wherever
-  // P is unknown, beside a recorded conflict included, and acceptRoot on a
-  // read-only mount sets it for the selected branch's drafts. A draft from
-  // before the evidence, or whose evidence was cleared any other way (a
-  // changed mount path, acceptRoot while the mount took writes), has none, and
-  // gives way.
-  if (readOnly && p === undefined && s && d.kind === 'file' && bi?.origin !== 'store' &&
-    (bi?.conflict === undefined || bi.conflict.kind === 'unknown-provenance')) return adoptDisk(d, s);
-
-  // Any other recorded conflict stays until it is resolved explicitly or disk and store converge.
+  // A recorded conflict stays until it is resolved explicitly or disk and store converge.
   if (bi?.conflict) return verdict({ state: 'conflict' });
 
   if (p?.kind === 'interrupted' || uncaptured) return verdict({ state: 'conflict', conflict: 'interrupted' });
@@ -1179,7 +1163,7 @@ export async function reconcilePass(
     const s = storeSide(store.treeGet(mount.treeStateId, path));
     const p = agreement.get(mount.name, path);
     const bi = mount.intents.get(path);
-    const verdict = decide(d, s, p, bi, branchId, opts.adopt?.(path) === true, mount.readOnly);
+    const verdict = decide(d, s, p, bi, branchId, opts.adopt?.(path) === true);
     planned.push({ path, verdict, d, s, p, bi });
   }
 
@@ -1521,7 +1505,7 @@ export async function pushPaths(
     const s = storeSide(store.treeGet(mount.treeStateId, path));
     const p = agreement.get(mount.name, path);
     const bi = mount.intents.get(path);
-    const v = decide(d, s, p, bi, branchId, false, mount.readOnly);
+    const v = decide(d, s, p, bi, branchId, false);
     // Where disk has deleted a file the workspace holds, a sync takes the
     // deletion, which removes the workspace's copy, and a forced push writes
     // the workspace's copy back: there is no disk copy to adopt or overwrite.

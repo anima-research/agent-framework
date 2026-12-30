@@ -170,8 +170,8 @@ export const ROOT_REPLACED =
   'if you don\'t know why it changed, whoever runs this host can say, and can reconnect a drive or put back a directory moved aside';
 export const ROOT_ON_ANOTHER_DEVICE =
   'the mount root has the inode disk last agreed with, but another device number, as when a reboot renumbers a volume; ' +
-  'you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true, which overwrites nothing on disk, nor in the workspace, except that a read-only mount takes disk\'s copy of a file the workspace hasn\'t changed; ' +
-  'if the sync then takes in many changed files, or ls shows many conflicts or files missing from disk, it may be another volume mounted at the same place, so check with whoever runs this host before you materialize';
+  'you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true, which overwrites nothing in the workspace or on disk; ' +
+  'if ls then shows many conflicts or files missing from disk, it may be another volume mounted at the same place, so check with whoever runs this host before you materialize';
 export const CHANGED = 'it changed while it was observed';
 export const CHANGED_WALK = 'the directory changed while the walk ran';
 export const FILE_CHANGED = 'the file changed while it was read';
