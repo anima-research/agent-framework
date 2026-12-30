@@ -223,7 +223,8 @@ export interface WakeProvenance {
    *  server's connection (MCPL §14.2). */
   routeServerId?: string;
   /** The channels a batch came from, each its registered id and server, in
-   *  the order they first appear, when no event of it addressed the agent:
+   *  the order they first appear, when no event of it addressed the agent
+   *  (an event from outside MCPL for which the gate has no channel aside):
    *  those the host resolved, one or more. A channel some events gave with
    *  its server and others without is listed once each way, since only the
    *  host can tell they're one. A `chat:system` notice counts
@@ -351,7 +352,12 @@ function isMetadataTruthy(value: unknown): boolean {
  * chatter — the framework's own locus rule); else the newest event that
  * names either. An addressed event's resolved route counts as its channel;
  * an ambient one's doesn't. Channel, author and addressed all come from
- * that one event, so they can never disagree. A `chat:system` notice is
+ * that one event, so they can never disagree. An addressed event from outside
+ * MCPL for which the gate has no channel (an `external-message`, a module's
+ * event: the framework gives it none, whatever their metadata says) outranks
+ * ambient ones when it names its author, but not an addressed one from MCPL,
+ * and it leaves the batch its `batchChannels`: it gives the reply no channel,
+ * so it takes none away. A `chat:system` notice is
  * never chosen for the batch's route, channel or addressed flag, even one
  * addressed by its place (a pin in a DM), since a notice never decides where
  * the agent's speech goes; a coalesced render whose latest occurrence is a
@@ -364,6 +370,8 @@ export function wakeProvenance(events: PendingEvent[]): WakeProvenance | undefin
   const said = events.filter((e) => !e.systemNotice);
   let newest: PendingEvent | undefined;
   let newestAddressed: PendingEvent | undefined;
+  let newestAddressedNowhere: PendingEvent | undefined;
+  const nowhere = (e: PendingEvent): boolean => !e.eventType.startsWith('mcpl:') && !e.channelId && !e.routeChannelId;
   for (const e of said) {
     // A resolved route counts as naming a channel only for an ADDRESSED
     // event: a push whose origin declares only `mcplChannelId` (no raw
@@ -374,10 +382,13 @@ export function wakeProvenance(events: PendingEvent[]): WakeProvenance | undefin
     // that names its channel and author.
     if (!e.channelId && !e.authorId && !(e.addressed && e.routeChannelId)) continue;
     if (!newest || e.timestamp >= newest.timestamp) newest = e;
-    if (e.addressed && (!newestAddressed || e.timestamp >= newestAddressed.timestamp)) newestAddressed = e;
+    if (!e.addressed) continue;
+    if (nowhere(e)) {
+      if (!newestAddressedNowhere || e.timestamp >= newestAddressedNowhere.timestamp) newestAddressedNowhere = e;
+    } else if (!newestAddressed || e.timestamp >= newestAddressed.timestamp) newestAddressed = e;
   }
-  const pick = newestAddressed ?? newest;
-  const channels = said.some((e) => e.addressed) ? [] : batchRoutes(said);
+  const pick = newestAddressed ?? newestAddressedNowhere ?? newest;
+  const channels = said.some((e) => e.addressed && !nowhere(e)) ? [] : batchRoutes(said);
   if (!pick && channels.length === 0) {
     const notice = events.reduce<PendingEvent | undefined>(
       (n, e) => (e.systemNotice && e.authorId && (!n || e.timestamp >= n.timestamp) ? e : n), undefined);

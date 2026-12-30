@@ -891,7 +891,8 @@ export interface InferenceRequest {
   wakeChannelId?: string;
   /**
    * Framework-set on a gate wake whose batch held no message that addressed
-   * the agent, and which so took no route: the channels its messages came
+   * the agent (an `external-message` or module event, for which the gate has
+   * no channel, aside), and which so took no route: the channels its messages came
    * from (a `chat:system` notice names none, unless it's a coalesced
    * render's latest occurrence), each once. A start merged from several
    * requests carries every one's channels, or, when any of them comes from
