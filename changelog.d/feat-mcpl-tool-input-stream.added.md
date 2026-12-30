@@ -9,7 +9,7 @@
   only turns that offer one ask membrane for argument fragments. Native tool
   mode only. A round the tool result guard may still discard streams
   nothing: with the guard on, only a call in the first round of a turn
-  streams. On a membrane before 0.10.0 nothing streams, and before the
-  release with `ToolDefinition.eagerInputStreaming` an argument arrives in
-  one chunk just before the call. An operator turns it off for a server
+  streams. On a membrane before 0.10.0 nothing streams, and on Bedrock
+  nothing does before 0.11.0. On Anthropic with a 0.10 membrane an argument
+  arrives in one chunk just before the call. An operator turns it off for a server
   with `disabledCapabilities: ['toolInput.streaming']`.

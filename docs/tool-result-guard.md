@@ -58,9 +58,10 @@ message is the round's results and they don't fit together with their call and
 every message between the two, context-manager refuses the compile rather than
 leave the call out, and no retry is sent: a framework-driven turn ends with
 `over_budget`, and a direct `Agent.runInference` rejects with
-`OverBudgetError`. The results stay withheld. With the direct API, messages
-that arrive after the round's call can enter the window between it and its
-results, and count too.
+`OverBudgetError`. The results stay withheld. With the direct API, a row
+stored in the agent's context manager enters the window only when an inference
+ends. So rows stored before the round's first request also sit between its call
+and its results, as do messages that arrive after the call, and they count too.
 
 The guard takes precedence over Membrane's unchanged-input refusal retries
 for a pending batch and its recovery attempt. A second refusal stops this

@@ -672,9 +672,10 @@ off for a server. The tool is sent to the provider with membrane's
 membrane for argument fragments only when it offers such a tool. Native tool
 mode with membrane's Anthropic or Bedrock adapter only: elsewhere the call
 arrives whole, as before. So it does on a membrane before 0.10.0, which
-reports no fragments. A membrane before `ToolDefinition.eagerInputStreaming`
-reports them without asking the provider for eager input, so an argument
-arrives in one chunk, just before the call. Fragments are never traced.
+reports no fragments, and with the Bedrock adapter before 0.11.0. With the
+Anthropic adapter, a 0.10 membrane reports them without asking the provider
+for eager input, so an argument arrives in one chunk, just before the call.
+Fragments are never traced.
 
 A round the tool result guard may still discard streams nothing. With the
 guard on for an agent (`toolResultGuard`), that is every round that follows

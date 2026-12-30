@@ -156,8 +156,8 @@ export interface AgentContextParams {
    *  newest messages that fit, and windowed passthrough returns the newest
    *  message though it is larger than the budget. Where the newest is a tool
    *  result, both count it with every message back to its call: if those don't
-   *  fit together, passthrough keeps none, and windowed passthrough returns
-   *  them all. */
+   *  fit together, passthrough keeps no conversation message (system changes
+   *  still come back), and windowed passthrough returns them all. */
   maxTokens?: number;
 }
 
