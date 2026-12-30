@@ -1067,7 +1067,10 @@ for (const [fallback, again] of [['close', false], ['mcp-only', false], ['mcp-on
 }
 
 // An operator's disconnect, restart or connect can change the configuration a
-// batch was accepted under, so what was recorded at a drop goes with it.
+// batch was accepted under, so what was recorded at a drop goes with it. (A
+// disconnect removes the configuration too, which alone drops the batch.)
+const recorded = (f: Fixture) => (f.framework as unknown as { lostMcplAuthority?: Map<string, unknown> }).lostMcplAuthority?.has('editor')
+  || !!(editorOf(f) as { lostAuthority?: unknown } | null)?.lostAuthority;
 const withoutPush = (f: Fixture) => ({ id: 'editor', url: `ws://127.0.0.1:${f.port}`, enabledFeatureSets: ['doc'], disabledCapabilities: ['pushEvents'] });
 for (const [what, act] of [
   ['disconnected', (f: Fixture) => f.framework.disconnectMcplServer('editor')],
@@ -1096,6 +1099,7 @@ for (const [what, act] of [
       } else {
         await goDown(f);
         await acted(f);
+        assert.equal(recorded(f), false, 'nothing recorded at the drop is left');
         await dropsRevoked(f);
       }
     });

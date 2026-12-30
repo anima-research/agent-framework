@@ -623,13 +623,14 @@ is withdrawn: a batch that lacks one is dropped, and one that has it back by the
 isn't. Until a disconnected server's next policy exchange ends, the host checks
 against what the server had when it dropped: what its new declaration takes away
 on reconnect is gone at once, and what it adds waits for the server to accept the
-policy. Nothing is kept from a drop once the server ends that exchange without a
-grant, an operator disconnects, restarts or connects it, or the host restarts: a
-turn assembled before the server has its grant (and channel) again drops the
-batch. Each render describes what changed since the one before it, so neither a
-later render nor a notice replaces an earlier render the model hasn't read: the
-newer render lands after it, and a retraction or a later plain occurrence
-withdraws the unread renders, newest first.
+policy, as does anything it sends before then, a channel's removal included.
+Nothing is kept from a drop once the server ends that exchange without a grant,
+an operator disconnects (or closes its tab), restarts or connects it, or the host
+restarts: a turn assembled before the server has its grant (and channel) again
+drops the batch. Each render describes what changed since the one before it, so
+neither a later render nor a notice replaces an earlier render the model hasn't
+read: the newer render lands after it, and a retraction or a later plain
+occurrence withdraws the unread renders, newest first.
 
 Plain content stays in context and is delivered on arrival through the ordinary
 channel/push path; the host only remembers where it landed. "Unread" means:
