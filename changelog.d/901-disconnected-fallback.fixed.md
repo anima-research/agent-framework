@@ -4,6 +4,7 @@
   had been revoked, and neither that turn nor one after a reconnect showed it.
   The same holds for a server that drops during the render, one that isn't set
   to reconnect, and one that has reconnected but not finished its policy
-  exchange. A push whose grant, feature set or channel was withdrawn before
-  the disconnect is still dropped, as is one whose server the operator
-  disconnected or restarted, or that is down when the host starts.
+  exchange. A push whose grant, feature set or channel was withdrawn is still
+  dropped. As before, so is one whose server is down after a restart of the
+  host or after an operator disconnected, restarted or connected it, and one
+  whose server's policy exchange ended without a grant.

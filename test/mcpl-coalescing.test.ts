@@ -959,26 +959,31 @@ for (const [what, manifest] of [
   }
 }
 
-for (const fallback of ['close', 'mcp-only'] as const) {
-  test(`a batch whose server reconnected and refused the policy, with fallback ${fallback}, is dropped (#901)`, async (t) => {
+for (const [fallback, again] of [['close', false], ['mcp-only', false], ['mcp-only', true]] as const) {
+  test(`a batch whose server reconnected and refused the policy, with fallback ${fallback},${again ? ' then dropped again,' : ''} is dropped (#901)`, async (t) => {
     const f = await fixture(reconnecting); t.after(f.close);
     await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true }));
     const refused = new Promise<void>((resolve) => { f.framework.onTrace((e) => { if (e.type === 'mcpl:policy-refused') resolve(); }); });
     f.answer('featureSets/update', () => ({ accepted: false, fallback }));
     f.disconnect();
     await settles(refused, 'the refusal');
+    if (again) await goDown(f);
     await dropsRevoked(f);
   });
 }
 
-// The operator's own teardown isn't a disconnect: the configuration a batch
-// was accepted under goes with it, so its batch is dropped, as is one the
-// host brings back after its own restart while the server is down.
+// An operator's disconnect, restart or connect can change the configuration a
+// batch was accepted under, so what was recorded at a drop goes with it.
 for (const [what, act] of [
   ['disconnected', (f: Fixture) => f.framework.disconnectMcplServer('editor')],
   ['restarted', (f: Fixture) => f.framework.restartMcplServer('editor')],
+  ['connected with pushEvents denied', (f: Fixture) => f.framework.connectMcplServer({
+    id: 'editor', url: `ws://127.0.0.1:${f.port}`, enabledFeatureSets: ['doc'], disabledCapabilities: ['pushEvents'],
+  })],
 ] as const) {
   for (const state of ['rendering', 'down', 'closed for good'] as const) {
+    // Only a server that closed for good leaves its id free to connect.
+    if (what.startsWith('connected') && state !== 'closed for good') continue;
     test(`a batch whose server the operator ${what} while it was ${state} is dropped (#901)`, async (t) => {
       const f = await fixture(state === 'closed for good' ? {} : reconnecting); t.after(f.close);
       const asked = renderAsked(f);
@@ -1000,10 +1005,9 @@ for (const [what, act] of [
   }
 }
 
-test("a batch the host restored while its server is down is dropped, since a revocation before the restart isn't known (#901)", async (t) => {
-  const f = await fixture(reconnecting); t.after(f.close); await f.register();
-  await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true, channelId: 'chat' }));
-  await f.send('channels/changed', { removed: ['chat'] });
+test("a batch the host restored while its server is down is dropped, since a revocation before the restart wouldn't be known (#901)", async (t) => {
+  const f = await fixture(reconnecting); t.after(f.close);
+  await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true }));
   await f.framework.stop();
   f.online(false);
   await f.create();

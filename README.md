@@ -617,13 +617,15 @@ edit → delete that nobody read leaves no trace. `deferred: true` (push only)
 holds a batch of notices outside context and asks the server for the content
 with `push/render` when a turn is assembled. If the render fails or times out,
 or the server is disconnected then, the content of the latest notice is
-delivered instead, and the batch isn't rendered later. A batch whose grant,
-feature set or channel was withdrawn is dropped, and so is one whose server was
-stopped by the operator, or hasn't connected since the host started. Each
-render describes what changed since the one before it, so neither a later render nor a notice replaces an
-earlier render the model hasn't read: the newer render lands after it, and a
-retraction or a later plain occurrence withdraws the unread renders, newest
-first.
+delivered instead, and the batch isn't rendered later. A batch is dropped if its
+grant, feature set or channel was withdrawn, or if the server reconnected and
+its policy exchange ended without a grant. It's also dropped if the server was
+disconnected on purpose, restarted or connected anew, or the host restarted, and
+a turn is assembled before the server has its grant (and channel) again. Each
+render describes what changed since the one before it, so neither a later render
+nor a notice replaces an earlier render the model hasn't read: the newer render
+lands after it, and a retraction or a later plain occurrence withdraws the
+unread renders, newest first.
 
 Plain content stays in context and is delivered on arrival through the ordinary
 channel/push path; the host only remembers where it landed. "Unread" means:
