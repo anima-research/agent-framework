@@ -11,12 +11,14 @@
  * nothing downstream may grant, admit, or authorize based on a tag.
  */
 
-/** Normative core closure edges (§16.3). Closed vocabulary — chat:* only. */
-const CORE_IMPLIES: Readonly<Record<string, readonly string[]>> = {
-  'chat:mention': ['chat:addressed'],
-  'chat:reply': ['chat:addressed'],
-  'chat:dm': ['chat:addressed', 'chat:private'],
-};
+/** Normative core closure edges (§16.3). Closed vocabulary — chat:* only.
+ *  A Map: a tag is any text, `constructor` included, which an object literal
+ *  would answer with a property it inherits. */
+const CORE_IMPLIES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['chat:mention', ['chat:addressed']],
+  ['chat:reply', ['chat:addressed']],
+  ['chat:dm', ['chat:addressed', 'chat:private']],
+]);
 
 /**
  * RFC-001 core tags that mark a message as being ABOUT the conversation
@@ -93,7 +95,7 @@ export function expandCoreTags(tags: readonly string[] | undefined): string[] {
   };
   for (const t of tags) {
     add(t);
-    for (const implied of CORE_IMPLIES[t] ?? []) add(implied);
+    for (const implied of CORE_IMPLIES.get(t) ?? []) add(implied);
   }
   if (seen.has('chat:addressed') && seen.has('chat:ambient')) {
     const i = out.indexOf('chat:ambient');

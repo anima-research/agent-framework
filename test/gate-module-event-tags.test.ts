@@ -7,9 +7,12 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { FrameworkConfig } from '../src/types/framework.js';
 import type { EventResponse, Module, ModuleContext, ProcessEvent, ToolDefinition, ToolResult } from '../src/types/index.js';
-import { fixture } from './helpers/coalescing-fixture.js';
+import { eventually, fixture } from './helpers/coalescing-fixture.js';
 import { AMBIENT, MENTION, find, incoming, internals, registerOpen, settle } from './helpers/admission.js';
 
 /** Stores each event's text and asks for a wake, as a surface's module does. */
@@ -20,11 +23,14 @@ class Surface implements Module {
   getTools(): ToolDefinition[] { return []; }
   async handleToolCall(): Promise<ToolResult> { return { success: false, error: 'none', isError: true }; }
   async onProcess(event: ProcessEvent): Promise<EventResponse> {
-    if (!SHAPES.some(([, type]) => type === event.type)) return {};
+    if (event.type !== CUSTOM && !SHAPES.some(([, type]) => type === event.type)) return {};
     const { content } = event as unknown as { content: string };
     return { addMessages: [{ participant: 'user', content: [{ type: 'text', text: content }] }], requestInference: true };
   }
 }
+
+/** A module's own event type, named as MCPL's are. */
+const CUSTOM = 'mcpl:custom';
 
 /** Each kind of event, and where it carries its tags. */
 const SHAPES: Array<[string, string, (tags: unknown) => Record<string, unknown>]> = [
@@ -34,8 +40,8 @@ const SHAPES: Array<[string, string, (tags: unknown) => Record<string, unknown>]
   ['a module event with a tags field', 'notes:new', (tags) => ({ source: 'notes', tags })],
 ];
 
-const host = (policies: unknown[], fallback = 'skip') => fixture({
-  framework: { gate: { onboarding: false, config: { default: fallback, policies } }, modules: [new Surface()] } as unknown as Partial<FrameworkConfig>,
+const host = (policies: unknown[], fallback = 'skip', configPath?: string) => fixture({
+  framework: { gate: { onboarding: false, config: { default: fallback, policies }, ...(configPath ? { configPath } : {}) }, modules: [new Surface()] } as unknown as Partial<FrameworkConfig>,
 });
 type Host = Awaited<ReturnType<typeof host>>;
 
@@ -81,15 +87,17 @@ describe('the gate reads the tags of events that are not from an MCPL server (#4
     });
   }
 
-  /** The wake request of a batch: one message in the channel `room`, then an addressed external-message. */
-  async function mixedBatch(roomTags: string[]): Promise<Record<string, unknown>> {
+  type Said = (f: Host) => Promise<void>;
+  const inRoom = (tags: string[]): Said => async (f) => { await incoming(f, 'room', 'r1', 'in the room', tags); };
+  const outside = (tags: string[], type = 'external-message'): Said => async (f) => {
+    push(f, type, 'from outside', { source: 'bridge', metadata: { tags, authorId: 'U9' } });
+  };
+  /** The wake request of one batch holding the two events, in this order. */
+  async function mixedBatch(first: Said, second: Said): Promise<Record<string, unknown>> {
     const f = await host([{ name: 'batch', match: {}, behavior: { debounce: 60_000 } }]);
     try {
       await registerOpen(f, 'room');
-      await incoming(f, 'room', 'r1', 'in the room', roomTags);
-      await settle(f);
-      push(f, 'external-message', 'for you', { source: 'bridge', metadata: { tags: ['chat:addressed'], authorId: 'U9' } });
-      await settle(f);
+      for (const said of [first, second]) { await said(f); await settle(f); }
       const gate = internals(f).eventGate as unknown as { debounceTimers: Map<string, { timer: NodeJS.Timeout; events: unknown[] }>; fireDebounce(name: string): void };
       const batch = gate.debounceTimers.get('batch')!;
       assert.equal(batch.events.length, 2, 'premise: one batch holds both');
@@ -100,17 +108,28 @@ describe('the gate reads the tags of events that are not from an MCPL server (#4
     } finally { await f.close(); }
   }
 
-  it('an addressed one leaves the batch\'s reply to the channel of an MCPL mention', async () => {
-    const request = await mixedBatch(MENTION);
-    assert.equal(request.channelId, 'room');
-    assert.equal(request.addressed, true);
-    assert.equal(request.counterparty, 'editor:user:U1', 'the author is that mention\'s too');
+  for (const type of ['external-message', CUSTOM]) {
+    it(`an addressed ${type} leaves the batch's reply to the channel of an MCPL mention`, async () => {
+      const request = await mixedBatch(inRoom(MENTION), outside(['chat:addressed'], type));
+      assert.equal(request.channelId, 'room');
+      assert.equal(request.addressed, true);
+      assert.equal(request.counterparty, 'editor:user:U1', 'the author is that mention\'s too');
+    });
+  }
+
+  it('an addressed one leaves an ambient batch its channels, and is the wake\'s author, whichever came last', async () => {
+    const [room, bridge] = [inRoom(AMBIENT), outside(['chat:addressed'])];
+    for (const [first, second] of [[room, bridge], [bridge, room]] as const) {
+      const request = await mixedBatch(first, second);
+      assert.deepEqual(request.wakeChannels, [{ serverId: 'editor', channelId: 'room' }]);
+      assert.equal(request.counterparty, 'bridge:user:U9');
+    }
   });
 
-  it('an addressed one leaves an ambient batch its channels, and is the wake\'s author', async () => {
-    const request = await mixedBatch(AMBIENT);
+  it('one tagged chat:system is a notice: a batch keeps the author of its message', async () => {
+    const request = await mixedBatch(inRoom(AMBIENT), outside(['chat:system']));
     assert.deepEqual(request.wakeChannels, [{ serverId: 'editor', channelId: 'room' }]);
-    assert.equal(request.counterparty, 'bridge:user:U9');
+    assert.equal(request.counterparty, 'editor:user:U1');
   });
 
   it('tags in both places are read together, addressed winning over ambient', async () => {
@@ -126,6 +145,33 @@ describe('the gate reads the tags of events that are not from an MCPL server (#4
     try {
       assert.equal(await wakes(f, 'external-message', 'one text', { source: 'bridge', metadata: { tags: 'chat:addressed' } }), false);
       assert.equal(await wakes(f, 'external-message', 'mixed', { source: 'bridge', metadata: { tags: [7, null, 'chat:addressed'] } }), true);
+    } finally { await f.close(); }
+  });
+
+  it('gate.js is given `tags` for an event that has some, and no such key for one that has none', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gate-tags-'));
+    writeFileSync(join(dir, 'gate.js'), "export default (e) => Object.hasOwn(e, 'tags') ? (e.tags?.includes('chat:addressed') ? 'always' : 'skip') : null;");
+    const f = await host([], 'always', join(dir, 'gate.json'));
+    try {
+      const { eventGate } = internals(f) as unknown as { eventGate: { gateScript: { timeoutMs: number }; getStatus(): { script: { ready: boolean; runs: number; errors: number; timeouts: number } } } };
+      eventGate.gateScript.timeoutMs = 10_000; // a loaded machine isn't what's tested
+      await eventually(() => eventGate.getStatus().script.ready, 'gate.js loaded');
+      let runs = 0;
+      for (const [what, type, tagged] of SHAPES) {
+        for (const none of [undefined, [], 'chat:ambient']) assert.equal(await wakes(f, type, `${what}: ${JSON.stringify(none)}`, tagged(none)), true, `${what}, tags ${JSON.stringify(none)}: the default decides`);
+        assert.equal(await wakes(f, type, `${what}, ambient`, tagged(['chat:ambient'])), false);
+        assert.equal(await wakes(f, type, `${what}, a mention`, tagged(['chat:mention'])), true);
+        runs += 5;
+      }
+      const { script } = eventGate.getStatus();
+      assert.deepEqual([script.runs, script.errors, script.timeouts], [runs, 0, 0], 'the script was asked about every event');
+    } finally { await f.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a tag named as a property every object has is a tag like any other', async () => {
+    const f = await host([{ name: 'addressed', match: { tagsAll: ['chat:addressed', 'constructor', '__proto__'] }, behavior: 'always' }]);
+    try {
+      assert.equal(await wakes(f, 'notes:new', 'a mention', { source: 'notes', metadata: { tags: ['constructor', '__proto__', 'chat:mention'] } }), true);
     } finally { await f.close(); }
   });
 

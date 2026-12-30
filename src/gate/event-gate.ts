@@ -371,7 +371,7 @@ export function wakeProvenance(events: PendingEvent[]): WakeProvenance | undefin
   let newest: PendingEvent | undefined;
   let newestAddressed: PendingEvent | undefined;
   let newestAddressedNowhere: PendingEvent | undefined;
-  const nowhere = (e: PendingEvent): boolean => !e.eventType.startsWith('mcpl:') && !e.channelId && !e.routeChannelId;
+  const nowhere = (e: PendingEvent): boolean => !MCPL_GATE_EVENT_TYPES.includes(e.eventType) && !e.channelId && !e.routeChannelId;
   for (const e of said) {
     // A resolved route counts as naming a channel only for an ADDRESSED
     // event: a push whose origin declares only `mcplChannelId` (no raw

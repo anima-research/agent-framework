@@ -3500,7 +3500,9 @@ function isOrganizationAccelerationRateLimit(error: Error): error is MembraneErr
  *
  * An event names its tags in `metadata.tags`, as an `external-message` or
  * `api:message` does, or in a `tags` field of its own, as a module's event
- * may. The gate is given both, expanded as an MCPL event's are.
+ * may. The gate is given both, expanded as an MCPL event's are. An event
+ * with no tag in either has no `tags` key, which `gate.js` could tell from
+ * one that is undefined.
  */
 function extractGateFields(event: ProcessEvent): {
   content: string;
@@ -3531,11 +3533,9 @@ function extractGateFields(event: ProcessEvent): {
   const paths = Array.isArray(rec.paths)
     ? rec.paths.filter((p): p is string => typeof p === 'string')
     : undefined;
-  const tagLists = [rec.tags, metadata.tags].filter((list): list is unknown[] => Array.isArray(list));
-  const tags = tagLists.length > 0
-    ? expandCoreTags(tagLists.flat().filter((t): t is string => typeof t === 'string'))
-    : undefined;
-  return { content, metadata, mount, paths, tags };
+  const tags = expandCoreTags([rec.tags, metadata.tags].flatMap((list: unknown): unknown[] => (Array.isArray(list) ? list : []))
+    .filter((t): t is string => typeof t === 'string'));
+  return { content, metadata, mount, paths, ...(tags.length > 0 ? { tags } : {}) };
 }
 
 /**

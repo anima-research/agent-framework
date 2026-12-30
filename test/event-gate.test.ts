@@ -1076,6 +1076,21 @@ describe('asShouldTriggerCallback', () => {
     assert.strictEqual(cb('hello', { eventType: 'mcpl:push-event', serverId: 'zulip' }), true);
     assert.strictEqual(cb('hello', { eventType: 'mcpl:push-event', serverId: 'discord' }), false);
   });
+
+  it("an event whose eventType isn't text doesn't lose the batch its wake", (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const path = writeConfig('callback-odd-type.json', {
+      policies: [{ name: 'chat', match: {}, behavior: { debounce: 100 } }],
+      default: 'skip',
+    });
+    const { gate, inferenceRequests } = makeGate(path);
+    const cb = gate.asShouldTriggerCallback();
+    cb('for you', { eventType: 'mcpl:channel-incoming', serverId: 'discord', channelId: 'discord:g:room', authorId: '5', tags: ['chat:addressed'] });
+    cb('odd', { eventType: 7, serverId: 'odd', authorId: '6', tags: ['chat:addressed'] });
+    t.mock.timers.tick(150);
+    assert.strictEqual(inferenceRequests.length, 1);
+    assert.strictEqual(inferenceRequests[0].routeChannelId, 'discord:g:room');
+  });
 });
 
 // ---------------------------------------------------------------------------
