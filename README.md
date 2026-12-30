@@ -836,8 +836,8 @@ are registered for every agent, MCPL or none, unless a module holds the name.
   - **Covered:** MCPL channel messages and push events (admission; a deferred
     coalesced push is decided once, at its wake, and a suppressed batch is
     stored at once; a batch's row follows its latest occurrence, as its wake
-    does, unless the batch holds an addressed occurrence, when it's shown), a module's events (every message its responses add, and
-    every wake they ask for, the event decided once, by the first response that
+    does, unless the batch holds an addressed occurrence, when it's shown), a module's events, except any whose type
+    starts with `mcpl:` (every message its responses add, and every wake they ask for, the event decided once, by the first response that
     adds messages or asks to wake every agent, so a wake only for agents it
     names, asked before that, is let by; its tags are those in its `tags`
     field and its `metadata.tags`),
