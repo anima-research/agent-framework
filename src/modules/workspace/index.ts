@@ -1520,7 +1520,8 @@ export class WorkspaceModule implements Module {
         // mountpoint at the next start would read as every file deleted.
         // Such a store gains its evidence from its first pass instead: a
         // file disk agrees with is recorded, and anything else is a conflict
-        // or unknown provenance, never an adoption.
+        // or unknown provenance, never an adoption, but for a read-only
+        // mount, which takes disk's copy where disk has one.
         // watcherReadyAt intentionally not restored — each session must
         // observe its own watcher attach, otherwise a stale timestamp
         // would hide a new-session attach failure.
@@ -2172,7 +2173,8 @@ export class WorkspaceModule implements Module {
               description: 'Take each mount\'s root as it is now when it is not the directory disk last agreed with: '
                 + 'a directory replaced on purpose, or a drive that came back under a new device number (default false). '
                 + 'What was recorded about the old one is set aside, so every file is compared afresh: a file disk '
-                + 'and the workspace agree on agrees again, a differing one is a conflict, and a workspace file the '
+                + 'and the workspace agree on agrees again, a differing one is a conflict (on a read-only mount, '
+                + 'disk\'s copy is taken instead, unless the workspace changed the file), and a workspace file the '
                 + 'root lacks stays in the workspace. Not with path. Leave it off while a drive is merely unplugged: '
                 + 'its empty mountpoint would become the root.',
             },
@@ -6658,7 +6660,10 @@ export class WorkspaceModule implements Module {
   /**
    * Take the mount's root as it is now (acceptRoot), when it is a directory
    * other than the one disk last agreed under. Its evidence is set aside:
-   * it described another directory. Returns whether a root was accepted.
+   * it described another directory. On a read-only mount, where disk is
+   * adopted over an entry nothing accounts for, what that evidence shows as
+   * the workspace's own on this branch is marked as store origin first.
+   * Returns whether a root was accepted.
    */
   private async acceptRootUnlocked(mount: MountState): Promise<boolean> {
     const runtime = await this.runtime(mount);
@@ -6667,6 +6672,10 @@ export class WorkspaceModule implements Module {
     const agreement = this.agreementOrThrow();
     const recorded = agreement.rootIdentity(mount.config.name);
     if (recorded && sameRootIdentity(recorded, found.identity, found.bornFixed)) return false;
+    if (recorded && mount.config.mode === 'read-only') {
+      const intents = this.intents.get(mount.config.name)!;
+      for (const path of this.entriesByEvidence(mount).owed) intents.update(path, (cur) => ({ ...cur, origin: 'store' }));
+    }
     if (recorded) agreement.acceptRoot(mount.config.name, found.identity);
     else agreement.recordRootIdentity(mount.config.name, found.identity);
     agreement.barrier();

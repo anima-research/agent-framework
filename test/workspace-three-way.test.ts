@@ -7378,6 +7378,66 @@ describe('on-agent-action', () => {
       + "Sync the path to keep disk's copy and give up the workspace's. The mount is read-only, so nothing writes the workspace's copy to disk.");
   });
 
+  test("on a read-only mount, a copy from before the evidence gives way to disk's, for a read and for a sync of the mount", async (t) => {
+    const env = new Env(t);
+    const m = await env.open({ mode: 'read-only' });
+    for (const path of ['read.txt', 'synced.txt', 'bin.dat']) env.legacyEntry(path, 'old\n');
+    env.writeDisk('read.txt', 'new\n');
+    env.writeDisk('synced.txt', 'new\n');
+    env.writeDisk('bin.dat', Buffer.from([0, 1, 2, 0xff]));
+
+    const data = await call(m, 'read', { path: 'work/read.txt' });
+    assert.equal(data.content, '     1\tnew');
+    assert.doesNotMatch(String(data.note), /conflict|Sync the path/);
+
+    await call(m, 'sync', {});
+    assert.equal(storedOf(env, 'synced.txt'), 'new\n');
+    assert.equal(storedOf(env, 'bin.dat'), null, "a copy the workspace can't hold leaves no old one behind");
+    const entries = await listing(m);
+    assert.deepEqual(['read.txt', 'synced.txt', 'bin.dat'].map((p) => entries.get(p)?.state), ['synced', 'synced', 'disk-only']);
+
+    // Agreed now, so a later change on disk is taken in as any other is.
+    env.writeDisk('read.txt', 'newer\n');
+    assert.equal(await contentOf(m, 'read.txt'), 'newer\n');
+  });
+
+  test('an unknown-provenance conflict already in the store clears on a read-only mount, at the next pass', async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    env.legacyEntry('a.txt', 'old\n');
+    env.writeDisk('a.txt', 'new\n');
+    assert.equal((await entryOf(m, 'a.txt'))?.conflict?.kind, 'unknown-provenance');
+    // A mount that takes writes keeps it: the copy may be a draft.
+    await call(m, 'sync', {});
+    assert.equal(storedOf(env, 'a.txt'), 'old\n');
+
+    m = await env.restart(m, { mode: 'read-only' });
+    assert.ok(env.store.treeGet('workspace/work/intent', 'a.txt'), 'the conflict is still recorded');
+    const data = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(data.content, '     1\tnew');
+    assert.doesNotMatch(String(data.note), /conflict|Sync the path/);
+    assert.equal(env.store.treeGet('workspace/work/intent', 'a.txt'), null, 'and its record is gone');
+    assert.equal(await stateOf(m, 'a.txt'), 'synced');
+  });
+
+  test("a read-only mount keeps what the agent wrote while the mount took writes, over a recorded unknown-provenance conflict too", async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    env.legacyEntry('edited.txt', 'old\n');
+    env.writeDisk('edited.txt', 'new\n');
+    assert.equal((await entryOf(m, 'edited.txt'))?.conflict?.kind, 'unknown-provenance');
+    await call(m, 'write', { path: 'work/edited.txt', content: "the agent's\n" });
+    await call(m, 'write', { path: 'work/created.txt', content: "the agent's\n" });
+    env.writeDisk('created.txt', 'from a shell\n');
+
+    m = await env.restart(m, { mode: 'read-only' });
+    await call(m, 'sync', {});
+    const entries = await listing(m);
+    assert.equal(entries.get('edited.txt')?.conflict?.kind, 'unknown-provenance');
+    assert.equal(entries.get('created.txt')?.conflict?.kind, 'store-origin-collision');
+    for (const path of ['edited.txt', 'created.txt']) assert.equal(storedOf(env, path), "the agent's\n", path);
+  });
+
   test("a read of a file the workspace doesn't hold, whose disk check gives up, says disk couldn't be checked", async (t) => {
     const env = new Env(t);
     const m = await env.open();
@@ -8156,6 +8216,23 @@ describe('the mount root', () => {
     assert.equal(again.rootsAccepted, undefined, 'the recorded root is not accepted twice');
   });
 
+  test('acceptRoot on a read-only mount takes the new root\'s copies, and keeps a draft from when the mount took writes', async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    await seedSynced(env, m, 'agreed.txt', 'v1');
+    await seedSynced(env, m, 'drafted.txt', 'v1');
+    await call(m, 'write', { path: 'work/drafted.txt', content: 'a draft' });
+    m = await env.restart(m, { mode: 'read-only' });
+    unmount(env);
+    env.writeDisk('agreed.txt', 'v2');
+    env.writeDisk('drafted.txt', 'v2');
+
+    assert.deepEqual((await call(m, 'sync', { mount: 'work', acceptRoot: true })).rootsAccepted, ['work']);
+    assert.equal(await contentOf(m, 'agreed.txt'), 'v2');
+    assert.equal(await contentOf(m, 'drafted.txt'), 'a draft');
+    assert.equal((await entryOf(m, 'drafted.txt'))?.conflict?.kind, 'store-origin-collision');
+  });
+
   test('acceptRoot on an empty directory made in the root\'s place keeps the stored files, and a materialize of each path writes it back', async (t) => {
     const env = new Env(t);
     const m = await env.open();
@@ -8461,7 +8538,7 @@ describe('the mount root', () => {
     await call(m, 'write', { path: 'work/c.txt', content: 'C, a draft' });
 
     assert.equal(ROOT_REPLACED, 'the mount root is not the directory disk last agreed with (an unmounted drive, a directory moved aside, or a replaced one); if you know the directory was replaced, you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true; if you don\'t know why it changed, whoever runs this host can say, and can reconnect a drive or put back a directory moved aside');
-    assert.equal(ROOT_ON_ANOTHER_DEVICE, 'the mount root has the inode disk last agreed with, but another device number, as when a reboot renumbers a volume; you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true, which overwrites nothing in the workspace or on disk; if ls then shows many conflicts or files missing from disk, it may be another volume mounted at the same place, so check with whoever runs this host before you materialize');
+    assert.equal(ROOT_ON_ANOTHER_DEVICE, 'the mount root has the inode disk last agreed with, but another device number, as when a reboot renumbers a volume; you can take it as it is now yourself, by calling sync with this mount and acceptRoot: true, which overwrites nothing on disk, nor in the workspace, except that a read-only mount takes disk\'s copy of a file the workspace hasn\'t changed; if the sync then takes in many changed files, or ls shows many conflicts or files missing from disk, it may be another volume mounted at the same place, so check with whoever runs this host before you materialize');
     const one = (await call(m, 'status', { mount: 'work' })).work;
     assert.deepEqual(one.root, shown({ recorded, now, unavailable: ROOT_ON_ANOTHER_DEVICE }));
     assert.equal(one.canMaterialize, false, 'canMaterialize says what materialize will do');
