@@ -499,6 +499,13 @@ export class McplServerConnection extends EventEmitter {
   /** True once the §5.3 initial policy Request has been answered. */
   policyEstablished = false;
 
+  /** The grant the last transport whose policy exchange ended had when it
+   *  closed: empty if that exchange ended with no grant (noGrantEnd). One
+   *  refused with a `close` fallback leaves it as it was. Undefined until
+   *  such a transport closes. It authorizes nothing the server sends; it says
+   *  whether what the host accepted earlier was still authorized then. */
+  lastGrant: CapabilityGrant | undefined;
+
   /** How this transport's §5.3 policy exchange ended, when it ended with no
    *  grant in force: `unanswered` or `errored` for a policy Request that got
    *  no answer or an error answer, `refused` for a refused policy, `no-mcpl`
@@ -607,6 +614,7 @@ export class McplServerConnection extends EventEmitter {
    * performs a fresh initialize handshake, so authority from the dead epoch
    * must be revoked before the replacement transport is exposed. */
   private resetPolicyForTransportBoundary(): void {
+    if (this.policyEstablished || this.noGrantEnd !== null) this.lastGrant = this.grant;
     this.grant = CapabilityGrant.empty();
     this.policyEstablished = false;
     this.noGrantEnd = null;

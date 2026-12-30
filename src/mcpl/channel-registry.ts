@@ -1332,6 +1332,10 @@ export class ChannelRegistry {
    */
   private channels = new Map<string, ChannelEntry>();
 
+  /** The registered channels their server removed (channels/changed), by
+   *  destinationKey: see isWithdrawnChannel. */
+  private withdrawn = new Set<string>();
+
   /**
    * Each outgoing stream, by `inferenceId`, with the destinations it has
    * started at (destinationKey): the rest of the stream there goes on there,
@@ -1955,6 +1959,7 @@ export class ChannelRegistry {
         // whose id is that number as a string, as it always has.
         const ref = { serverId, channelId: String(channelId) };
         const existed = this.channels.delete(destinationKey(ref));
+        if (existed) this.withdrawn.add(destinationKey(ref));
         this.stopTyping(ref);
         addedResults.push({ id: channelId, accepted: existed, reason: existed ? undefined : 'not registered' });
       }
@@ -2616,6 +2621,14 @@ export class ChannelRegistry {
     return !!entry && !pushPlaceholder(entry);
   }
 
+  /** Whether the server removed this channel and hasn't declared it since. A
+   *  channel can be missing here for another reason, which withdraws nothing:
+   *  after a restart of the host or of the server, until the server registers
+   *  it again. */
+  isWithdrawnChannel(serverId: string, channelId: string): boolean {
+    return this.withdrawn.has(destinationKey({ serverId, channelId })) && !this.isDeclaredChannel(serverId, channelId);
+  }
+
   /** A registered channel's descriptor. Used by the conversation router for
    *  DM classification. */
   getDescriptor(ref: ChannelRef): ChannelDescriptor | undefined {
@@ -2872,6 +2885,7 @@ export class ChannelRegistry {
     for (const [key, entry] of this.channels) {
       if (entry.serverId !== serverId) continue;
       this.channels.delete(key);
+      if (!pushPlaceholder(entry)) this.withdrawn.delete(key); // declared again since
       this.stopTyping(refOf(entry));
     }
     // The default channel's ref stays, as a channels/changed removal leaves

@@ -391,7 +391,9 @@ export interface CoalescerHost<E> {
   wakeToRead(occurrence: CoalescedOccurrence<E>, placement: CoalescingPlacement, allAmbient?: boolean): Promise<void>;
   /** Withdraw unstarted wakes whose sole cause is this subject. */
   cancelWake(subject: string): void;
-  /** The batch's audience still holds the authority it was admitted under. */
+  /** The occurrence still holds the authority it was admitted under. A server
+   *  that is only disconnected hasn't lost it: its batch renders nothing and
+   *  delivers its fallback (§5.3). */
   authorized(occurrence: CoalescedOccurrence<E>): boolean;
   /** Agents that read this occurrence's delivery target (may spawn a fork). */
   audience(occurrence: CoalescedOccurrence<E>): Promise<string[]>;
