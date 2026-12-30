@@ -7406,7 +7406,9 @@ describe('on-agent-action', () => {
     let m = await env.open();
     env.legacyEntry('a.txt', 'old\n');
     env.writeDisk('a.txt', 'new\n');
-    assert.equal(await contentOf(m, 'a.txt'), 'old\n');
+    const writable = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(writable.content, '     1\told');
+    assert.match(writable.note, /^The path is in conflict with disk \(unknown-provenance\): this read shows the workspace's copy\. Sync .* or materialize it with force/);
     await call(m, 'write', { path: 'work/a.txt', content: 'a draft\n' });
 
     m = await env.restart(m, { mode: 'read-only' });
