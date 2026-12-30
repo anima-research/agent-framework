@@ -7569,8 +7569,8 @@ const DISK_READ_OVER_LOST = 'This read shows disk\'s copy. The workspace\'s copy
 
 /** What a read says where it would show disk's copy so, but can't, and shows the workspace's. */
 function storedReadForDisk(why: string): string {
-  return 'This read shows the workspace\'s copy, which may be out of date or hold unpushed edits (conflict: unknown-provenance), so don\'t take it for disk\'s current text. '
-    + `Disk's copy can't be shown: ${sentence(why)} Syncing this path takes disk's state and drops the workspace's copy.`;
+  return 'This read shows the workspace\'s copy, which may be out of date or hold unpushed edits (conflict: unknown-provenance). '
+    + `Disk's copy can't be shown: ${sentence(why)} Syncing this path drops the workspace's copy.`;
 }
 
 function settleConflict(diskNow: PathReport['diskNow'], readOnly: boolean): string {

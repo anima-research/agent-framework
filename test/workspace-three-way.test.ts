@@ -7340,8 +7340,8 @@ describe('on-agent-action', () => {
 
   const DISK_SHOWN = "This read shows disk's copy. The workspace also keeps a different one, which may be out of date or hold unpushed edits "
     + "(conflict: unknown-provenance); grep searches it. Syncing this path drops it and takes disk's state; a whole-mount sync keeps it.";
-  const STORED_SHOWN = (why: string) => "This read shows the workspace's copy, which may be out of date or hold unpushed edits (conflict: unknown-provenance), so don't take it for disk's current text. "
-    + `Disk's copy can't be shown: ${why} Syncing this path takes disk's state and drops the workspace's copy.`;
+  const STORED_SHOWN = (why: string) => "This read shows the workspace's copy, which may be out of date or hold unpushed edits (conflict: unknown-provenance). "
+    + `Disk's copy can't be shown: ${why} Syncing this path drops the workspace's copy.`;
   const IN_DOUBT = /^The path is in conflict with disk \(unknown-provenance\): this read shows the workspace's copy, which may be out of date or hold unpushed edits\. Sync the path to keep disk's copy/;
 
   test("on a read-only mount, a read shows disk's text over a stored copy nothing accounts for, and a file sync, unlike a whole-mount sync, drops that copy", async (t) => {
