@@ -298,6 +298,7 @@ for (const { by, config, why } of restrictions) {
       assert.deepEqual(answers.map((a) => a.success), [false, false, false, false, true]);
       for (const answer of answers.slice(0, 4)) {
         assert.equal(answer.isError, true);
+        assert.equal(answer.refused, undefined, 'no RFC-007 call opened, so none was refused');
         assert.match(answer.error!, why);
       }
       assert.deepEqual(h.effects.map((c) => [c.id, c.callerAgentName]), [['composite', 'assistant'], ['step-allowed', 'assistant']]);

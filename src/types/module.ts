@@ -665,8 +665,9 @@ export interface ModuleContext {
    * that need to act on their own (e.g. subscription GC unsubscribing a noisy
    * channel) rather than asking the agent to call the tool.
    *
-   * No agent's `allowedTools` or `denyToolsAtDispatch` applies, whatever
-   * `callerAgentName` the call carries. A tool that runs other tools for the
+   * The call isn't checked against any agent's `allowedTools` or
+   * `denyToolsAtDispatch`, whatever `callerAgentName` it carries, though a
+   * tool may check its caller itself. A tool that runs other tools for the
    * agent that called it uses `callToolAs` instead.
    */
   callTool(call: ToolCall): Promise<ToolResult>;
@@ -677,21 +678,24 @@ export interface ModuleContext {
    * agent that called it. With `callTool`, such a tool would let the agent
    * reach tools it may not call.
    *
-   * `agentName` is the `callerAgentName` of the call the module is handling.
-   * The call is checked and run as `AgentFramework.executeToolCall` runs one
-   * for that agent: a tool its `allowedTools` leaves out or its
-   * `denyToolsAtDispatch` names doesn't run, and the result is a failure
-   * that says so. Check each result before the next step, since an earlier
-   * step isn't undone. A framework-created agent that is no longer registered
-   * may call nothing, and a name that was never an agent's isn't restricted.
+   * `agentName` is the `callerAgentName` of the call the module is handling;
+   * refuse a call that has none. The call is checked and run as
+   * `AgentFramework.executeToolCall` runs one for that agent: a tool its
+   * `allowedTools` leaves out or its `denyToolsAtDispatch` names doesn't run,
+   * and the result is a failure that says so. Check each result before the
+   * next step, since an earlier step isn't undone. An ephemeral or
+   * conversation agent made since the framework started may call nothing once
+   * it's no longer registered. Any other unknown name, such as one saved from
+   * an earlier run, isn't restricted, so don't replay saved names.
    * A conversation fork's own channel calls are held to its home channel;
    * this one isn't, as `executeToolCall`'s isn't.
    *
    * The tool sees the call as the agent's: a `channel_close` is recorded as
    * the agent's own. But it isn't one of the turn's own calls: a
    * `channel_open` doesn't move where the agent's plain speech goes. As with
-   * `callTool`, nothing is recorded in the agent's context. Give the call an
-   * id of its own, and name a channel by its id and server.
+   * `callTool`, no tool_use/tool_result is recorded in the agent's context,
+   * though the tool itself may write there. Give the call an id of its own,
+   * and name a channel by its id and server.
    *
    * Optional: an earlier framework, or a host's own context, doesn't offer
    * it. Where it's missing, refuse; falling back to `callTool` skips the

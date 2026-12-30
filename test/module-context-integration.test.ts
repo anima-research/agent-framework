@@ -93,7 +93,7 @@ test('ctx.notifyOps reaches the ops channel through the real ModuleContextImpl',
   }
 });
 
-test('ctx.callTool routes channel_* to the ChannelRegistry with module origin', async () => {
+test("ctx.callTool routes channel_* to the ChannelRegistry with module origin, ctx.callToolAs with the agent's", async () => {
   const mod = new CtxCaptureModule();
   const { framework, cleanup } = await makeFramework(mod);
   try {
@@ -122,6 +122,11 @@ test('ctx.callTool routes channel_* to the ChannelRegistry with module origin', 
     assert.equal(routed[0].name, 'channel_close');
     // Trusted dispatch context, not caller-asserted input.
     assert.deepEqual(routed[0].origin, { kind: 'module' });
+
+    // For an agent, so the close is recorded as the agent's own.
+    await mod.ctx!.callToolAs!('assistant', { id: 'as-agent-1', name: 'channel_close', input: { channelId: 'c1', serverId: 'discord' } });
+    assert.equal(routed.length, 2);
+    assert.deepEqual(routed[1].origin, { kind: 'agent', agentName: 'assistant' });
   } finally {
     await cleanup();
   }

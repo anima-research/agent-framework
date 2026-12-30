@@ -87,8 +87,10 @@ utilities, which are never in a tool list (it can still call one by name).
 A module's own calls (`ctx.callTool`) are exempt from agent allowlists and
 from `denyToolsAtDispatch`: they are for work the module starts itself, such as
 a timer's. A module tool that runs other tools for the agent that called it
-uses `ctx.callToolAs(call.callerAgentName, …)`, which refuses the tools that
-agent's `allowedTools` or `denyToolsAtDispatch` keeps from it.
+uses `ctx.callToolAs(agentName, …)` with the `callerAgentName` of the call it's
+handling, which refuses the tools that agent's `allowedTools` or
+`denyToolsAtDispatch` keeps from it. Both the method and `callerAgentName` are
+optional in the types; where either is missing, the tool refuses.
 
 Genuinely unidentified public callers, including unknown legacy caller names,
 remain unrestricted.
