@@ -1306,8 +1306,10 @@ An entry of the inference log, or of the process log (`processLogging.persist`),
 that the store refuses, as on a failing or full disk, is left out, and the turn
 or event it describes goes on. Each log says so on stderr once per outage, as
 `[store-log] an entry of framework/inference-log could not be written…`, and
-again when an entry is written, with the number left out. Only these logs are
-treated so: a turn whose reply the store refuses still fails.
+again when an entry is written, with the number left out. The session's usage
+totals still count a turn whose entry is left out; totals summed from the log
+miss it. Only these logs are treated so: a turn whose final text reply the store
+refuses still fails.
 
 ## Dependencies
 

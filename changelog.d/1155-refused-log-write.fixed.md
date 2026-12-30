@@ -4,4 +4,4 @@
   The entry is now left out of the log, and `[store-log]` lines on stderr say
   so once per outage and give the number left out when the log is written
   again. The process log (`processLogging.persist`) does the same. A turn whose
-  reply the store refuses still fails.
+  final text reply the store refuses still fails.

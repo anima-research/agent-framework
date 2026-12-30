@@ -390,14 +390,16 @@ test('an ephemeral silent stream rejects with its cause before the idle watchdog
 test('a silent stream log write failure still releases its turn without retrying', { timeout: 60_000 }, async () => {
   const { framework, membrane, traces, phases, teardown } = await frameworkOver([silentEnd], retryOnce);
   const internal = framework as unknown as {
-    logInference: (entry: { error?: string }) => void;
     activeTurnTokens: Map<string, unknown>;
     activeStreams: Map<string, unknown>;
   };
-  const write = internal.logInference;
-  internal.logInference = (entry) => {
-    if (entry.error === 'Stream ended without a final response') throw new Error('synthetic log write failure');
-    write.call(framework, entry);
+  const store = framework.getStore();
+  const append = store.appendToStateJson.bind(store);
+  store.appendToStateJson = (id, item) => {
+    if (id === 'framework/inference-log' && (item as { error?: string }).error === 'Stream ended without a final response') {
+      throw new Error('synthetic log write failure');
+    }
+    return append(id, item);
   };
   const warnings: string[] = [];
   const originalError = console.error;
@@ -405,7 +407,7 @@ test('a silent stream log write failure still releases its turn without retrying
   try {
     framework.start();
     framework.nudgeAgent('resident', 'operator');
-    assert.ok(await settles(() => warnings.some((line) => line.startsWith('[usage] agent=resident could not record'))
+    assert.ok(await settles(() => warnings.some((line) => line.startsWith('[store-log] an entry of framework/inference-log could not be written (agent=resident)'))
       && phases().length === 1 && phases()[0].length === 2
       && !internal.activeTurnTokens.has('resident') && !internal.activeStreams.has('resident')),
     'the warning is emitted and teardown completes');
@@ -417,7 +419,6 @@ test('a silent stream log write failure still releases its turn without retrying
     assert.equal(framework.getHostModeStatus().activeTurns, 0);
   } finally {
     console.error = originalError;
-    internal.logInference = write;
     await teardown();
   }
 });

@@ -34988,7 +34988,7 @@ export class AgentFramework {
    *  entry for it, and its usage can be counted twice in the log. An entry
    *  that can't be written is left out (writeLogEntry). */
   private logInference(entry: InferenceLogEntry): void {
-    this.writeLogEntry(INFERENCE_LOG_ID, () => this.storeInferenceLogEntry(entry));
+    this.writeLogEntry(INFERENCE_LOG_ID, () => this.storeInferenceLogEntry(entry), ` (agent=${entry.agentName})`);
   }
 
   /**
@@ -34996,10 +34996,11 @@ export class AgentFramework {
    * look at afterwards, so an entry that can't be written never fails the
    * turn or the event it describes: it is left out, and that is said once per
    * outage of its log, then once more, with the count, at the first write
-   * that works. Only for these logs: a refused write of the turn itself (its
-   * messages, its tool results) is a loss its caller must hear of.
+   * that works. `whose` names the entry in the first line. Only for these
+   * logs: a refused write of the turn itself (its messages, its tool results)
+   * is a loss its caller must hear of.
    */
-  private writeLogEntry(logId: string, write: () => void): void {
+  private writeLogEntry(logId: string, write: () => void, whose = ''): void {
     // Tolerate partially-constructed frameworks (tests build them with
     // Object.create).
     const outages = (this.logOutages ??= new Map<string, number>());
@@ -35009,7 +35010,7 @@ export class AgentFramework {
     } catch (error) {
       outages.set(logId, missed + 1);
       if (missed === 0) {
-        console.error(`[store-log] an entry of ${logId} could not be written and is left out; work goes on, and further ` +
+        console.error(`[store-log] an entry of ${logId} could not be written${whose} and is left out; work goes on, and further ` +
           `entries it loses aren't reported until one is written: ${describeFailureWithFrames(error)}`);
       }
       return;

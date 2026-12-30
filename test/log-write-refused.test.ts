@@ -1,8 +1,8 @@
 /**
  * The inference log and the process log are there to look at afterwards: an
  * entry the store refuses is left out and said once per outage, and the turn
- * or the event it describes goes on (#1155). A refused write of the turn
- * itself still fails the turn, where it's seen.
+ * or the event it describes goes on (#1155). A turn whose final text reply the
+ * store refuses still fails, where it's seen.
  */
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -49,10 +49,14 @@ async function open(t: TestContext, { errorPolicy, systemPrompt = 'You are a tes
   // The disk: while `refusing` holds a log's id, the store throws for its
   // entries, and while it holds 'blobs', for each blob as large as a logged request.
   const refusing = new Set<string>();
+  const refused: string[] = [];
   const store = framework.getStore();
   const append = store.appendToStateJson.bind(store);
   store.appendToStateJson = (id, item) => {
-    if (refusing.has(id)) throw new Error('EIO: refused by the test');
+    if (refusing.has(id)) {
+      refused.push(id);
+      throw new Error('EIO: refused by the test');
+    }
     return append(id, item);
   };
   const storeBlob = store.storeBlob.bind(store);
@@ -73,7 +77,7 @@ async function open(t: TestContext, { errorPolicy, systemPrompt = 'You are a tes
 
   const turnEnds = () => traces.map((event) => event.type).filter((type) => /^inference:(completed|failed|exhausted)$/.test(type));
   return {
-    framework, membrane, refusing, turnEnds,
+    framework, membrane, refusing, refused, turnEnds,
     logLines: () => lines.filter((line) => line.startsWith('[store-log]')),
     said: (text: string) => lines.filter((line) => line.includes(text)),
     /** One message, until the turn it starts has ended and its stream's frame has left. */
@@ -103,7 +107,7 @@ for (const [what, refused, systemPrompt] of [
     assert.deepEqual(f.turnEnds(), Array(3).fill('inference:completed'), 'no answered turn is taken for a failed one');
     assert.equal(f.membrane.calls.length, 3, 'and none is run again');
     assert.equal(f.logLines().length, 1, 'three refused entries are said once');
-    assert.match(f.logLines()[0]!, /framework\/inference-log could not be written.*EIO: refused by the test/);
+    assert.match(f.logLines()[0]!, /framework\/inference-log could not be written \(agent=assistant\).*EIO: refused by the test/);
 
     f.refusing.clear();
     f.membrane.pushResponse(reply('reply four'));
@@ -173,6 +177,8 @@ test('a turn whose reply the store refuses fails, and says so, though its log en
 test('an event whose process-log entry the store refuses is handled, said once per outage', { timeout: 60_000 }, async (t) => {
   const f = await open(t);
   f.framework.start();
+  const messagesLogged = () => f.framework.queryProcessLogs({ eventType: 'external-message' }).entries
+    .map(({ entry }) => (entry.processEvent as { content?: unknown }).content);
   f.refusing.add(PROCESS_LOG);
   for (const text of ['one', 'two']) {
     f.membrane.pushResponse(reply(`reply ${text}`));
@@ -187,5 +193,7 @@ test('an event whose process-log entry the store refuses is handled, said once p
   f.membrane.pushResponse(reply('reply three'));
   await f.turn('three');
   assert.equal(f.logLines().length, 2);
-  assert.match(f.logLines()[1]!, /framework\/process-log is written again; entries left out since it failed: \d+$/);
+  assert.ok(f.refused.length >= 2, "both messages' entries were refused");
+  assert.ok(f.logLines()[1]!.endsWith(`framework/process-log is written again; entries left out since it failed: ${f.refused.length}`), f.logLines()[1]);
+  assert.deepEqual(messagesLogged(), ['three'], 'the log holds the message handled after the outage');
 });
