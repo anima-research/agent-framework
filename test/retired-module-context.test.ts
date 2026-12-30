@@ -185,7 +185,7 @@ test("a removed module's addMessage() answers '' and adds nothing, its editMessa
   });
 });
 
-test("a removed module's callTool() resolves with an error result and runs no tool, and its getModule() answers null", async () => {
+test("a removed module's callTool() and callToolAs() resolve with an error result and run no tool, and its getModule() answers null", async () => {
   const gone = probe('gone');
   const stays = probe('stays', { tool: true });
   await withFramework([gone.module, stays.module], async (framework) => {
@@ -193,14 +193,17 @@ test("a removed module's callTool() resolves with an error result and runs no to
     const old = gone.ctx();
     const { value, lines } = await retiredLines(async () => ({
       result: await old.callTool({ id: 'late-call', name: 'stays--echo', input: {} }),
+      resultAs: await old.callToolAs!('assistant', { id: 'late-call-as', name: 'stays--echo', input: {} }),
       found: old.getModule('stays'),
     }));
-    assert.equal(value.result.success, false);
-    assert.equal(value.result.isError, true);
-    assert.match(String(value.result.error), /module "gone" has stopped, so its call of stays--echo wasn't made/);
+    for (const result of [value.result, value.resultAs]) {
+      assert.equal(result.success, false);
+      assert.equal(result.isError, true);
+      assert.match(String(result.error), /module "gone" has stopped, so its call of stays--echo wasn't made/);
+    }
     assert.deepEqual(stays.calls, []);
     assert.equal(value.found, null);
-    assert.deepEqual(lines, ['callTool', 'getModule'].map((method) => refusal('gone', method)));
+    assert.deepEqual(lines, ['callTool', 'callToolAs', 'getModule'].map((method) => refusal('gone', method)));
   });
 });
 

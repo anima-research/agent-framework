@@ -288,11 +288,11 @@ export interface AgentSettingsExtension {
  * - `setState`, `registerLogState`, `appendToLog`, `editLogItem`,
  *   `editMessage`, `removeMessage`, `notifyOps`, `registerSpeechHandler` and
  *   `unregisterSpeechHandler` do nothing; `addMessage` returns `''` and adds
- *   nothing; `callTool` resolves with an error result and runs nothing;
- *   `getModule` returns `null`; and `onTrace` subscribes nothing, while the
- *   subscriptions made through the context end. None of these throws, and
- *   the first such call of each method logs one line naming the module and
- *   the method;
+ *   nothing; `callTool` and `callToolAs` resolve with an error result and run
+ *   nothing; `getModule` returns `null`; and `onTrace` subscribes nothing,
+ *   while the subscriptions made through the context end. None of these
+ *   throws, and the first such call of each method logs one line naming the
+ *   module and the method;
  * - `findMessageByExternalId` answers without updating its mapping, and logs
  *   nothing.
  *
@@ -664,8 +664,40 @@ export interface ModuleContext {
    * side-effecting call whose result is returned to the caller. Used by modules
    * that need to act on their own (e.g. subscription GC unsubscribing a noisy
    * channel) rather than asking the agent to call the tool.
+   *
+   * No agent's `allowedTools` or `denyToolsAtDispatch` applies, whatever
+   * `callerAgentName` the call carries. A tool that runs other tools for the
+   * agent that called it uses `callToolAs` instead.
    */
   callTool(call: ToolCall): Promise<ToolResult>;
+
+  /**
+   * Execute a tool call for an agent, held to that agent's `allowedTools` and
+   * `denyToolsAtDispatch`: for a module's tool that runs other tools for the
+   * agent that called it. With `callTool`, such a tool would let the agent
+   * reach tools it may not call.
+   *
+   * `agentName` is the `callerAgentName` of the call the module is handling.
+   * The call is checked and run as `AgentFramework.executeToolCall` runs one
+   * for that agent: a tool its `allowedTools` leaves out or its
+   * `denyToolsAtDispatch` names doesn't run, and the result is a failure
+   * that says so. Check each result before the next step, since an earlier
+   * step isn't undone. A framework-created agent that is no longer registered
+   * may call nothing, and a name that was never an agent's isn't restricted.
+   * A conversation fork's own channel calls are held to its home channel;
+   * this one isn't, as `executeToolCall`'s isn't.
+   *
+   * The tool sees the call as the agent's: a `channel_close` is recorded as
+   * the agent's own. But it isn't one of the turn's own calls: a
+   * `channel_open` doesn't move where the agent's plain speech goes. As with
+   * `callTool`, nothing is recorded in the agent's context. Give the call an
+   * id of its own, and name a channel by its id and server.
+   *
+   * Optional: an earlier framework, or a host's own context, doesn't offer
+   * it. Where it's missing, refuse; falling back to `callTool` skips the
+   * agent's permissions.
+   */
+  callToolAs?(agentName: string, call: ToolCall): Promise<ToolResult>;
 
   /**
    * Subscribe to the framework's trace event stream for observability.

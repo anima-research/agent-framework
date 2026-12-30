@@ -157,6 +157,7 @@ export class ModuleRegistry {
    *  and agentNameOf give modules (#291), when the framework offers them.
    *  Readonly-public, as notifyOpsFn is. */
   readonly windowStatusOfFn?: (id: MessageId, opts?: { forAgent?: string }) => WindowStatus;
+  readonly callToolAsFn?: (agentName: string, call: ToolCall) => Promise<ToolResult>;
   readonly observesFn?: (observer: string, observed: string) => boolean;
   readonly viewKeepsFn?: (row: StoredMessage, opts?: { forAgent?: string }) => boolean;
   readonly agentNameOfFn?: (contextManager: ContextManager) => string | undefined;
@@ -180,6 +181,8 @@ export class ModuleRegistry {
       dropRetiredPush?: (event: ProcessEvent, moduleName: string) => void;
       onTrace: (listener: TraceEventListener) => () => void;
       callTool: (call: ToolCall) => Promise<ToolResult>;
+      /** Runs a call as an agent's, under its permissions (ModuleContext.callToolAs). */
+      callToolAs?: (agentName: string, call: ToolCall) => Promise<ToolResult>;
       notifyOps?: (kind: string, agentName: string, message: string, data?: Record<string, unknown>) => void;
       /** Where a row stands with an agent's window (ModuleContext.windowStatusOf). */
       windowStatusOf?: (id: MessageId, opts?: { forAgent?: string }) => WindowStatus;
@@ -205,6 +208,7 @@ export class ModuleRegistry {
     this.pushEventFn = options.pushEvent;
     this.onTraceFn = options.onTrace;
     this.callToolFn = options.callTool;
+    this.callToolAsFn = options.callToolAs;
     this.notifyOpsFn = options.notifyOps;
     this.windowStatusOfFn = options.windowStatusOf;
     this.observesFn = options.observes;
@@ -778,6 +782,7 @@ class ModuleContextImpl implements ModuleContext {
   /** Offered only when the registry was given the framework's lookups, so
    *  a module can tell a framework that has them from one that hasn't. */
   readonly windowStatusOf?: (id: MessageId, opts?: { forAgent?: string }) => WindowStatus;
+  readonly callToolAs?: (agentName: string, call: ToolCall) => Promise<ToolResult>;
   readonly observes?: (observer: string, observed: string) => boolean;
   readonly viewKeeps?: (row: StoredMessage, opts?: { forAgent?: string }) => boolean;
   readonly agentNameOf?: (contextManager: ContextManager) => string | undefined;
@@ -829,6 +834,12 @@ class ModuleContextImpl implements ModuleContext {
     this.callToolFn = callTool;
     const windowStatusOf = registry.windowStatusOfFn;
     if (windowStatusOf) this.windowStatusOf = (id, opts) => windowStatusOf(id, opts);
+    const callToolAs = registry.callToolAsFn;
+    if (callToolAs) {
+      this.callToolAs = (agentName, call) => (
+        this.refused('callToolAs') ? Promise.resolve(this.callNotMade(call)) : callToolAs(agentName, call)
+      );
+    }
     const observes = registry.observesFn;
     if (observes) this.observes = (observer, observed) => observes(observer, observed);
     const viewKeeps = registry.viewKeepsFn;
@@ -963,14 +974,16 @@ class ModuleContextImpl implements ModuleContext {
   }
 
   callTool(call: ToolCall): Promise<ToolResult> {
-    if (this.refused('callTool')) {
-      return Promise.resolve({
-        success: false,
-        isError: true,
-        error: `module ${JSON.stringify(this.moduleName)} has stopped, so its call of ${call.name} wasn't made`,
-      });
-    }
+    if (this.refused('callTool')) return Promise.resolve(this.callNotMade(call));
     return this.callToolFn(call);
+  }
+
+  private callNotMade(call: ToolCall): ToolResult {
+    return {
+      success: false,
+      isError: true,
+      error: `module ${JSON.stringify(this.moduleName)} has stopped, so its call of ${call.name} wasn't made`,
+    };
   }
 
   notifyOps(kind: string, agentName: string, message: string, data?: Record<string, unknown>): void {

@@ -5677,6 +5677,8 @@ export class AgentFramework {
       // executeToolCall(), whose callers act for an agent (the puppet, a
       // host), always stamps agent origin (see there).
       callTool: (call) => this.executeToolCallFrom(call, { kind: 'module' }),
+      // For an agent, so checked and run as a host's call for that agent is.
+      callToolAs: (agentName, call) => this.executeToolCall({ ...call, callerAgentName: agentName }),
       notifyOps: (kind, agentName, message, data) => this.notifyOps(kind, agentName, message, data),
       windowStatusOf: (id, opts) => this.windowStatusFor(id, opts),
       observes: (observer, observed) => this.observesOwnRowsOf(observer, observed),
@@ -33025,14 +33027,14 @@ export class AgentFramework {
    * gate tools, think, journal, prose_help and the rest), the channel tools,
    * MCPL or the module registry. skip_reply, which ends the turn it's called
    * in, is refused, since this call isn't made in one.
-   * Its one caller in the framework is the operator's puppet
+   * Its callers in the framework are the operator's puppet
    * (puppetToolCall), which puts the agent's inline cap on the call as
-   * resultMaxChars; a host may call it as well.
+   * resultMaxChars, and a module's ctx.callToolAs; a host may call it as well.
    *
    * This public entry always carries AGENT origin. Its callers act for an
-   * agent, the puppet as the agent and a host for the model it runs, and
-   * provenance must identify which internal path a call entered through — a
-   * public method shared with model callers can never confer module trust,
+   * agent, the puppet as the agent, a host for the model it runs and a module
+   * for the agent that called its tool, and provenance must identify which
+   * internal path a call entered through — a public method shared with model callers can never confer module trust,
    * whatever the input claims. Module origin
    * exists only through the private closure handed to ModuleRegistry
    * (ctx.callTool → executeToolCallFrom with {kind:'module'}), which is exempt
