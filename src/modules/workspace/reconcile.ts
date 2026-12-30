@@ -129,6 +129,13 @@ export interface PathReport {
    * of a conflict's disk side needs it. Listings don't show it.
    */
   diskNow?: 'file' | 'absent';
+  /**
+   * For an unknown-provenance conflict with a file on disk: the records the
+   * pass decided from, all of them read, hold nothing on where the
+   * workspace's copy came from, neither a store origin nor disk evidence for
+   * the path. read shows disk's text by it. Listings don't show it.
+   */
+  unaccounted?: true;
 }
 
 export type TreeOp = 'created' | 'modified' | 'deleted';
@@ -1270,6 +1277,7 @@ export async function reconcilePass(
     if (x.verdict.state === 'conflict' && after?.conflict) {
       report.conflict = conflictReport(after.conflict, x.d);
       if (x.d.kind === 'file' || x.d.kind === 'absent') report.diskNow = x.d.kind;
+      if (after.conflict.kind === 'unknown-provenance' && x.d.kind === 'file' && x.p === undefined && x.bi?.origin !== 'store') report.unaccounted = true;
     }
     if (x.verdict.note) report.note = x.verdict.note;
     if (x.verdict.noteCause !== undefined) report.noteCause = x.verdict.noteCause;

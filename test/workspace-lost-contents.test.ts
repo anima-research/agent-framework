@@ -435,6 +435,29 @@ describe('contents the store lost, where disk holds no copy of them', () => {
     assert.equal(await textOf(m, 'work/a.txt'), 'v1\n');
   });
 
+  test("a read-only mount's read that shows disk's text over a copy nothing accounts for still tells that the store lost that copy", async (t) => {
+    for (const fault of ['missing', 'torn']) {
+      const env = new Env(t);
+      let m = await env.open({ mode: 'read-only' });
+      const old = Buffer.from('old, perhaps a draft\n');
+      const hash = env.store.storeBlob(old, 'text/plain');
+      env.store.treeSet(TREE, 'a.txt', { blobHash: hash, size: old.byteLength, mode: 0o644 });
+      env.writeDisk('a.txt', 'new\n');
+      m = await env.restartAfter(m, (blobFile) => (fault === 'missing' ? rmSync(blobFile(hash))
+        : writeFileSync(blobFile(hash), readFileSync(blobFile(hash)).subarray(0, -6))), { mode: 'read-only' });
+
+      const data = await ok(m, 'read', { path: 'work/a.txt' });
+      assert.equal(data.content, '     1\tnew');
+      assert.equal(data.note, "This read shows disk's copy. The workspace's copy had different contents (conflict: unknown-provenance), which are missing or unreadable in the store, "
+        + "and disk can't restore them. If they may be needed, whoever runs this host has to put them back from a backup of the store before this path is synced, which drops the workspace's copy.");
+      assert.deepEqual(env.alerts.map(({ kind, data }) => [kind, data?.path, data?.blobHash]), [['workspace-contents-lost', 'work/a.txt', hash]]);
+
+      // Where disk's file can't be shown either, there's nothing to read.
+      env.writeDisk('a.txt', Buffer.from([0, 1, 2]));
+      assert.match(await refused(m, 'read', { path: 'work/a.txt' }), /^The read did nothing: the workspace's copy of work\/a\.txt is .*, and disk's copy holds other contents/);
+    }
+  });
+
   test('a lost draft: edit refuses it, and writing the file again replaces it', async (t) => {
     const env = new Env(t);
     let m = await env.open();

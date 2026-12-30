@@ -3990,8 +3990,9 @@ export class WorkspaceModule implements Module {
    * A file's bytes for read, and the notes that say which copy they are. On a
    * 'chronicle' mount it's the workspace's copy, after a pass over the path
    * takes disk's change to it in first; but on a read-only mount, where that
-   * copy differs from disk's and nothing records where it came from, it's
-   * disk's file, and the workspace's copy is kept as it is (#1060). On a
+   * copy is in an unknown-provenance conflict and the path has neither a
+   * store-origin mark nor disk evidence, it's disk's file, where that's text
+   * within the size limit, and the workspace's copy is kept (#1060). On a
    * direct mount it's disk's file as it is now (bytesOnDisk), with no notes,
    * since nothing else is kept. An error says why there are none to read.
    */
@@ -4023,6 +4024,9 @@ export class WorkspaceModule implements Module {
       // read nothing to say, as it leaves an edit nothing.
       const took = (op: TreeOp) => pass.ops.some((o) => o.path === relativePath && o.op === op && !o.modeOnly);
       const entry = store.treeGet(mount.treeStateId, relativePath);
+      // Judged with the entry: another branch selected since the pass has a
+      // copy its report says nothing of.
+      const diskFirst = mount.config.mode === 'read-only' && report?.unaccounted === true && pass.branchId === store.currentBranch().id;
       if (!entry) {
         // A pass also drops a copy disk made binary or too large, which
         // the disk-only answer describes; any other drop is disk's deletion.
@@ -4032,24 +4036,21 @@ export class WorkspaceModule implements Module {
               : this.notInWorkspace(path, report, mount),
         };
       }
+      const contents = await this.contentsOf(mount, relativePath, path, entry);
       // On a read-only mount, a copy nothing accounts for is most likely one
       // disk held before the evidence was kept, but it may be a draft from
       // when the mount took writes: disk's text is shown, and the copy stays
       // until a sync of the path. One marked store origin is a tool's write,
       // and is shown. So is one where the path has evidence, which another
       // branch may have recorded since the conflict: a tool's write sets no
-      // origin there, so the copy may be a draft all the same.
-      let diskNotShown: string | null = null;
-      if (mount.config.mode === 'read-only' && report?.state === 'conflict' && report.conflict?.kind === 'unknown-provenance'
-        && report.diskNow === 'file' && this.intents.get(mount.config.name)!.get(relativePath)?.origin !== 'store'
-        && this.agreementOrThrow().get(mount.config.name, relativePath) === undefined) {
+      // origin there, so the copy may be a draft all the same. The copy's own
+      // contents are looked up first, so a loss is told as for any read.
+      if (diskFirst) {
         const disk = await this.bytesOnDisk(mount, relativePath, path);
-        if ('bytes' in disk) return { bytes: disk.bytes, notes: [diskReadOverStored(path)] };
-        diskNotShown = disk.error;
+        if ('bytes' in disk) return { bytes: disk.bytes, notes: ['lost' in contents ? DISK_READ_OVER_LOST : DISK_READ_OVER_STORED] };
+        if ('bytes' in contents) return { bytes: contents.bytes, notes: [storedReadForDisk(disk.error)] };
       }
-      const contents = await this.contentsOf(mount, relativePath, path, entry);
       if ('lost' in contents) return { error: nothingToRead(contents.lost) };
-      if (diskNotShown !== null) return { bytes: contents.bytes, notes: [storedReadForDisk(path, diskNotShown)] };
       return { bytes: contents.bytes, notes: [...whichCopyRead(report, took('modified'), mount.config.mode === 'read-only'), ...again] };
     });
   }
@@ -4061,11 +4062,14 @@ export class WorkspaceModule implements Module {
    * (openContainedFile), whose refusals are the answer. What a 'chronicle'
    * mount never stores, it doesn't show either: a file over the mount's
    * size limit, and a binary one, with a NUL in its first 8 KB, which
-   * read_image reads where it's an image.
+   * read_image reads where it's an image. Those two reasons stand in a note
+   * on a 'chronicle' mount, whose read_image takes the workspace's copy first.
    */
   private async bytesOnDisk(mount: MountState, relativePath: string, path: string): Promise<{ bytes: Buffer } | { error: string }> {
     const maxSize = mount.config.maxFileSize ?? DEFAULT_MAX_FILE_SIZE;
-    const over = (size: string) => pastSizeLimit(`${JSON.stringify(path)} is ${size} bytes`, maxSize, "read doesn't show it", null);
+    const over = (size: string) => mount.direct
+      ? pastSizeLimit(`${JSON.stringify(path)} is ${size} bytes`, maxSize, "read doesn't show it", null)
+      : `it's ${size} bytes, past this mount's ${maxSize.toLocaleString('en-US')}-byte limit on a file.`;
     let opened: Awaited<ReturnType<WorkspaceModule['openContainedFile']>>;
     try {
       opened = await this.openContainedFile(mount, relativePath, path, (fileStat) => {
@@ -4080,7 +4084,10 @@ export class WorkspaceModule implements Module {
       // No more than the limit is loaded, as for a file over it at its fstat.
       const { bytes, more } = await readPrefix(opened.handle, maxSize, opened.fileStat.size);
       if (more) return { error: over(`at least ${(maxSize + 1).toLocaleString('en-US')}`) };
-      if (looksBinary(bytes)) return { error: binaryNotText(path, bytes) };
+      if (looksBinary(bytes)) {
+        return { error: mount.direct ? binaryNotText(path, bytes)
+          : `it's binary.${sniffImageMime(bytes) ? " read_image tries the workspace's copy first, so it may show a different image." : ''}` };
+      }
       return { bytes };
     } catch (err) {
       return { error: unreadable(JSON.stringify(path), errnoOf(err)) };
@@ -5793,8 +5800,8 @@ export class WorkspaceModule implements Module {
     // line, so each searched file that has either is kept here by its path,
     // for the note on a pattern that names a CR or U+FEFF to name it. A
     // conflict's disk version is kept, for each, only where the workspace's
-    // copy of its path doesn't have it, and is named as that version, since
-    // read doesn't show it.
+    // copy of its path doesn't have it, and is named as that version, which
+    // read shows only as bytesOf says.
     const crlfFiles = new Map<string, { ends: 'CRLF' | 'mixed'; version: GrepText['version'] }>();
     const bomFiles = new Map<string, GrepText['version']>();
     const search = (text: GrepText): Searched & { bom: boolean } => {
@@ -7522,8 +7529,8 @@ function storedButUnfinished(
  * workspace last agreed on with disk: disk's newer text, taken in first; the
  * workspace's copy, because disk's couldn't be checked or disk has none that
  * anything accounts for; or a draft in conflict with disk's change. (Where
- * a read-only mount's read shows disk's copy instead: diskReadOverStored.) A file
- * the workspace didn't hold has no older copy, so taking it in needs no word.
+ * a read-only mount's read shows disk's copy instead: DISK_READ_OVER_STORED.)
+ * A file the workspace didn't hold has no older copy, so taking it in needs no word.
  * A conflict's note names the ways to settle it that work on the path's mount.
  */
 function whichCopyRead(report: PathReport | undefined, tookChange: boolean, readOnly: boolean): string[] {
@@ -7546,21 +7553,24 @@ function whichCopyRead(report: PathReport | undefined, tookChange: boolean, read
     // copy disk doesn't, such as one a branch switch selected, but a
     // materialize, forced or not, writes nothing to it.
     const settle = settleConflict(report.diskNow, readOnly);
-    return [`The path is in conflict with disk (${kind}): this read shows the workspace's copy. ${settle[0]!.toUpperCase()}${settle.slice(1)}`];
+    const doubt = readOnly && kind === 'unknown-provenance' && report.diskNow === 'file' ? ', which may be out of date or hold unpushed edits' : '';
+    return [`The path is in conflict with disk (${kind}): this read shows the workspace's copy${doubt}. ${settle[0]!.toUpperCase()}${settle.slice(1)}`];
   }
   return [];
 }
 
 /** What a read says where it shows disk's copy and the workspace keeps another, of unknown provenance. */
-function diskReadOverStored(path: string): string {
-  return 'This read shows disk\'s copy. The workspace also keeps a different copy, probably an older one, though nothing records where it came from '
-    + `(conflict: unknown-provenance). A sync of ${JSON.stringify(path)} drops the workspace's copy; a sync of the whole mount keeps it.`;
-}
+const DISK_READ_OVER_STORED = 'This read shows disk\'s copy. The workspace also keeps a different one, which may be out of date or hold unpushed edits '
+  + '(conflict: unknown-provenance); grep searches it. Syncing this path drops it and takes disk\'s state; a whole-mount sync keeps it.';
+
+/** The same, where the store has lost the contents of the workspace's. */
+const DISK_READ_OVER_LOST = 'This read shows disk\'s copy. The workspace\'s copy had different contents (conflict: unknown-provenance), which are missing or unreadable in the store, '
+  + 'and disk can\'t restore them. If they may be needed, whoever runs this host has to put them back from a backup of the store before this path is synced, which drops the workspace\'s copy.';
 
 /** What a read says where it would show disk's copy so, but can't, and shows the workspace's. */
-function storedReadForDisk(path: string, why: string): string {
-  return 'This read shows the workspace\'s copy, which is probably out of date: disk holds a different one, and nothing records where the workspace\'s came from '
-    + `(conflict: unknown-provenance). Disk's copy can't be shown: ${sentence(why)} A sync of ${JSON.stringify(path)} takes disk's state and drops the workspace's copy.`;
+function storedReadForDisk(why: string): string {
+  return 'This read shows the workspace\'s copy, which may be out of date or hold unpushed edits (conflict: unknown-provenance), so don\'t take it for disk\'s current text. '
+    + `Disk's copy can't be shown: ${sentence(why)} Syncing this path takes disk's state and drops the workspace's copy.`;
 }
 
 function settleConflict(diskNow: PathReport['diskNow'], readOnly: boolean): string {
