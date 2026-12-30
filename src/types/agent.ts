@@ -449,7 +449,8 @@ export interface AgentConfig {
    * Restricts a derived agent without changing the tool block at the front
    * of its request — removing a tool from `allowedTools` instead would
    * change those bytes and forfeit the provider prefix it shares with its
-   * parent.
+   * parent. A heartbeat tool named as `heartbeat--x` or as
+   * `mcpl--heartbeat--x` is refused under both names.
    */
   denyToolsAtDispatch?: string[];
 

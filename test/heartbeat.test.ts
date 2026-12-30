@@ -663,6 +663,65 @@ describe('the framework\'s heartbeat', () => {
     assert.equal(internals.mcplPrefixCollision({ id: 'discord', command: 'node', args: ['discord.js'] }), null);
   });
 
+  for (const [denied, other] of [
+    ['heartbeat--reminder_add', 'mcpl--heartbeat--reminder_add'],
+    ['mcpl--heartbeat--reminder_add', 'heartbeat--reminder_add'],
+  ] as const) {
+    it(`denyToolsAtDispatch: ['${denied}'] refuses the tool by both its names`, async (t) => {
+      mock.timers.reset();
+      const { AgentFramework } = await import('../src/index.js');
+      const { createMockResponse, MockMembrane } = await import('./helpers/mock-membrane.js');
+      const own = mkdtempSync(join(tmpdir(), 'heartbeat-fw-'));
+      const membrane = new MockMembrane();
+      const framework = await AgentFramework.create({
+        storePath: join(own, 'store'),
+        membrane: membrane.asMembrane(),
+        agents: [{ name: 'scout', model: 'test-model', systemPrompt: 's', proseRouting: 'disabled', denyToolsAtDispatch: [denied] }],
+        modules: [{
+          name: 'probe',
+          async start() {},
+          async stop() {},
+          getTools: () => [],
+          async handleToolCall() { return { success: false, error: 'no tools', isError: true }; },
+          async onProcess(event) {
+            return event.type === 'external-message'
+              ? { addMessages: [{ participant: 'user', content: [{ type: 'text', text: 'Go' }] }], requestInference: true }
+              : {};
+          },
+        }],
+        heartbeat: true,
+      });
+      t.after(async () => { await framework.stop(); rmSync(own, { recursive: true, force: true }); });
+      const internals = framework as unknown as { heartbeat: { start(): void } };
+      internals.heartbeat.start();
+      const input = { message: 'stretch', inSeconds: 3600 };
+      // The model's calls, by each name, beside a tool the list doesn't name.
+      membrane.pushResponse(createMockResponse([
+        { type: 'tool_use', id: 'denied', name: denied, input },
+        { type: 'tool_use', id: 'other', name: other, input },
+        { type: 'tool_use', id: 'status', name: 'mcpl--heartbeat--heartbeat_status', input: {} },
+      ], 'tool_use'));
+      membrane.pushResponse(createMockResponse([{ type: 'text', text: 'Done' }]));
+      framework.pushEvent({ type: 'external-message', source: 'probe', content: 'Go', metadata: {} });
+      await framework.runUntilIdle();
+      const results = new Map((membrane.lastStream!.receivedToolResults[0] as Array<{ toolUseId: string; content: string; isError?: boolean }>)
+        .map((r) => [r.toolUseId, r]));
+      for (const [id, name] of [['denied', denied], ['other', other]] as const) {
+        assert.equal(results.get(id)?.isError, true, `${name}: ${JSON.stringify(results.get(id))}`);
+        assert.ok(results.get(id)!.content.includes(`${name} is not available to scout`), results.get(id)!.content);
+      }
+      assert.ok(!results.get('status')?.isError, JSON.stringify(results.get('status')));
+      // An in-process call (executeToolCall) is refused by each name too.
+      for (const name of [denied, other]) {
+        const result = await framework.executeToolCall({ id: `x-${name}`, name, input, callerAgentName: 'scout' } as never);
+        assert.equal(result.success, false, `${name}: ${JSON.stringify(result)}`);
+        assert.match(result.error!, /is not available to scout/);
+      }
+      const listed = await framework.executeToolCall({ id: 'list', name: 'heartbeat--reminder_list', input: {}, callerAgentName: 'scout' } as never);
+      assert.match(String(listed.data), /No reminders set/, 'no refused call set a reminder');
+    });
+  }
+
   it('wakes the agents whose spec takes untargeted inbound, by role and not by name: a run whose spec takes it, and not a worker whose spec does not', async (t) => {
     mock.timers.reset();
     const { AgentFramework } = await import('../src/index.js');

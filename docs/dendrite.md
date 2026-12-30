@@ -201,7 +201,7 @@ A channel message is stored as the model reads it: `author: body`. MCPL's `chann
 
 ### Restricting a fork without losing the prefix
 
-Removing a tool from `allowedTools` changes the tool block at the front of the request, which changes the prefix. `AgentConfig.denyToolsAtDispatch` leaves the tool advertised and refuses the call when it is made.
+Removing a tool from `allowedTools` changes the tool block at the front of the request, which changes the prefix. `AgentConfig.denyToolsAtDispatch` leaves the tool advertised and refuses the call when it is made. A heartbeat tool has two names, `heartbeat--x` and the older `mcpl--heartbeat--x`; an entry with either name refuses both.
 
 ## The subconscious as forks
 
