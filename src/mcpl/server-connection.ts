@@ -522,12 +522,25 @@ export class McplServerConnection extends EventEmitter {
    * no later transport's policy exchange has ended: it judges what the host
    * accepted before the drop (RFC-006 §5.3), and admits nothing the server
    * sends. Null when that transport had no grant, and once the host has closed
-   * the connection. The framework adds the enabled feature sets at 'close'.
+   * the connection. The framework adds the enabled feature sets at 'close',
+   * and narrows it once it knows the next transport's policy.
    */
   get lostAuthority(): McplLostAuthority | null {
     return this.policyEstablished || this.noGrantEnd !== null ? null : this.authorityAtDrop;
   }
   private authorityAtDrop: McplLostAuthority | null = null;
+
+  /** Take from lostAuthority what a next transport's policy doesn't allow,
+   *  before that policy is sent (§6.7: a reduction doesn't wait for the
+   *  receipt). It adds nothing, and holds if that transport drops too. */
+  narrowLostAuthority(grant: CapabilityGrant, featureSets: readonly string[]): void {
+    const lost = this.authorityAtDrop;
+    if (!lost) return;
+    this.authorityAtDrop = {
+      grant: lost.grant.without(...lost.grant.effectiveList().filter((path) => !grant.has(path))),
+      featureSets: new Set(featureSets.filter((name) => lost.featureSets?.has(name))),
+    };
+  }
 
   /** Whether the agent has been told that this connection holds no grant, in
    *  its current spell without one. Whoever tells the agent sets it (the
@@ -2945,8 +2958,9 @@ export class McplServerConnection extends EventEmitter {
     const lost = (info: TransportCloseInfo) => {
       if (!this.closed) {
         this.closed = true;
-        // One that dropped with its policy exchange still open settled nothing:
-        // what the transport before it had stands.
+        // One that dropped with its policy exchange still open gained nothing:
+        // what the transport before it had stands, less what its own policy
+        // took away (narrowLostAuthority).
         if (this.policyEstablished) this.authorityAtDrop = { grant: this.grant };
         else if (this.noGrantEnd !== null) this.authorityAtDrop = null;
         this.resetPolicyForTransportBoundary();

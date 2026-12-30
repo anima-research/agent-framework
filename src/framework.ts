@@ -22531,7 +22531,8 @@ export class AgentFramework {
       audience: (occ) => this.coalescedAudience(occ),
       render: (occ, params) => {
         const server = this.mcplServerRegistry?.getServer(occ.serverId);
-        if (!server?.isConnected || !server.policyEstablished) throw new Error('server disconnected');
+        if (!server?.isConnected) throw new Error('server disconnected');
+        if (!server.policyEstablished) throw new Error('render unavailable: the policy exchange with the server is still open');
         return server.sendPushRender(params);
       },
       audit: (record) => {
@@ -22821,8 +22822,9 @@ export class AgentFramework {
     const server = this.mcplServerRegistry?.getServer(occ.serverId);
     const live = !!server?.isConnected && server.policyEstablished;
     // A disconnect revokes nothing (§3.2): until the server's next policy
-    // exchange ends, its work is judged by what it had when it dropped, and a
-    // batch delivers its fallback (§5.3). Its channels stay registered.
+    // exchange ends, its work is judged by what it had when it dropped, less
+    // what a reconnect's policy takes away, and a batch delivers its fallback
+    // (§5.3). Its channels stay registered.
     const lost = server ? server.lostAuthority : this.lostMcplAuthority?.get(occ.serverId);
     const grant = live ? server.grant : lost?.grant;
     if (!grant) return false;
@@ -40071,6 +40073,9 @@ export class AgentFramework {
       },
       grant,
     );
+    // After a reconnect: what the drop left to judge pending work by loses
+    // now what this policy takes away, and gains nothing from it.
+    connection.narrowLostAuthority(grant, this.featureSetManager!.getEnabledFeatureSets(config.id));
 
     // §5.3: initial policy MUST be a Request, MUST precede first fan-out,
     // and MUST be sent even when nothing is enabled or disabled — a server
