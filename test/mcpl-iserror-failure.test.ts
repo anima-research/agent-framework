@@ -163,8 +163,11 @@ test('a channel tool\'s error result is traced as tool:failed with its error, an
 
 test('a refused drafts call is traced as tool:failed with its error, and one that works as tool:completed', { timeout: 20_000 }, async (t) => {
   const { viaModel, terminal } = await setup(t);
-  await viaModel('dr-burn', 'drafts', { action: 'burn' });
-  assert.deepEqual(terminal('dr-burn'), [{ type: 'tool:failed', module: 'framework', error: 'action must be one of "list", "read", "resend" or "dismiss".' }]);
-  await viaModel('dr-list', 'drafts', { action: 'list' });
+  const error = 'action must be one of "list", "read", "resend" or "dismiss".';
+  const refused = await viaModel('dr-burn', 'drafts', { action: 'burn' });
+  assert.deepEqual(fields(refused), { success: false, data: undefined, error, isError: true });
+  assert.deepEqual(terminal('dr-burn'), [{ type: 'tool:failed', module: 'framework', error }]);
+  const listed = await viaModel('dr-list', 'drafts', { action: 'list' });
+  assert.equal(listed.success, true);
   assert.deepEqual(terminal('dr-list'), [{ type: 'tool:completed', module: 'framework' }]);
 });

@@ -1280,8 +1280,8 @@ Subscribe to trace events for logging, UI updates, or debugging:
 ```typescript
 framework.onTrace((event) => {
   // inference:started, inference:completed, inference:aborted
-  // tool:started, then tool:completed, or tool:failed when the tool threw
-  // or its result is an error (isError, or success: false)
+  // tool:started, tool:completed, tool:failed (isError or success: false in
+  // the result is a failure; not every call emits both a start and an end)
   // process:received, process:completed
   // message:added, module:added, module:removed
   console.log(event.type, event);

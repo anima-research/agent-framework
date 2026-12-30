@@ -41,6 +41,8 @@ describe('the trace of a tool call whose answer is a failure', () => {
   let dir: string;
   let framework: AgentFramework;
   let traces: Trace[];
+  /** The result the last call `ended` dispatched gave the agent. */
+  let result: ToolResult;
 
   beforeEach(async () => {
     traces = [];
@@ -69,36 +71,43 @@ describe('the trace of a tool call whose answer is a failure', () => {
       dispatchToolCall(agent: string, call: unknown): void;
     };
     const original = internals.pushEvent;
-    await new Promise<void>((resolve) => {
-      internals.pushEvent = (event) => {
-        if ((event as { type: string }).type === 'tool-result') resolve();
-        else original.call(internals, event);
-      };
-      internals.dispatchToolCall('agent', { id: 'call', name, input });
-    });
-    internals.pushEvent = original;
+    try {
+      result = await new Promise<ToolResult>((resolve) => {
+        internals.pushEvent = (event) => {
+          const e = event as { type: string; callId?: string; result?: ToolResult };
+          if (e.type === 'tool-result' && e.callId === 'call') resolve(e.result!);
+          else original.call(internals, event);
+        };
+        internals.dispatchToolCall('agent', { id: 'call', name, input });
+      });
+    } finally {
+      internals.pushEvent = original;
+    }
     const ends = traces.filter((t) => t.callId === 'call' && (t.type === 'tool:completed' || t.type === 'tool:failed'));
     for (const end of ends) assert.equal(typeof end.durationMs, 'number', 'the trace says how long the call took');
     return ends.map(({ type, module, tool, error }) => ({ type, module, tool, ...(error !== undefined ? { error } : {}) }));
   }
 
-  for (const [as, error] of [
-    ['marked', 'no such row'],
-    ['unmarked', 'no such row'],
-    ['onlyMarked', 'half done'],
-    ['noWords', 'tool returned an error'],
-    ['throws', 'the module broke'],
+  // Each with the trace's error, and the result the agent still gets.
+  for (const [as, error, given] of [
+    ['marked', 'no such row', { success: false, isError: true, error: 'no such row' }],
+    ['unmarked', 'no such row', { success: false, error: 'no such row' }],
+    ['onlyMarked', 'half done', { success: true, isError: true, error: 'half done' }],
+    ['noWords', 'tool returned an error', { success: false, isError: true }],
+    ['throws', 'the module broke', { success: false, isError: true, error: 'the module broke' }],
   ] as const) {
     it(`a module tool's failure (${as}) is traced as tool:failed`, async () => {
       assert.deepEqual(await ended('probe--ask', { as }), [{ type: 'tool:failed', module: 'probe', tool: 'probe--ask', error }]);
+      assert.deepEqual(result, given);
     });
   }
 
-  it('a call refused before the module runs is traced as tool:failed', async () => {
+  it('a call whose arguments don\'t fit, which the module never gets, is traced as tool:failed', async () => {
     const [end, ...more] = await ended('probe--ask', {});
     assert.deepEqual(more, []);
     assert.equal(end?.type, 'tool:failed');
     assert.match(String(end?.error), /^Nothing was done:/);
+    assert.equal(result.error, end?.error);
   });
 
   for (const as of ['works', 'unsaid']) {
