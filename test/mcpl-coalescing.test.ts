@@ -591,10 +591,10 @@ test('#902: a deferred notice after a retraction opens a batch and leaves the de
   assert(f.lastRequest().includes('deletion_notice') && f.lastRequest().includes('document_diff'));
 });
 
-const afterNotice: Record<string, Array<[text: string, flags: Record<string, unknown>]>> = {
-  'an edit of the new create': [['new_create', {}], ['new_edit', {}]],
-  'an empty retraction': [['', { retract: true }]],
-  'a deferred notice': [['fallback', { deferred: true }]],
+const afterNotice: Record<string, Array<[text: string, flags: Record<string, unknown>, answer: Record<string, unknown>]>> = {
+  'an edit of the new create': [['new_create', {}, { outcome: 'appended' }], ['new_edit', {}, { outcome: 'replaced', priorEventId: 'later-0' }]],
+  'an empty retraction': [['', { retract: true }, { outcome: 'consumed' }]],
+  'a deferred notice': [['fallback', { deferred: true }, { outcome: 'first' }]],
 };
 for (const lane of ['push', 'channel-scoped push', 'channel message'] as const) for (const [what, sends] of Object.entries(afterNotice)) {
   if (lane === 'channel message' && what === 'a deferred notice') continue; // the push lane's only
@@ -609,12 +609,12 @@ for (const lane of ['push', 'channel-scoped push', 'channel message'] as const) 
       const r = lane === 'channel message'
         ? await f.send('channels/incoming', { messages: [{ ...f.channel(eventId, text, flags), tags }] })
         : await f.send('push/event', { ...f.params(eventId, text, { ...flags, ...(lane === 'push' ? {} : { channelId: 'chat' }) }), tags });
-      return (r.result.results?.[0] ?? r.result).coalesce.outcome;
+      return (r.result.results?.[0] ?? r.result).coalesce;
     };
     // No `initial`: its history is unknown, so the notice is appended.
     await send('1', 'first_text', {}, ['doc:quiet']);
-    assert.equal(await send('2', 'deletion_notice', { retract: true }, ['chat:deleted']), 'noted');
-    for (const [i, [text, flags]] of sends.entries()) await send(`later-${i}`, text, flags, ['doc:quiet']);
+    assert.equal((await send('2', 'deletion_notice', { retract: true }, ['chat:deleted'])).outcome, 'noted');
+    for (const [i, [text, flags, answer]] of sends.entries()) assert.deepEqual(await send(`later-${i}`, text, flags, ['doc:quiet']), answer);
     await f.framework.runUntilIdle();
     assert.equal(f.membrane.calls.length, 1, "the notice's wake starts its turn");
     assert(f.lastRequest().includes('deletion_notice'));

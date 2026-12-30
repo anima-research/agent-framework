@@ -639,7 +639,7 @@ backlog is simply its unread backlog. Past 4,096 subjects, each admission
 forgets subjects from the one touched longest ago
 while their occurrence has been read, until the table is back at that number
 or it meets one whose occurrence is unread; a subject with a pending batch
-stays. A deletion notice isn't its subject's occurrence, so an unread one
+stays. A deletion notice doesn't occupy its subject, so an unread one
 doesn't keep the subject, but the notice itself stays in context. A later occurrence of a forgotten subject is answered as one of a
 subject the host never saw. Receipts and subject records are kept in the
 `mcpl/coalescing` state (retry window 1 h). Each change since that state was

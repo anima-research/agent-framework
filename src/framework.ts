@@ -21216,7 +21216,8 @@ export class AgentFramework {
     tags?: string[];
     triggerInference?: boolean;
     targetAgents?: string[];
-    /** RFC-006: set when the coalescer delivers; rides the wake it queues. */
+    /** RFC-006: set when the coalescer delivers; stored on the row, and
+     *  rides the wake it queues as withdrawableBy says. */
     coalescingSubject?: string;
     deletionNotice?: true;
     /** The occurrence's suppression, when its wake decided it (CoalescedOccurrence.suppressionDecision). */
