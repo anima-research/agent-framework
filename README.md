@@ -615,22 +615,25 @@ notice only when some version was read (or history is unknown). `initial: true`
 on a create lets the host know the subject's history is complete, so a create →
 edit → delete that nobody read leaves no trace. `deferred: true` (push only)
 holds a batch of notices outside context and asks the server for the content
-with `push/render` when a turn is assembled. If the render fails or times out,
-or the server is disconnected then, the content of the latest notice (the
-fallback) is delivered instead, once for the batch, and the batch isn't rendered
-later. The batch's grant, feature set and channel are checked then, not when one
-is withdrawn: a batch that lacks one is dropped, and one that has it back by then
-isn't. Until a disconnected server's next policy exchange ends, the host checks
-against what the server had when it dropped: what its new declaration takes away
-on reconnect is gone at once, and what it adds waits for the server to accept the
-policy, as does anything it sends before then, a channel's removal included.
-Nothing is kept from a drop once the server ends that exchange without a grant,
-an operator disconnects (or closes its tab), restarts or connects it, or the host
-restarts: a turn assembled before the server has its grant (and channel) again
-drops the batch. Each render describes what changed since the one before it, so
-neither a later render nor a notice replaces an earlier render the model hasn't
-read: the newer render lands after it, and a retraction or a later plain
-occurrence withdraws the unread renders, newest first.
+with `push/render` when a turn is assembled. If rendering fails, times out or
+is unavailable after a disconnect, the host normally materializes the latest
+notice's content (the fallback) once for the batch. The notices aren't
+replayed. The host checks the grant, enabled feature set and any required
+channel at assembly and again before materialization. A failed check drops the
+batch; withdrawal alone doesn't erase it. After a disconnect these checks use
+what the server had when it dropped, until its next policy exchange ends.
+During a reconnect, reductions apply immediately and expansions wait for
+acceptance. Channel changes sent during negotiation don't affect pending
+batches until admitted under the new grant. If that connection drops first, the
+host discards the held change, so the previous registration can still allow the
+fallback. Nothing is kept from a drop once the server ends that exchange
+without a grant, an operator disconnects (or closes its tab), restarts or
+connects it, or the host restarts: a turn assembled before the server has its
+grant (and channel) again drops the batch. Each render describes what changed
+since the one before it, so neither a later render nor a notice replaces an
+earlier render the model hasn't read: the newer render lands after it, and a
+retraction or a later plain occurrence withdraws the unread renders, newest
+first.
 
 Plain content stays in context and is delivered on arrival through the ordinary
 channel/push path; the host only remembers where it landed. "Unread" means:

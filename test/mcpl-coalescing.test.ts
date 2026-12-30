@@ -997,16 +997,20 @@ function redeclare(f: Fixture, mcpl: Record<string, unknown>): Array<Record<stri
   return policies;
 }
 const publishing = { doc: { description: 'doc', uses: ['pushEvents', 'channels.incoming', 'channels.publish'] } };
-for (const [what, mcpl, policy, server] of [
+/** Declared at first by a server that adds channels.publish later. */
+const unpublished = { mcpl: { channels: { incoming: true, register: true } } };
+for (const [what, mcpl, policy, options] of [
   ['without pushEvents', { ...declared, pushEvents: false }, { disabled: ['doc'], without: 'pushEvents' }, {}],
   ['without channels.incoming', { ...declared, channels: { ...channels, incoming: false } }, { enabled: ['doc'], without: 'channels.incoming' }, {}],
   ['without the feature set', { ...declared, featureSets: {} }, {}, {}],
   ['with the feature set using a capability it no longer has', { ...declared, channels: { ...channels, publish: false }, featureSets: publishing }, { disabled: ['doc'], without: 'channels.publish' }, {}],
-  ['with the feature set using a capability its configuration denies', { ...declared, featureSets: publishing }, { disabled: ['doc'], without: 'channels.publish' }, { disabledCapabilities: ['channels.publish'] }],
+  ['with the feature set using a capability its configuration denies', { ...declared, featureSets: publishing }, { disabled: ['doc'], without: 'channels.publish' }, { server: { disabledCapabilities: ['channels.publish'] } }],
+  ['with the feature set using a capability it adds', { ...declared, featureSets: publishing }, { enabled: ['doc'] }, unpublished],
 ] as const) {
   for (const [then, words] of [['held', ''], ['dropped', ' and the server dropped again'], ['offered back', ', and again once it reconnected as it was']] as const) {
     test(`a batch whose server reconnected ${what} is dropped with that policy unanswered${words} (#901)`, async (t) => {
-      const f = await fixture({ server: { ...reconnecting.server, ...server } }); t.after(f.close); await f.register();
+      const { server, mcpl: first } = options as { server?: Record<string, unknown>; mcpl?: Record<string, unknown> };
+      const f = await fixture({ server: { ...reconnecting.server, ...server }, mcpl: first }); t.after(f.close); await f.register();
       const accepted = await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true, channelId: 'chat' }));
       assert.equal(accepted.result.accepted, true);
       const policies = redeclare(f, mcpl);
@@ -1022,6 +1026,60 @@ for (const [what, mcpl, policy, server] of [
       }
       await dropsRevoked(f);
       assert.equal(f.renders.length, 0);
+      f.releaseReplies();
+    });
+  }
+}
+
+test('a batch whose server reconnected without a capability its feature set used, then with it again, is dropped before that policy is answered (#901)', async (t) => {
+  const f = await fixture({ ...reconnecting, featureSets: publishing }); t.after(f.close);
+  await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true }));
+  redeclare(f, { ...declared, channels: unpublished.mcpl.channels });
+  await reconnectUnsettled(f);
+  const policies = redeclare(f, { ...declared, featureSets: publishing });
+  await reconnectUnsettled(f);
+  assert.deepEqual(policies[0].enabled, ['doc'], 'premise: the policy sent');
+  await dropsRevoked(f);
+  assert.equal(f.renders.length, 0);
+  f.releaseReplies();
+});
+
+// A declaration that changes on a reconnect counts as the same change made
+// live does (§6.7): what it adds waits for the policy to be accepted.
+for (const route of ['on a reconnect', 'through mcpl/manifestChanged'] as const) {
+  for (const [what, mcpl, outcome] of [
+    ['a capability its feature set now uses is dropped before the policy is answered', { ...declared, featureSets: publishing }, 'dropped'],
+    ['a capability its feature set now uses is rendered once the policy is accepted', { ...declared, featureSets: publishing }, 'accepted'],
+    ["a capability its feature set doesn't use is delivered before the policy is answered", declared, 'delivered'],
+    ['to its feature set a use of a capability it had is delivered before the policy is answered', { ...declared, ...unpublished.mcpl, featureSets: { doc: { description: 'doc', uses: ['pushEvents', 'channels.incoming'] } } }, 'delivered'],
+  ] as const) {
+    test(`a batch whose server added, ${route}, ${what} (#901)`, async (t) => {
+      const f = await fixture({ ...reconnecting, ...unpublished }); t.after(f.close); await f.register();
+      const live = route !== 'on a reconnect';
+      await f.send('push/event', f.params('1', outcome === 'dropped' ? 'revoked_fallback' : 'fallback_text', { deferred: true, channelId: 'chat' }));
+      const policies = redeclare(f, mcpl);
+      if (live) {
+        f.holdReplies('featureSets/update');
+        f.answer('mcpl/manifest', () => mcpl);
+        f.notify('mcpl/manifestChanged', {});
+        await eventually(() => policies.length > 0, "the manifest change's policy request");
+      } else await reconnectUnsettled(f);
+      assert.deepEqual([policies[0].enabled, (policies[0].effectiveCapabilities as string[]).includes('channels.publish')],
+        [['doc'], 'publish' in mcpl.channels], 'premise: the whole proposal is sent');
+      if (outcome === 'accepted') {
+        f.releaseReplies();
+        const granted = () => (editorOf(f) as unknown as { grant: { has(path: string): boolean } } | null)?.grant.has('channels.publish') === true;
+        await eventually(granted, 'the policy being accepted');
+        if (!live) await f.register();
+      }
+      if (outcome === 'dropped') await dropsRevoked(f);
+      else await settles(f.framework.runUntilIdle(), 'the turn that delivers the batch');
+      const rendered = outcome === 'accepted' || (outcome === 'delivered' && live);
+      assert.equal(f.renders.length, rendered ? 1 : 0);
+      if (outcome !== 'dropped') {
+        assert(f.lastRequest().includes(rendered ? 'document_diff' : 'fallback_text'));
+        assert.equal(copies(f, 'fallback_text'), rendered ? 0 : 1);
+      }
       f.releaseReplies();
     });
   }

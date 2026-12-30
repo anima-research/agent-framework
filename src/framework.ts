@@ -40074,8 +40074,15 @@ export class AgentFramework {
       grant,
     );
     // After a reconnect: what the drop left to judge pending work by loses
-    // now what this policy takes away, and gains nothing from it.
-    if (connection.lostAuthority) connection.narrowLostAuthority(grant, this.featureSetManager!.getEnabledFeatureSets(config.id));
+    // now what this policy takes away, and gains nothing from it. A feature
+    // set that now uses what the server didn't have waits for the receipt, as
+    // in handleManifestChanged's phase 1.
+    const lost = connection.lostAuthority;
+    if (lost) {
+      const declared = this.featureSetManager!.getDeclaredFeatureSets(config.id);
+      connection.narrowLostAuthority(grant, this.featureSetManager!.getEnabledFeatureSets(config.id)
+        .filter((name) => declared?.[name]?.uses.every((path) => lost.grant.has(path))));
+    }
 
     // §5.3: initial policy MUST be a Request, MUST precede first fan-out,
     // and MUST be sent even when nothing is enabled or disabled — a server
