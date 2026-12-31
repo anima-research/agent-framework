@@ -1501,11 +1501,12 @@ describe("an editor's save by rename, with the watcher running", () => {
 
 describe('the catch-up pass at start', () => {
   /**
-   * Run `fn` with chokidar's own directory reads (chokidar's and readdirp's) made to wait first, as `wait` says.
+   * Run `fn` with the watcher's own directory reads (chokidar's and readdirp's, or on macOS TreeWatch's) made to wait
+   * first, as `wait` says. "chokidar" below stands for whichever it is.
    * `reads.delayed` counts the reads that waited, so a test can show the delay reached chokidar.
    */
   async function withChokidarReaddir<T>(wait: () => Promise<void>, fn: (reads: { delayed: number }) => Promise<T>): Promise<T> {
-    const fromChokidar = () => /node_modules\/(chokidar|readdirp)\//.test(new Error().stack ?? '');
+    const fromChokidar = () => /node_modules\/(chokidar|readdirp)\/|\/tree-watch\.js/.test(new Error().stack ?? '');
     const reads = { delayed: 0 };
     return withFsPromises('readdir', (original) => async function (this: unknown, ...args: any[]) {
       if (fromChokidar()) {
