@@ -152,3 +152,117 @@ test('watchdog does NOT kill a healthy (heartbeating) process', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/** A preload the worker inherits through execArgv: a moment after the worker
+ *  starts, it steps the worker's own Date.now by WD_STEP_MS on every call (a
+ *  single step is absorbed when a check sees a new count), and leaves the main
+ *  thread's clock alone. What a wall-clock step between the two threads looks
+ *  like to the watchdog (#1090). It writes WD_STEP_MARK once the step is in,
+ *  so a test can tell a preload that broke from one that ran. */
+function workerClockStep(dir: string): string {
+  const preload = join(dir, 'worker-clock-step.cjs');
+  writeFileSync(
+    preload,
+    `
+    const { isMainThread } = require('node:worker_threads');
+    const { writeFileSync } = require('node:fs');
+    const step = Number(process.env.WD_STEP_MS);
+    if (!isMainThread) setTimeout(() => {
+      const real = Date.now; let n = 0; Date.now = () => real() + step * ++n;
+      writeFileSync(process.env.WD_STEP_MARK, '');
+    }, 150);
+    `,
+  );
+  return preload;
+}
+const stepMark = (dir: string) => join(dir, 'step-applied');
+
+function runWithWorkerClockStep(dir: string, stepMs: number, script: string): Promise<{ code: number | null; signal: string | null; gaveUp: boolean; elapsedMs: number }> {
+  return new Promise((resolve) => {
+    const started = performance.now();
+    const child = spawn(process.execPath, ['--require', workerClockStep(dir), script], { stdio: 'ignore', env: { ...process.env, WD_STEP_MS: String(stepMs), WD_STEP_MARK: stepMark(dir) } });
+    let gaveUp = false;
+    const giveUp = setTimeout(() => { gaveUp = true; child.kill('SIGKILL'); }, LONGER_THAN_ANY_START_MS);
+    child.on('exit', (code, signal) => { clearTimeout(giveUp); resolve({ code, signal, gaveUp, elapsedMs: performance.now() - started }); });
+  });
+}
+
+test("a step of the worker's wall clock forward past the threshold doesn't kill a healthy process (#1090)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wd-step-fwd-'));
+  const script = join(dir, 'healthy.mjs');
+  writeFileSync(
+    script,
+    `
+    import { LivenessWatchdog } from ${JSON.stringify(WATCHDOG)};
+    new LivenessWatchdog({ enabled: true, thresholdMs: 400, heartbeatMs: 100, action: 'exit' }).start();
+    setTimeout(() => process.exit(0), ${HEALTHY_WINDOW_MS});
+    `,
+  );
+  try {
+    const { code, signal, gaveUp } = await runWithWorkerClockStep(dir, 60_000, script);
+    assert.ok(!gaveUp, `the healthy child hadn't ended by ${LONGER_THAN_ANY_START_MS} ms, so the test ended it`);
+    assert.ok(existsSync(stepMark(dir)), 'the preload never stepped the worker\'s clock, so the run proved nothing');
+    assert.strictEqual(signal, null, `a healthy process whose watchdog worker saw its clock jump forward a minute was signalled: ${signal}`);
+    assert.strictEqual(code, 0, `healthy process should exit cleanly; it exited ${code}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a step of the worker's wall clock back past the threshold doesn't hide a wedge (#1090)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wd-step-back-'));
+  const script = join(dir, 'wedged.mjs');
+  writeFileSync(
+    script,
+    `
+    import { LivenessWatchdog } from ${JSON.stringify(WATCHDOG)};
+    new LivenessWatchdog({ enabled: true, thresholdMs: 400, heartbeatMs: 100, action: 'exit' }).start();
+    setTimeout(() => { const end = performance.now() + ${NEVER_FIRES_IN_A_TEST_MS}; while (performance.now() < end) {} }, 300);
+    `,
+  );
+  try {
+    // Stepped back by far more than the give-up, so a watchdog that reads the step as silence undone runs into
+    // the give-up first, whatever the host's load; the detection time itself isn't asserted (R1-3).
+    const { signal, gaveUp } = await runWithWorkerClockStep(dir, -600_000, script);
+    assert.ok(!gaveUp, gaveUpMessage);
+    assert.ok(existsSync(stepMark(dir)), 'the preload never stepped the worker\'s clock, so the run proved nothing');
+    assert.strictEqual(signal, 'SIGKILL', `expected SIGKILL, got ${signal}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** A healthy process stopped for longer than the threshold and then resumed:
+ *  what a paused container, a debugger, or a sleeping Mac does. On resume
+ *  both threads are overdue; whichever runs first decides, so one run can go
+ *  either way (the review saw 12 to 17 kills in 20 on the old rule). Several
+ *  runs catch a watchdog that counts the pause as silence; with silence
+ *  counted only while the worker was awake, none is killed (#1097 R1-1). */
+test('a healthy process paused past the threshold and resumed is not killed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wd-paused-'));
+  const script = join(dir, 'healthy.mjs');
+  writeFileSync(
+    script,
+    `
+    import { LivenessWatchdog } from ${JSON.stringify(WATCHDOG)};
+    new LivenessWatchdog({ enabled: true, thresholdMs: 1000, heartbeatMs: 100, action: 'exit' }).start();
+    setTimeout(() => process.exit(0), 7000);
+    `,
+  );
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  try {
+    for (let run = 1; run <= 4; run++) {
+      const child = spawn(process.execPath, [script], { stdio: 'ignore' });
+      const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+      await sleep(800);
+      child.kill('SIGSTOP');
+      await sleep(2500);
+      child.kill('SIGCONT');
+      const { code, signal } = await exited;
+      assert.strictEqual(signal, null, `run ${run}: a healthy process paused 2.5 s against a 1 s threshold was signalled on resume: ${signal}`);
+      assert.strictEqual(code, 0, `run ${run}: healthy process should exit cleanly; it exited ${code}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

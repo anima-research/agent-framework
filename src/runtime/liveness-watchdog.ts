@@ -7,10 +7,11 @@
  * goes silently deaf. A same-thread timer can't catch this (it can't fire while
  * the loop is blocked), so detection must live off-thread.
  *
- * Mechanism: the main thread stamps a heartbeat (and an optional phase label)
- * into shared memory on a timer. A worker thread — which keeps running even when
- * main is wedged — watches the heartbeat; if it goes stale past a threshold it
- * writes a diagnostic and kills the whole process:
+ * Mechanism: the main thread bumps a heartbeat counter (and sets an optional
+ * phase label) in shared memory on a timer. A worker thread — which keeps
+ * running even when main is wedged — watches the counter, and measures on its
+ * own monotonic clock how long it has been since the counter last moved; past
+ * a threshold it writes a diagnostic and kills the whole process:
  *   - 'abort' → SIGABRT (core dump if enabled, for an offline stack) then dies
  *   - 'exit'  → SIGKILL (clean, quiet; rely on the supervisor to restart)
  * Either way the supervisor (launchd/systemd) restarts a fresh process instead
@@ -23,7 +24,11 @@ import { phaseChannel } from '@animalabs/context-manager';
 
 const WORKER_PATH = join(dirname(fileURLToPath(import.meta.url)), 'liveness-watchdog-worker.js');
 
-const HEARTBEAT_OFFSET = 0; // Float64: last heartbeat (ms since epoch)
+// Int32: the heartbeat count, bumped with Atomics. A count, not a time: the
+// worker measures the silence on its own clock, so no clock crosses the thread
+// boundary (a Date.now() stamped here and read there counted a wall-clock step
+// between the threads as silence, and performance.now() is per thread; #1090).
+const HEARTBEAT_OFFSET = 0;
 const PHASE_OFFSET = 16; // Uint8[48]: current phase label (UTF-8)
 const PHASE_LEN = 48;
 const SAB_SIZE = 64;
@@ -43,7 +48,7 @@ export interface WatchdogOptions {
 
 export class LivenessWatchdog {
   private readonly sab = new SharedArrayBuffer(SAB_SIZE);
-  private readonly hb = new Float64Array(this.sab, HEARTBEAT_OFFSET, 1);
+  private readonly beats = new Int32Array(this.sab, HEARTBEAT_OFFSET, 1);
   private readonly phaseBuf = new Uint8Array(this.sab, PHASE_OFFSET, PHASE_LEN);
   private readonly enc = new TextEncoder();
   private timer?: ReturnType<typeof setInterval>;
@@ -85,9 +90,9 @@ export class LivenessWatchdog {
     this.setPhase('idle');
   }
 
-  /** Stamp liveness. Called on a timer; the worker watches for staleness. */
+  /** Bump the heartbeat count. Called on a timer; the worker watches for it to stop moving. */
   private beat(): void {
-    this.hb[0] = Date.now();
+    Atomics.add(this.beats, 0, 1);
   }
 
   /**
