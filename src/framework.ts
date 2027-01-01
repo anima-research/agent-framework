@@ -12810,7 +12810,7 @@ export class AgentFramework {
         // The copies, and the framing below, are the child's own rows: its
         // inheritance and what it is told it is, stored for it, whoever they
         // name as their participant.
-        const { messages } = await parent.getContextManager().compile();
+        const { messages } = await parent.getContextManager().compile(undefined, undefined, { dryRun: true });
         for (const message of messages) {
           storeOwnRow(
             created.agent,
