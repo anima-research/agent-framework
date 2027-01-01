@@ -703,8 +703,9 @@ export interface ModuleContext {
    *
    * A `code_execution` script started this way is the agent's, as one started
    * through `callTool` in its name is. Its calls are held to the agent's
-   * lists, but they can use the agent's own verbs, and after a `skip_reply`
-   * the script's result ends the turn if your tool returns it as its own.
+   * lists, but they can use `think`, `journal`, `skip_reply` and `drafts`,
+   * and after a `skip_reply` the script's result ends the turn if your tool
+   * returns it as its own.
    *
    * Check each result before the next step, since an earlier step isn't
    * undone.
@@ -713,8 +714,9 @@ export interface ModuleContext {
    * the agent's own. A `module:tool-call` trace names the module. But the
    * call is never one of the turn's own, and a `callerTurnId` on it is
    * dropped: a `channel_open` doesn't move where the agent's plain speech
-   * goes, and a `channel_publish` doesn't default to the turn's channel, so
-   * name a channel by its id and server. As with `callTool`, no
+   * goes, and a `channel_publish` takes no default from the turn. It may still
+   * fall back to another channel, such as a fork's home or the latest inbound
+   * one, so always name a channel by its id and server. As with `callTool`, no
    * tool_use/tool_result is recorded in the agent's context, though the tool
    * itself may write there. Give the call an id of its own.
    *
