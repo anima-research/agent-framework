@@ -21,7 +21,10 @@ export interface MountConfig {
    * - 'chronicle': the workspace keeps the mount's files in its store, where
    *   writes and edits land first, and takes in disk's changes under the
    *   three-way rule as `read`, listings, searches, syncs and scans reach
-   *   them. Its tools read the store's copy.
+   *   them. Its tools read the store's copy, except that on a read-only mount
+   *   `read` shows disk's current text for an `unknown-provenance` conflict
+   *   with no store-origin mark or disk evidence for the path; where disk's
+   *   file is binary or too large, it shows the store's copy, with a warning.
    * - 'direct': for a checkout, such as a git one, whose history is its
    *   own. Every read, listing and search is disk's own copy as it is when
    *   it runs, and none of its files go into the store. No scan or watcher
@@ -70,9 +73,9 @@ export interface MountConfig {
    * the store holding changes there that disk lacks, on the branch selected
    * then: a draft, a workspace deletion or a conflict, as `status` counts
    * them pending, or an intent the workspace can't read, which may hold one
-   * of those. They stay in view, and the workspace says so on stderr and
-   * through the framework's ops alerts, naming them and the ways to start it
-   * direct. Until a start finds none held, it takes no writes, edits or
+   * of those. They stay recorded and listed, and the workspace says so on
+   * stderr and through the framework's ops alerts, naming them and the ways
+   * to start it direct. Until a start finds none held, it takes no writes, edits or
    * deletions, so what's held only shrinks: a `sync` of a held path takes
    * disk's copy, and a `materialize` naming the mount writes the store's.
    * It runs unwatched, and walks by the direct kind's default

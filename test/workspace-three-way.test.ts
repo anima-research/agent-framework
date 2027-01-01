@@ -36,6 +36,7 @@ import { changesFlow, isProbe } from './helpers/watcher-flow.js';
 
 const FAULT_FIXTURE = join(import.meta.dirname, 'fixtures/workspace-fault.mjs');
 const TREE = 'workspace/work/tree';
+const INTENTS = 'workspace/work/intent';
 const ONE_PX_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
   'base64',
@@ -141,8 +142,8 @@ class Env {
   }
 
   /** A workspace entry written straight into the tree: no evidence, no intent (a pre-383 store). */
-  legacyEntry(path: string, content: string): void {
-    const bytes = Buffer.from(content);
+  legacyEntry(path: string, content: string | Buffer): void {
+    const bytes = Buffer.from(content as string);
     const blobHash = this.store.storeBlob(bytes, 'text/plain');
     this.store.treeSet(TREE, path, { blobHash, size: bytes.byteLength, mode: 0o644 });
   }
@@ -7336,6 +7337,185 @@ describe('on-agent-action', () => {
       () => call(m, 'ls', { path: 'work', recursive: true }));
     assert.deepEqual(data.entries, []);
     assert.deepEqual(data.incomplete, [{ path: '', reason: 'the selected branch kept changing while the scan ran — listing it checks it afresh' }]);
+  });
+
+  const DISK_SHOWN = "This read shows disk's copy. The workspace also keeps a different one, which may be out of date or hold unpushed edits "
+    + "(conflict: unknown-provenance); grep searches it. Syncing this path drops it and takes disk's state; a whole-mount sync keeps it.";
+  const STORED_SHOWN = (why: string) => "This read shows the workspace's copy, which may be out of date or hold unpushed edits (conflict: unknown-provenance). "
+    + `Disk's copy can't be shown: ${why} Syncing this path drops the workspace's copy.`;
+  const IN_DOUBT = /^The path is in conflict with disk \(unknown-provenance\): this read shows the workspace's copy, which may be out of date or hold unpushed edits\. Sync the path to keep disk's copy/;
+
+  test("on a read-only mount, a read shows disk's text over a stored copy nothing accounts for, and a file sync, unlike a whole-mount sync, drops that copy", async (t) => {
+    const env = new Env(t);
+    let m = await env.open({ mode: 'read-only' });
+    env.legacyEntry('a.txt', 'old\n');
+    env.writeDisk('a.txt', 'one\ntwo\n');
+
+    const first = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(first.content, '     1\tone\n     2\ttwo');
+    assert.equal(first.note, DISK_SHOWN);
+    const page = await call(m, 'read', { path: 'work/a.txt', offset: 2, limit: 1 });
+    assert.equal(page.content, '     2\ttwo');
+
+    // Disk moves on after the conflict was recorded, and the store is reopened.
+    env.writeDisk('a.txt', 'three\n');
+    m = await env.restart(m, { mode: 'read-only' });
+    assert.equal(await contentOf(m, 'a.txt'), 'three\n');
+
+    // Neither the reads nor a sync of the mount touched the workspace's copy.
+    const whole = await call(m, 'sync', {});
+    assert.equal(whole.totalConflicts, 1);
+    assert.equal(whole.results[0].discarded, undefined);
+    assert.equal(storedOf(env, 'a.txt'), 'old\n');
+    assert.equal((await entryOf(m, 'a.txt'))?.conflict?.kind, 'unknown-provenance');
+
+    const named = await call(m, 'sync', { path: 'work/a.txt' });
+    assert.deepEqual(named.results[0].discarded, [{ path: 'a.txt', was: 'conflict', op: 'modified' }]);
+    const after = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(after.content, '     1\tthree');
+    assert.equal(after.note, undefined);
+  });
+
+  test("on a read-only mount, where disk's copy is binary or over the size limit, a read shows the stored one, and says it's in doubt and why disk's isn't shown", async (t) => {
+    const env = new Env(t);
+    const m = await env.open({ mode: 'read-only', maxFileSize: 100 });
+    for (const path of ['a.dat', 'fits.txt', 'over.txt']) env.legacyEntry(path, 'old\n');
+    env.legacyEntry('a.png', ONE_PX_PNG);
+    env.writeDisk('a.dat', Buffer.from([0, 1, 2, 0xff]));
+    env.writeDisk('fits.txt', 'x'.repeat(100));
+    env.writeDisk('over.txt', 'x'.repeat(101));
+    const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+    env.writeDisk('a.png', gif);
+
+    const binary = await call(m, 'read', { path: 'work/a.dat' });
+    assert.equal(binary.content, '     1\told');
+    assert.equal(binary.note, STORED_SHOWN("it's binary."));
+    assert.equal((await call(m, 'read', { path: 'work/fits.txt' })).note, DISK_SHOWN);
+    const over = await call(m, 'read', { path: 'work/over.txt' });
+    assert.equal(over.content, '     1\told');
+    assert.equal(over.note, STORED_SHOWN("it's 101 bytes, past this mount's 100-byte limit on a file."));
+
+    // read_image shows the stored image, not the one disk holds.
+    const image = await call(m, 'read', { path: 'work/a.png' });
+    assert.ok(image.note.endsWith(STORED_SHOWN("it's binary. read_image tries the workspace's copy first, so it may show a different image.")), image.note);
+    const shown = await call(m, 'read_image', { path: 'work/a.png' });
+    assert.deepEqual(Buffer.from(shown.find((b: { type: string }) => b.type === 'image').data, 'base64'), ONE_PX_PNG);
+  });
+
+  test("a read shows the workspace's copy of an unknown-provenance conflict where the mount takes writes, and a recorded draft where it no longer does", async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    env.legacyEntry('a.txt', 'old\n');
+    env.writeDisk('a.txt', 'new\n');
+    const writable = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(writable.content, '     1\told');
+    assert.match(writable.note, /^The path is in conflict with disk \(unknown-provenance\): this read shows the workspace's copy\. Sync .* or materialize it with force/);
+    await call(m, 'write', { path: 'work/a.txt', content: 'a draft\n' });
+
+    m = await env.restart(m, { mode: 'read-only' });
+    const data = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(data.content, '     1\ta draft');
+    assert.match(data.note, IN_DOUBT);
+  });
+
+  test("a read on a read-only mount never takes a marked draft for an unmarked copy, whichever read of its record fails", async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    env.legacyEntry('a.txt', 'old\n');
+    env.writeDisk('a.txt', 'new\n');
+    await call(m, 'read', { path: 'work/a.txt' });
+    await call(m, 'write', { path: 'work/a.txt', content: 'a draft\n' });
+    m = await env.restart(m, { mode: 'read-only' });
+
+    const record = env.store.treeGet(INTENTS, 'a.txt')!.blobHash;
+    const store = env.store as unknown as { getBlob: (hash: string) => Buffer | null };
+    const getBlob = store.getBlob.bind(env.store);
+    let failed = 0;
+    for (let nth = 1; nth <= 5; nth++) {
+      let reads = 0;
+      store.getBlob = (hash) => {
+        if (hash === record && ++reads === nth) {
+          failed++;
+          throw new Error('Input/output error');
+        }
+        return getBlob(hash);
+      };
+      assert.equal(await contentOf(m, 'a.txt'), 'a draft\n', `with read ${nth} of the record failing`);
+    }
+    assert.ok(failed > 0);
+  });
+
+  test('a read on a read-only mount that finds another branch selected after its check shows that branch\'s copy', async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    env.legacyEntry('a.txt', 'old\n');
+    env.writeDisk('a.txt', 'new\n');
+    const main = env.store.currentBranch().name;
+    env.store.createBranch('other', main);
+    env.store.switchBranch('other');
+    await call(m, 'read', { path: 'work/a.txt' });
+    await call(m, 'write', { path: 'work/a.txt', content: 'a draft\n' });
+    env.store.switchBranch(main);
+    m = await env.restart(m, { mode: 'read-only' });
+    env.store.switchBranch(main);
+
+    // The conflict's event comes between the check and the read of the copy.
+    const push = env.events.push.bind(env.events);
+    env.events.push = (...events) => {
+      env.store.switchBranch('other');
+      return push(...events);
+    };
+    const data = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(env.store.currentBranch().name, 'other');
+    assert.equal(data.content, '     1\ta draft');
+    assert.match(data.note, IN_DOUBT);
+  });
+
+  test("a read on a read-only mount shows the workspace's copy where the conflict is of another kind, or disk has lost its file since", async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    await seedSynced(env, m, 'draft.txt', 'v1\n');
+    await call(m, 'write', { path: 'work/draft.txt', content: 'a draft\n' });
+    env.writeDisk('draft.txt', 'v2\n');
+    assert.equal((await entryOf(m, 'draft.txt'))?.conflict?.kind, 'both-changed');
+    env.legacyEntry('gone.txt', 'old\n');
+    env.writeDisk('gone.txt', 'new\n');
+    assert.equal((await entryOf(m, 'gone.txt'))?.conflict?.kind, 'unknown-provenance');
+    env.rmDisk('gone.txt');
+
+    // The root moves, so nothing records what disk last held at either path.
+    const moved = join(env.root, 'moved');
+    renameSync(env.dir, moved);
+    m = await env.restart(m, { mode: 'read-only', path: moved });
+    const draft = await call(m, 'read', { path: 'work/draft.txt' });
+    assert.equal(draft.content, '     1\ta draft');
+    assert.match(draft.note, /^The path is in conflict with disk \(both-changed\): this read shows the workspace's copy\. /);
+    const gone = await call(m, 'read', { path: 'work/gone.txt' });
+    assert.equal(gone.content, '     1\told');
+    assert.match(gone.note, /^The path is in conflict with disk \(unknown-provenance\): this read shows the workspace's copy\. Sync the path to take disk's deletion/);
+  });
+
+  test("a read on a read-only mount shows the workspace's copy of an unknown-provenance conflict, a draft or not, after another branch synced the path", async (t) => {
+    const env = new Env(t);
+    let m = await env.open();
+    for (const path of ['a.txt', 'b.txt']) {
+      env.legacyEntry(path, 'old\n');
+      env.writeDisk(path, 'new\n');
+    }
+    assert.equal((await entryOf(m, 'a.txt'))?.conflict?.kind, 'unknown-provenance');
+    env.store.createBranch('other', env.store.currentBranch().name);
+    for (const path of ['a.txt', 'b.txt']) await call(m, 'sync', { path: `work/${path}` });
+    env.store.switchBranch('other');
+    await call(m, 'write', { path: 'work/a.txt', content: 'a draft\n' });
+
+    m = await env.restart(m, { mode: 'read-only' });
+    env.store.switchBranch('other');
+    const data = await call(m, 'read', { path: 'work/a.txt' });
+    assert.equal(data.content, '     1\ta draft');
+    assert.match(data.note, IN_DOUBT);
+    const old = await call(m, 'read', { path: 'work/b.txt' });
+    assert.equal(old.content, '     1\told');
+    assert.match(old.note, IN_DOUBT);
   });
 
   test("a read whose disk check gives up on a branch that keeps changing says it shows the workspace's copy, and why", async (t) => {
