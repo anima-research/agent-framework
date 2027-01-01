@@ -9,6 +9,7 @@ import { watch, type FSWatcher } from 'chokidar';
 import { closeSync, constants, fstatSync, mkdirSync, openSync, statSync, type Stats } from 'node:fs';
 import { basename, resolve, sep } from 'node:path';
 import { passedOverAt } from './observe.js';
+import { TreeWatch } from './tree-watch.js';
 import { type MountConfig } from './types.js';
 
 export type FsOp = 'created' | 'modified' | 'deleted';
@@ -51,7 +52,7 @@ export const identityOf = (stat: Stats): RootIdentity => ({ dev: stat.dev, ino: 
  * Handles debouncing, ignore patterns, and write suppression.
  */
 export class MountWatcher {
-  private watcher: FSWatcher | null = null;
+  private watcher: FSWatcher | TreeWatch | null = null;
   // Most recent op seen per path within the current debounce window.
   // create -> modify collapses to 'created' (single batch); a trailing delete
   // wins, and delete -> create reads as 'modified' (see mergeOp).
@@ -121,7 +122,12 @@ export class MountWatcher {
 
     const ignore = this.config.ignore ?? [];
 
-    this.watcher = watch(this.root, {
+    const settled = { stabilityThreshold: 100, pollInterval: 50 };
+    this.watcher = this.oneWatch() ? new TreeWatch(this.root, {
+      ignored: (path, isDirectory) => passedOverAt(path, ignore, this.others, isDirectory) !== undefined,
+      ...settled,
+      startingMs: 5000,
+    }) : watch(this.root, {
       // What a walk passes over by design, by the path relative to the mount:
       // another mount's directory, the mount's ignore list and editors' swap
       // and backup files. chokidar 4
@@ -149,10 +155,7 @@ export class MountWatcher {
       persistent: true,
       ignoreInitial: true,
       followSymlinks: this.config.followSymlinks ?? false,
-      awaitWriteFinish: {
-        stabilityThreshold: 100,
-        pollInterval: 50,
-      },
+      awaitWriteFinish: settled,
     });
 
     const handleEvent = (op: FsOp) => (filePath: string) => {
@@ -199,6 +202,16 @@ export class MountWatcher {
     });
 
     this.captureRootIdentity();
+  }
+
+  /**
+   * Whether one watch covers the mount (see TreeWatch): on macOS, unless its
+   * links are followed, whose targets can lie outside it, or chokidar is told
+   * to poll, as for a volume that reports no changes.
+   */
+  private oneWatch(): boolean {
+    const polls = !['', '0', 'false'].includes((process.env.CHOKIDAR_USEPOLLING ?? '').toLowerCase());
+    return process.platform === 'darwin' && !this.config.followSymlinks && !polls;
   }
 
   /**
