@@ -181,18 +181,22 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
     await first.close();
   });
 
-  it('reports as gone what went before it was first read, and a directory whose mode changes not at all', async () => {
-    put('d/old'); put('d/kept'); put('d/sub/x'); put('a');
-    await sleep(1000);
-    const { readdir } = fs.promises;
-    await instead(fs.promises, 'readdir', async (path: string, ...rest: []) => {
-      if (path === at('d')) { rmSync(at('d/old'), { force: true }); rmSync(at('d/sub'), { recursive: true, force: true }); await sleep(300); }
-      return readdir(path, ...rest);
-    }, () => listen(new TreeWatch(root, { ...options, startingMs: 5000 })));
-    await until('both are told of', () => seen.includes('unlink d/old') && seen.includes('unlink d/sub/x'));
-    fs.chmodSync(at('d'), 0o700);
-    await sleep(600);
-    assert.deepEqual(seen.filter((s) => !s.startsWith('unlink ')), []);
+  it('reports as gone what an event names and was gone before it was first read', async () => {
+    put('d/kept'); put('d/skip/x'); utimesSync(at('d/kept'), 1e9, 1e9);
+    await sleep(1500);
+    // The system's own events are left out.
+    const { watch } = fs; let heard = (_event: string, _name: string | null): void => {};
+    await instead(fs, 'watch', (path: string, _options: object, listener: typeof heard) => { heard = listener; return watch(path, () => {}); }, async () => {
+      const ready = listen(new TreeWatch(root, { ...options, startingMs: 5000, ignored: (path, isDirectory) => isDirectory && path === 'd/skip' }));
+      for (const name of ['d/old', 'd/sub/x', 'd/skip', 'd/kept', 'root']) heard('rename', name);
+      await ready;
+      heard('rename', 'd/late');
+      await until('all are told of', () => seen.length >= 3);
+      fs.chmodSync(at('d'), 0o700);
+      heard('rename', 'd');
+      await sleep(600);
+      assert.deepEqual([...seen].sort(), ['unlink d/late', 'unlink d/old', 'unlink d/sub/x'], 'not the root, nor what is there or passed over, nor what is in a directory whose mode changed');
+    });
   });
 
   it('asks a parent once about a directory it lists and that is not to be found', async () => {
@@ -247,8 +251,6 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
     open.push({ close: () => mount.stop() });
     mount.start();
     await isReady;
-    // Until then the root's own first event is passed on as of a file named like it that is gone.
-    await sleep(5000);
     await flows();
     await expect(() => put('root'), ['add root']);
     await expect(() => put('root', 'other'), ['change root']);

@@ -186,7 +186,10 @@ export class TreeWatch extends EventEmitter {
   private async reportNeverSeen(paths: readonly string[]): Promise<void> {
     await Promise.all(paths.map(async (path) => {
       const [dir, name] = partsOf(path);
-      if (path === '' || this.dirs.get(dir)?.has(name) || this.options.ignored(path, false)) return;
+      // The root's own events come under its name, and say nothing of a file.
+      if (path === '' || path === basename(this.root) || this.dirs.get(dir)?.has(name)) return;
+      // Nothing tells whether it was a file or a directory.
+      if (this.options.ignored(path, false) || this.options.ignored(path, true)) return;
       if (!await this.statsOf(path) && !this.closed) this.emit('unlink', join(this.root, path));
     }));
   }
