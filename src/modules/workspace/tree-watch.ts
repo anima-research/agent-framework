@@ -10,7 +10,9 @@
  *
  * `fs.watch` says only that something happened at a path, so this keeps what
  * is in each directory and tells from the disk whether a file is new, changed
- * or gone. It doesn't follow symlinks: a link is reported as a file is.
+ * or gone. Where it can't be sure it says "changed": the module reads each path
+ * it is told of, and one that is as it was makes no event. It doesn't follow
+ * symlinks: a link is reported as a file is.
  */
 
 import { EventEmitter } from 'node:events';
@@ -18,15 +20,21 @@ import { watch, type Dirent, type FSWatcher, type Stats } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
-interface KnownFile { size: number; mtimeMs: number; ino: number }
+interface KnownFile { size: number; mtimeMs: number; ctimeMs: number; ino: number }
 type Known = KnownFile | 'directory';
 
 interface Settling { op: 'add' | 'change'; seen: KnownFile; since: number }
 
-const factsOf = (s: Stats): KnownFile => ({ size: s.size, mtimeMs: s.mtimeMs, ino: s.ino });
-const alike = (a: KnownFile, b: KnownFile): boolean => a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino;
+const factsOf = ({ size, mtimeMs, ctimeMs, ino }: Stats): KnownFile => ({ size, mtimeMs, ctimeMs, ino });
+const alike = (a: KnownFile, b: KnownFile): boolean => a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino;
+const isFile = (entry: Stats | Dirent): boolean => entry.isFile() || entry.isSymbolicLink();
+const isMissing = (error: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
 const folded = (name: string): string => name.normalize('NFC').toLowerCase();
 const under = (dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`);
+const partsOf = (path: string): [dir: string, name: string] => {
+  const slash = path.lastIndexOf('/');
+  return [path.slice(0, Math.max(slash, 0)), path.slice(slash + 1)];
+};
 
 export interface TreeWatchOptions {
   /** Whether a path relative to the root is passed over, with all beneath it. */
@@ -40,16 +48,25 @@ export class TreeWatch extends EventEmitter {
   private watcher: FSWatcher | null = null;
   /** What each directory held when last read, by its path relative to the root. */
   private readonly dirs = new Map<string, Map<string, Known>>();
-  /** Paths something happened at, to be looked at. */
+  /** Paths something happened at, to be looked at; '' for the whole tree. */
   private readonly due = new Set<string>();
-  private looking = false;
+  private looking = true;
   private readonly settling = new Map<string, Settling>();
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
 
   constructor(private readonly root: string, private readonly options: TreeWatchOptions) {
     super();
-    void this.start();
+    let failed: unknown;
+    try {
+      // Before the first read, so that nothing between the two is missed.
+      this.watcher = watch(root, { recursive: true }, (event, name) => this.heard(event, name));
+      this.watcher.on('error', (error) => this.ended(error));
+    } catch (error) {
+      failed = error;
+    }
+    // Later, when the listeners are there.
+    setImmediate(() => void this.start(failed));
   }
 
   async close(): Promise<void> {
@@ -62,34 +79,40 @@ export class TreeWatch extends EventEmitter {
     this.watcher = null;
   }
 
-  private async start(): Promise<void> {
-    // After the constructor, so that the listeners are there.
-    await Promise.resolve();
+  private async start(failed: unknown): Promise<void> {
     if (this.closed) return;
-    this.looking = true;
-    try {
-      // Before the first read, so that nothing between the two is missed.
-      this.watcher = watch(this.root, { recursive: true }, (event, name) => this.heard(event, name));
-      this.watcher.on('error', (error) => this.fail(error));
-      await this.read('', { report: false });
-    } catch (error) {
-      // A root that isn't there is the caller's to wait for.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.fail(error);
-    }
-    this.looking = false;
+    if (failed !== undefined && !isMissing(failed)) return this.ended(failed);
+    if (failed === undefined) await this.read('', { report: false });
+    if (this.closed) return;
     this.emit('ready');
-    void this.look();
+    // The first read may have taken in what these did, so they count as changes whatever it found.
+    const during = [...this.due];
+    this.looking = false;
+    await this.look();
+    for (const path of during) {
+      const [dir, name] = partsOf(path);
+      const now = this.dirs.get(dir)?.get(name);
+      if (now && now !== 'directory') this.settle(path, 'change', now);
+    }
   }
 
   private fail(error: unknown): void {
     if (!this.closed) this.emit('error', error);
   }
 
+  /** There is no stream (any more). As when the root is gone, the caller's next check of it attaches again. */
+  private ended(error: unknown): void {
+    this.fail(error);
+    if (!this.closed) this.emit('unlinkDir', this.root);
+  }
+
   private heard(event: string, name: string | null): void {
-    if (this.closed || name === null) return;
-    // The root's own events come under its name, as those of an entry named like it do.
-    if (name === basename(this.root) && !this.dirs.get('')?.has(name)) this.emit('raw', event, name);
-    this.due.add(name);
+    if (this.closed) return;
+    // The root's own events come under its name. One also stands for more changes than the system kept.
+    const root = name === basename(this.root);
+    if (root) this.emit('raw', event, name);
+    if (name !== null) this.due.add(name);
+    if (root || name === null) this.due.add('');
     void this.look();
   }
 
@@ -99,23 +122,56 @@ export class TreeWatch extends EventEmitter {
     try {
       while (this.due.size > 0 && !this.closed) {
         const byDir = new Map<string, Set<string>>();
+        const whole = this.due.has('');
         for (const path of this.due) {
-          if (this.options.ignored(path, false)) continue;
+          if (path === '' || this.options.ignored(path, false)) continue;
           // A directory not known yet is found, and read whole, from the nearest one that is.
-          const parts = path.split('/');
-          let name = parts.pop()!;
-          while (parts.length > 0 && !this.dirs.has(parts.join('/'))) name = parts.pop()!;
-          const dir = parts.join('/');
+          let [dir, name] = partsOf(path);
+          while (dir !== '' && !this.dirs.has(dir)) [dir, name] = partsOf(dir);
           byDir.set(dir, (byDir.get(dir) ?? new Set()).add(name));
         }
         this.due.clear();
-        for (const [dir, names] of byDir) await this.read(dir, { report: true, names });
+        if (whole) await this.read('', { report: true });
+        // Parents first: what is found there can say that a directory is no longer the one that was known.
+        for (const dir of [...byDir.keys()].sort((a, b) => a.length - b.length)) {
+          const names = byDir.get(dir)!;
+          if (dir !== '' && !this.dirs.has(dir)) for (const name of names) this.due.add(under(dir, name));
+          else if (!await this.onlyChanged(dir, names)) await this.read(dir, { report: true, names });
+        }
       }
     } catch (error) {
       this.fail(error);
     } finally {
       this.looking = false;
     }
+  }
+
+  /** Whether all of these are files that were known and are still there, which takes no reading of their directory. */
+  private async onlyChanged(dir: string, names: ReadonlySet<string>): Promise<boolean> {
+    const known = this.dirs.get(dir);
+    for (const name of names) if ((known?.get(name) ?? 'directory') === 'directory') return false;
+    for (const name of names) {
+      const stats = await this.statsOf(under(dir, name));
+      if (this.closed) return true;
+      if (!stats || !isFile(stats)) return false;
+      this.compare(dir, name, factsOf(stats));
+    }
+    return true;
+  }
+
+  private async statsOf(path: string): Promise<Stats | null> {
+    try {
+      return await lstat(join(this.root, path));
+    } catch (error) {
+      if (!isMissing(error)) this.fail(error);
+      return null;
+    }
+  }
+
+  private compare(dir: string, name: string, now: KnownFile): void {
+    const was = this.dirs.get(dir)?.get(name);
+    if (was === undefined || was === 'directory') this.settle(under(dir, name), 'add', now);
+    else if (!alike(was, now)) this.settle(under(dir, name), 'change', now);
   }
 
   /**
@@ -128,17 +184,17 @@ export class TreeWatch extends EventEmitter {
     try {
       entries = await readdir(join(this.root, dir), { withFileTypes: true });
     } catch (error) {
-      const { code } = error as NodeJS.ErrnoException;
-      // Gone since: its parent's event says so. One that can't be read holds nothing to report.
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') this.fail(error);
+      // Gone since: its parent's event says so.
+      if (!isMissing(error)) this.fail(error);
       return;
     }
+    if (this.closed) return;
     const known = this.dirs.get(dir) ?? new Map<string, Known>();
     this.dirs.set(dir, known);
     const here = new Map(entries.map((e) => [e.name, e]));
     for (const [name, was] of [...known]) {
       const now = here.get(name);
-      if (!now || now.isDirectory() !== (was === 'directory')) this.gone(dir, name);
+      if (!now || (was === 'directory' ? !now.isDirectory() : !isFile(now))) this.gone(under(dir, name));
     }
     const wanted = new Set<string>();
     const otherwise = new Set<string>();
@@ -153,38 +209,47 @@ export class TreeWatch extends EventEmitter {
     // An event can spell a name otherwise than the directory does: its case, or how an accent is written.
     if (otherwise.size > 0) for (const name of here.keys()) if (otherwise.has(folded(name))) wanted.add(name);
     await Promise.all(entries.map(async (entry) => {
-      const path = under(dir, entry.name);
-      if (names && known.has(entry.name) && !wanted.has(entry.name)) return;
+      const { name } = entry;
+      const path = under(dir, name);
+      const was = known.get(name);
+      if (names && was !== undefined && !wanted.has(name)) return;
       if (this.options.ignored(path, entry.isDirectory())) return;
       if (entry.isDirectory()) {
-        known.set(entry.name, 'directory');
+        known.set(name, 'directory');
         // One moved here comes as a single event, as does one with more changes than the system kept.
         await this.read(path, { report });
-      } else if (entry.isFile() || entry.isSymbolicLink()) {
-        const stats = await lstat(join(this.root, path)).catch(() => null);
+      } else if (isFile(entry)) {
+        const stats = await this.statsOf(path);
         if (!stats || this.closed) return;
-        const now = factsOf(stats);
-        // Asked only now: it can have settled meanwhile.
-        const was = known.get(entry.name);
-        if (!report) known.set(entry.name, now);
-        else if (was === undefined || was === 'directory') this.settle(path, 'add', now);
-        else if (!alike(was, now)) this.settle(path, 'change', now);
+        if (!report) known.set(name, factsOf(stats));
+        // Reported meanwhile, so what was just read may be older than that.
+        else if (known.get(name) !== was) this.due.add(path);
+        else this.compare(dir, name, factsOf(stats));
       }
     }));
   }
 
-  private gone(dir: string, name: string): void {
-    const path = under(dir, name);
+  /** Forgets a path and reports the files that were there. */
+  private gone(path: string): void {
+    const [dir, name] = partsOf(path);
     const was = this.dirs.get(dir)?.get(name);
     this.dirs.get(dir)?.delete(name);
-    if (was === 'directory') {
-      for (const child of [...(this.dirs.get(path)?.keys() ?? [])]) this.gone(path, child);
-      for (const waiting of this.settling.keys()) if (waiting.startsWith(`${path}/`)) this.settling.delete(waiting);
-      this.dirs.delete(path);
-    } else {
+    if (was !== 'directory') {
       this.settling.delete(path);
       this.emit('unlink', join(this.root, path));
+      return;
     }
+    for (const waiting of this.settling.keys()) if (waiting.startsWith(`${path}/`)) this.settling.delete(waiting);
+    const files: string[] = [];
+    const forget = (at: string): void => {
+      for (const [child, kind] of this.dirs.get(at) ?? []) {
+        if (kind === 'directory') forget(under(at, child));
+        else files.push(under(at, child));
+      }
+      this.dirs.delete(at);
+    };
+    forget(path);
+    for (const file of files) this.emit('unlink', join(this.root, file));
   }
 
   /** Reports a file once it has stopped changing. */
@@ -196,24 +261,24 @@ export class TreeWatch extends EventEmitter {
   }
 
   private async checkSettling(): Promise<void> {
-    for (const [path, was] of [...this.settling]) {
-      const stats = await lstat(join(this.root, path)).catch(() => null);
-      if (this.closed) return;
-      if (this.settling.get(path) !== was) continue;
-      if (!stats || stats.isDirectory()) {
+    await Promise.all([...this.settling].map(async ([path, was]) => {
+      const stats = await this.statsOf(path);
+      if (this.closed || this.settling.get(path) !== was) return;
+      if (!stats || !isFile(stats)) {
         this.settling.delete(path);
-        continue;
+        return;
       }
       const now = factsOf(stats);
       if (!alike(now, was.seen)) {
         this.settling.set(path, { op: was.op, seen: now, since: Date.now() });
       } else if (Date.now() - was.since >= this.options.stabilityThreshold) {
         this.settling.delete(path);
-        const slash = path.lastIndexOf('/');
-        this.dirs.get(path.slice(0, Math.max(slash, 0)))?.set(path.slice(slash + 1), now);
+        const [dir, name] = partsOf(path);
+        this.dirs.get(dir)?.set(name, now);
         this.emit(was.op, join(this.root, path));
       }
-    }
+    }));
+    if (this.closed) return;
     this.settleTimer = this.settling.size > 0 ? setTimeout(() => void this.checkSettling(), this.options.pollInterval) : null;
   }
 }

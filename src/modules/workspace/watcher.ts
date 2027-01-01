@@ -209,8 +209,8 @@ export class MountWatcher {
    * to poll, as for a volume that reports no changes.
    */
   private oneWatch(): boolean {
-    const polls = process.env.CHOKIDAR_USEPOLLING;
-    return process.platform === 'darwin' && !this.config.followSymlinks && (polls === undefined || polls === 'false' || polls === '0');
+    const polls = !['', '0', 'false'].includes((process.env.CHOKIDAR_USEPOLLING ?? '').toLowerCase());
+    return process.platform === 'darwin' && !this.config.followSymlinks && !polls;
   }
 
   /**

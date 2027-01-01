@@ -1506,7 +1506,7 @@ describe('the catch-up pass at start', () => {
    * `reads.delayed` counts the reads that waited, so a test can show the delay reached chokidar.
    */
   async function withChokidarReaddir<T>(wait: () => Promise<void>, fn: (reads: { delayed: number }) => Promise<T>): Promise<T> {
-    const fromChokidar = () => /node_modules\/(chokidar|readdirp)\/|\/tree-watch\.js/.test(new Error().stack ?? '');
+    const fromChokidar = () => /node_modules\/(chokidar|readdirp)\/|\/tree-watch\.[jt]s/.test(new Error().stack ?? '');
     const reads = { delayed: 0 };
     return withFsPromises('readdir', (original) => async function (this: unknown, ...args: any[]) {
       if (fromChokidar()) {
