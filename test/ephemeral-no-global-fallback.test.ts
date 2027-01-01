@@ -229,7 +229,9 @@ describe('an ephemeral run takes no global fallback (#551)', () => {
       t.mock.method(fw, 'logFailure', (record: Record<string, unknown>) => { records.push(record); });
 
       registry(f).noteDelivered(editor(SIDE), 's-later');
-      assert.deepEqual(registry(f).incomingFor('agent')?.channel, editor(SIDE), 'premise: the latest inbound is in side');
+      // The process-wide latest inbound message: the agent's own lookup gives
+      // the message its turn answered, in busy (#1100).
+      assert.deepEqual(registry(f).incomingFor()?.channel, editor(SIDE), 'premise: the latest inbound is in side');
       fw.noteRefusal('sub-logged', 'other');
       fw.noteRefusal('agent', 'other');
       assert.deepEqual(records.map((r) => [r.agent, r.kind, r.locus]), [['sub-logged', 'refusal', null], ['agent', 'refusal', BUSY]]);
