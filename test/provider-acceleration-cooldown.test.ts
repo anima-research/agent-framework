@@ -485,6 +485,46 @@ test('providerHold parks a spent-quota 429, re-consults the host per slice witho
   }
 });
 
+test('reconsultHostProviderHolds asks the host again at once, releasing a hold it no longer wants and keeping one it does', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'af-provider-host-reconsult-'));
+  const membrane = new SpentQuotaThenSuccessMembrane();
+  let spent = true;
+  let asked = 0;
+  const framework = await AgentFramework.create({
+    storePath: join(dir, 'store.chronicle'), membrane: membrane.asMembrane(),
+    agents: [{ name: 'resident', model: 'test-model', systemPrompt: 'system' }],
+    modules: [new InputModule()], syncIntervalMs: 0, maintenanceIntervalMs: 0,
+    // A slice far longer than the test: only a re-consult can end it.
+    providerHold: () => { asked++; return spent ? { holdMs: 600_000, reason: 'weekly quota spent' } : undefined; },
+  });
+  const internal = framework as unknown as { providerAccelerationCooldowns: Map<string, { until: number }> };
+  try {
+    assert.deepEqual(framework.reconsultHostProviderHolds(), [], 'no hold, nobody asked');
+    framework.pushEvent({ type: 'external-message', source: 'test', content: 'first', metadata: {} });
+    await framework.runUntilIdle();
+    assert.equal(membrane.calls.length, 1, 'premise: the spent quota is held');
+    assert.equal(asked, 1);
+
+    // Still spent: the host keeps its hold, extended in place.
+    assert.deepEqual(framework.reconsultHostProviderHolds(), ['resident']);
+    assert.equal(asked, 2);
+    assert.ok(internal.providerAccelerationCooldowns.get('resident')!.until > Date.now() + 500_000, 'extended by a new slice');
+    await framework.runUntilIdle();
+    assert.equal(membrane.calls.length, 1, 'nothing inferred while the host still holds');
+
+    // A credential with quota left: the hold ends now, not at the slice's end.
+    spent = false; membrane.failing = false;
+    assert.deepEqual(framework.reconsultHostProviderHolds(), ['resident']);
+    assert.equal(internal.providerAccelerationCooldowns.size, 0);
+    await framework.runUntilIdle();
+    assert.equal(membrane.calls.length, 2, 'the held turn ran once released');
+    assert.match(textOf(membrane.calls[1]!), /first/);
+  } finally {
+    await framework.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('providerHold returning nothing, or throwing, leaves the ordinary retry path untouched', async () => {
   const hooks = [
     ['returning nothing', () => undefined],
