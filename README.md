@@ -611,7 +611,9 @@ channel-scoped pushes, a one-hour retry window). A server may add
 later occurrence of the same subject **replaces** the earlier one while it is
 still unread, and **appends** once it has been read (both defined below);
 `retract: true` withdraws unread content and appends the supplied deletion
-notice only when some version was read (or history is unknown). `initial: true`
+notice only when some version was read (or history is unknown). The notice
+stays: a later occurrence of the subject, such as a new create under the same
+key, is added after it and never replaces it. `initial: true`
 on a create lets the host know the subject's history is complete, so a create →
 edit → delete that nobody read leaves no trace. `deferred: true` (push only)
 holds a batch of notices outside context and asks the server for the content
@@ -637,7 +639,8 @@ backlog is simply its unread backlog. Past 4,096 subjects, each admission
 forgets subjects from the one touched longest ago
 while their occurrence has been read, until the table is back at that number
 or it meets one whose occurrence is unread; a subject with a pending batch
-stays. A later occurrence of a forgotten subject is answered as one of a
+stays. A deletion notice doesn't occupy its subject, so an unread one
+doesn't keep the subject, but the notice itself stays in context. A later occurrence of a forgotten subject is answered as one of a
 subject the host never saw. Receipts and subject records are kept in the
 `mcpl/coalescing` state (retry window 1 h). Each change since that state was
 last written is appended to `mcpl/coalescing-journal`, and the state is

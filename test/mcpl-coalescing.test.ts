@@ -559,6 +559,84 @@ test('vectors 29/34: read original → unread edit → delete keeps the original
   assert.equal(again.result.coalesce.outcome, 'noted');
 });
 
+test('#902, vector 34: a create after a retraction is appended after the deletion notice, and a second retraction leaves the first notice', async (t) => {
+  const f = await fixture(); t.after(f.close);
+  f.alwaysRespond();
+  await f.send('push/event', f.params('1', 'first_text', { initial: true }));
+  await f.framework.runUntilIdle();
+  const del = await f.send('push/event', f.params('2', 'deletion_notice', { retract: true }));
+  assert.equal(del.result.coalesce.outcome, 'noted');
+  const create = await f.send('push/event', f.params('3', 'new_create', { initial: true }));
+  assert.deepEqual(create.result.coalesce, { outcome: 'appended' }, 'the slot is empty: nothing displaced');
+  await f.framework.runUntilIdle();
+  const at = ['first_text', 'deletion_notice', 'new_create'].map((text) => f.lastRequest().indexOf(text));
+  assert(at[0]! >= 0 && at[0]! < at[1]! && at[1]! < at[2]!, 'the request holds all three, in order');
+  for (const [eventId, text] of [['4', 'second_notice'], ['5', 'third_notice']] as const) {
+    const again = await f.send('push/event', f.params(eventId, text, { retract: true }));
+    assert.equal(again.result.coalesce.outcome, 'noted');
+  }
+  await f.framework.runUntilIdle();
+  for (const text of ['deletion_notice', 'new_create', 'second_notice', 'third_notice']) assert(f.lastRequest().includes(text), `${text} stays`);
+});
+
+test('#902: a deferred notice after a retraction opens a batch and leaves the deletion notice', async (t) => {
+  const f = await fixture(); t.after(f.close);
+  f.alwaysRespond();
+  await f.send('push/event', f.params('1', 'first_text', { initial: true }));
+  await f.framework.runUntilIdle();
+  await f.send('push/event', f.params('2', 'deletion_notice', { retract: true }));
+  const deferred = await f.send('push/event', f.params('3', 'fallback', { deferred: true }));
+  assert.deepEqual(deferred.result.coalesce, { outcome: 'first' });
+  await f.framework.runUntilIdle();
+  assert(f.lastRequest().includes('deletion_notice') && f.lastRequest().includes('document_diff'));
+});
+
+const afterNotice: Record<string, Array<[text: string, flags: Record<string, unknown>, answer: Record<string, unknown>]>> = {
+  'an edit of the new create': [['new_create', {}, { outcome: 'appended' }], ['new_edit', {}, { outcome: 'replaced', priorEventId: 'later-0' }]],
+  'an empty retraction': [['', { retract: true }, { outcome: 'consumed' }]],
+  'a deferred notice': [['fallback', { deferred: true }, { outcome: 'first' }]],
+};
+for (const lane of ['push', 'channel-scoped push', 'channel message'] as const) for (const [what, sends] of Object.entries(afterNotice)) {
+  if (lane === 'channel message' && what === 'a deferred notice') continue; // the push lane's only
+  test(`#902: ${what} that wakes nobody leaves an unread deletion notice its wake (${lane})`, async (t) => {
+    const f = await fixture({
+      framework: { gate: { config: { policies: [{ name: 'deletions', match: { tagsAny: ['chat:deleted'] }, behavior: 'always' }], default: 'skip' } } } as never,
+      ...(lane === 'push' ? {} : { server: { channelSubscription: 'auto' } }),
+    }); t.after(f.close);
+    f.alwaysRespond();
+    if (lane !== 'push') await f.register();
+    const send = async (eventId: string, text: string, flags: Record<string, unknown>, tags: string[]) => {
+      const r = lane === 'channel message'
+        ? await f.send('channels/incoming', { messages: [{ ...f.channel(eventId, text, flags), tags }] })
+        : await f.send('push/event', { ...f.params(eventId, text, { ...flags, ...(lane === 'push' ? {} : { channelId: 'chat' }) }), tags });
+      return (r.result.results?.[0] ?? r.result).coalesce;
+    };
+    // No `initial`: its history is unknown, so the notice is appended.
+    await send('1', 'first_text', {}, ['doc:quiet']);
+    assert.equal((await send('2', 'deletion_notice', { retract: true }, ['chat:deleted'])).outcome, 'noted');
+    for (const [i, [text, flags, answer]] of sends.entries()) assert.deepEqual(await send(`later-${i}`, text, flags, ['doc:quiet']), answer);
+    await f.framework.runUntilIdle();
+    assert.equal(f.membrane.calls.length, 1, "the notice's wake starts its turn");
+    assert(f.lastRequest().includes('deletion_notice'));
+  });
+}
+
+for (const seen of [true, false]) test(`#902: a conversation fork's unread deletion notice of a message it ${seen ? 'was' : "wasn't"} sent keeps its wake after an empty retraction`, async (t) => {
+  const f = await fixture({ framework: {
+    conversations: { templateAgent: 'agent', bind: { channel: 'always' }, trigger: { channel: 'always' } },
+    gate: { config: { policies: [{ name: 'deletions', match: { tagsAny: ['chat:deleted'] }, behavior: 'always' }], default: 'skip' } },
+  } as never }); t.after(f.close); await f.register();
+  f.alwaysRespond();
+  const send = async (eventId: string, text: string, flags: Record<string, unknown>, tags: string[]) =>
+    (await f.send('channels/incoming', { messages: [{ ...f.channel(eventId, text, flags), tags }] })).result.results[0].coalesce.outcome;
+  if (seen) await send('1', 'first_text', {}, ['chat:quiet']);
+  assert.equal(await send('2', 'deletion_notice', { retract: true }, ['chat:deleted']), 'noted');
+  assert.equal(await send('3', '', { retract: true }, ['chat:quiet']), 'consumed');
+  await f.framework.runUntilIdle();
+  assert.equal(f.membrane.calls.length, 1, "the notice's wake starts the fork's turn");
+  assert(f.lastRequest().includes('deletion_notice'));
+});
+
 test('vector 30/33: empty retraction of consumed content is "consumed" and appends nothing', async (t) => {
   const f = await fixture(); t.after(f.close); await f.register();
   await f.send('channels/incoming', { messages: [f.channel('c', 'presence_line', { initial: true }, 'chat', 'p1')] });

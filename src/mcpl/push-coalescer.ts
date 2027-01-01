@@ -389,7 +389,8 @@ export interface CoalescerHost<E> {
    *  tagged `chat:ambient` (DeferredBatch.allAmbient), so the wake is marked
    *  ambient. */
   wakeToRead(occurrence: CoalescedOccurrence<E>, placement: CoalescingPlacement, allAmbient?: boolean): Promise<void>;
-  /** Withdraw unstarted wakes whose sole cause is this subject. */
+  /** Withdraw unstarted wakes whose sole cause is this subject. A deletion
+   *  notice's wake isn't one: the notice stays in context (retract). */
   cancelWake(subject: string): void;
   /** The batch's audience still holds the authority it was admitted under. */
   authorized(occurrence: CoalescedOccurrence<E>): boolean;
@@ -909,12 +910,11 @@ export class PushCoalescer<E = unknown> {
     if (isVisiblyEmptyContent(occurrence.content)) return 'consumed';
     // The notice is an ordinary occurrence: it rides the normal delivery path
     // (tags → gate policy → wake) and is consumed like any message — in the
-    // context that read a version, never a new one (§3.2).
+    // context that read a version, never a new one (§3.2). It doesn't occupy
+    // the subject, whose slot is empty after a retraction (§6): a later
+    // occurrence lands after the notice and never displaces it.
     const placement = await this.deliver({ ...occurrence, deliverTo: state.audienceAgent });
-    if (placement) {
-      state.occupant = { eventId: occurrence.eventId, placement, ...ambientOccupant(occurrence) };
-      state.audienceAgent = placement.agent;
-    }
+    if (placement) state.audienceAgent = placement.agent;
     return 'noted';
   }
 
