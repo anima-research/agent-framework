@@ -43,6 +43,7 @@ test('listMcplServers exposes the live grant layers and host-owned authority', (
     connected: true,
     closedTab: false,
     retrying: false,
+    connecting: false,
     family: 'legacy',
     // The stub never handshook, so no revision is established.
     protocolVersion: null,

@@ -1563,14 +1563,15 @@ test("65 follow-up (Ivy-3594, round 6), control: a loss notice written before th
 const STARTS = 'subconscious/scout/window-starts';
 type Starts = { v: 1; starts: Record<string, number>; inForce?: number };
 
-function anchored(options: { active: Array<{ epochId: string; sequence: number }>; state?: Omit<Starts, 'v'>; length: number; persisted?: number }) {
+function anchored(options: { active: Array<{ epochId: string; sequence: number }>; state?: Omit<Starts, 'v'>; length: number; persisted?: number; registered?: boolean }) {
   const states = new Map<string, unknown>();
   if (options.state) states.set(STARTS, { v: 1, ...options.state });
   const writes: unknown[] = [];
   const control = { readFails: 0, setFails: 0, length: options.length, persisted: options.persisted, persistedThrows: false, active: options.active };
   const channels = () => control.active.map((a) => ({ serverId: 'disc', descriptor: { id: `disc:guild:${a.epochId}` } }));
   const registry = {
-    listChannelsRaw: channels,
+    listChannelsRaw: () => (options.registered === false ? [] : channels()),
+    tuneOutsOnRecord: () => control.active.map((a) => ({ serverId: 'disc', channelId: `disc:guild:${a.epochId}`, params: { epochId: a.epochId, startedAtSequence: a.sequence }, source: 'agent-tool' })),
     getTuneOutState: (_s: string, channelId: string) => {
       const a = control.active.find((e) => `disc:guild:${e.epochId}` === channelId);
       return a ? { params: { epochId: a.epochId, startedAtSequence: a.sequence, cadenceSeconds: 300, backlogCap: 10, maxWakes: 3 }, wakeCount: 0 } : null;
@@ -1676,6 +1677,13 @@ test("68: a restart that finds a cancelled tune-out's start in force sets it, wi
   h.internals.anchorSubconscious('resume');
   assert.deepEqual(h.calls, ['setAnchorOrdinal(3)']);
   assert.deepEqual(h.kept(), { v: 1, starts: { Y: 7 }, inForce: 3 }, "Y's own start stays 7, for the next enter");
+});
+
+test("a restart before a tuned-out channel's server has connected keeps the window start", () => {
+  const h = anchored({ active: [{ epochId: 'Y', sequence: 70 }], state: { starts: { Y: 7 }, inForce: 3 }, length: 12, registered: false });
+  h.internals.pruneWindowStarts();
+  h.internals.anchorSubconscious('resume');
+  assert.deepEqual([h.calls, h.kept()], [['setAnchorOrdinal(3)'], { v: 1, starts: { Y: 7 }, inForce: 3 }]);
 });
 
 test('69: a window-starts record that cannot be read is never written over, and its fix is kept once it can be read', () => {

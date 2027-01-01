@@ -147,8 +147,9 @@ interface Flight {
 }
 
 /** What the promise settles to, or undefined if the deadline, on the
- *  monotonic clock, comes first. */
-function settledBy<T>(promise: Promise<T>, deadline: number): Promise<T | undefined> {
+ *  monotonic clock, comes first. With Infinity it never does. */
+export function settledBy<T>(promise: Promise<T>, deadline: number): Promise<T | undefined> {
+  if (deadline === Infinity) return promise;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => resolve(undefined), Math.max(0, deadline - performance.now()));
     promise.finally(() => clearTimeout(timer)).then(resolve, reject);
