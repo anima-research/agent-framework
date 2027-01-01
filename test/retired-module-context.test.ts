@@ -193,7 +193,7 @@ test("a removed module's callTool() and callToolAs() resolve with an error resul
     const old = gone.ctx();
     const { value, lines } = await retiredLines(async () => ({
       result: await old.callTool({ id: 'late-call', name: 'stays--echo', input: {} }),
-      resultAs: await old.callToolAs!('assistant', { id: 'late-call-as', name: 'stays--echo', input: {} }),
+      resultAs: await old.callToolAs!({ id: 'handled', name: 'echo', input: {}, callerAgentName: 'assistant' }, { id: 'late-call-as', name: 'stays--echo', input: {} }),
       found: old.getModule('stays'),
     }));
     for (const result of [value.result, value.resultAs]) {

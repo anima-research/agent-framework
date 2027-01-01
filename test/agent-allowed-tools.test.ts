@@ -11,7 +11,7 @@ import { ToolLifecycleEmitter, type ToolLifecycleParams } from '../src/mcpl/tool
 import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
 import { scriptCall } from './helpers/script-call.js';
 
-async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolCall) => Promise<ToolResult>, deferModule = false) {
+async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolCall) => Promise<ToolResult>, deferModule = false, others: AgentConfig[] = []) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-allowed-tools-'));
   const membrane = new MockMembrane();
   const effects: ToolCall[] = [];
@@ -38,7 +38,7 @@ async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolC
   };
   const framework = await AgentFramework.create({
     storePath: join(dir, 'store.chronicle'), membrane: membrane.asMembrane(),
-    agents: [{ name: 'assistant', model: 'test', systemPrompt: 'Test', sendSilencing: true, ...config }],
+    agents: [{ name: 'assistant', model: 'test', systemPrompt: 'Test', sendSilencing: true, ...config }, ...others],
     modules: deferModule ? [] : [module], syncIntervalMs: 0, codeExecution: { enabled: true },
     conversations: { templateAgent: 'assistant', bind: { channel: 'mention' } },
   });
@@ -62,7 +62,13 @@ async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolC
   return {
     framework, membrane, effects, traces, lifecycle, emitter, internal, module,
     moduleCall: (call: ToolCall) => moduleContext.callTool(call),
-    moduleCallAs: (agentName: string, call: ToolCall) => moduleContext.callToolAs!(agentName, call),
+    moduleCallAs: (handled: ToolCall, call: ToolCall) => moduleContext.callToolAs!(handled, call),
+    /** The call object the module is handed for an agent's (or a host's) call. */
+    async handed(callerAgentName: string | undefined, id = 'handled') {
+      const ran = await framework.executeToolCall({ id, name: 'probe--allowed', input: {}, callerAgentName });
+      assert.equal(ran.success, true, ran.error);
+      return effects.pop()!;
+    },
     async turn(calls: ToolCall[]) {
       membrane.pushResponse(createMockResponse(calls.map((call) => ({
         type: 'tool_use', id: call.id, name: call.name, input: call.input as Record<string, unknown>,
@@ -280,14 +286,14 @@ for (const { by, config, why } of restrictions) {
       generic,
       builtin,
       { id: 'act-denied', name: 'toolsets--act', input: { tool: 'probe--denied_util', args: {} } },
-      // Whatever caller the call itself names, the agent is the one callToolAs was given.
+      // Whatever caller the call itself names, the agent is the one that made the handled call.
       { ...generic, id: 'claims-another', callerAgentName: 'nobody' },
       { id: 'step-allowed', name: 'probe--allowed_util', input: {} },
     ];
     const answers: ToolResult[] = [];
     const h: Awaited<ReturnType<typeof harness>> = await harness(config, async (call) => {
       if (call.id !== 'composite') return { success: true, data: 'executed' };
-      for (const step of steps) answers.push(await h.moduleCallAs(call.callerAgentName!, step));
+      for (const step of steps) answers.push(await h.moduleCallAs(call, step));
       return { success: true, data: 'composed' };
     });
     try {
@@ -317,19 +323,113 @@ for (const { by, config, why } of restrictions) {
       };
       const { name } = await internals.createConversationAgent('conversation-probe-g1', { serverId: 'stub', channelId: 'world:probe' });
       const allowed: ToolCall = { id: 'fork-allowed', name: 'probe--allowed', input: {} };
-      const refused = await h.moduleCallAs(name, generic);
+      const handled = await h.handed(name);
+      const refused = await h.moduleCallAs(handled, generic);
       assert.equal(refused.success, false);
       assert.match(refused.error!, why);
-      assert.equal((await h.moduleCallAs(name, allowed)).success, true);
+      assert.equal((await h.moduleCallAs(handled, allowed)).success, true);
       assert.deepEqual(h.effects.map((c) => [c.id, c.callerAgentName]), [['fork-allowed', name]]);
       internals.disposeConversationAgent(name);
-      const late = await h.moduleCallAs(name, allowed);
+      const late = await h.moduleCallAs(handled, allowed);
       assert.equal(late.success, false);
-      assert.match(late.error!, /is not a running agent/);
+      assert.match(late.error!, /is no longer running, so probe--allowed didn't run\./);
       assert.equal(h.effects.length, 1);
     } finally { await h.close(); }
   });
 }
+
+test('callToolAs runs nothing unless it is given the very call a running agent made', async () => {
+  const h = await harness({});
+  try {
+    const handled = await h.handed('assistant');
+    const step: ToolCall = { id: 'step', name: 'probe--allowed', input: {} };
+    for (const [what, given] of [
+      ['nothing', undefined],
+      ["an agent's name", 'assistant'],
+      ['a call the module made up', { id: 'handled', name: 'allowed', input: {}, callerAgentName: 'assistant' }],
+      ['a copy of the handled call', { ...handled }],
+      ['a call with no caller', await h.handed(undefined)],
+      ['a call with a blank caller', await h.handed('')],
+      ["a call of a host's under a name no agent has", await h.handed('assistnat')],
+    ] as Array<[string, ToolCall]>) {
+      const result = await h.moduleCallAs(given, { ...step, callerAgentName: 'assistant' });
+      assert.equal(result.success, false, what);
+      assert.equal(result.isError, true, what);
+      assert.match(result.error!, /didn't pass callToolAs a call the framework handed it for a running agent, so probe--allowed didn't run\./, what);
+      assert.equal(h.effects.length, 0, what);
+    }
+    const failures = h.traces.filter((e) => e.callId === 'step');
+    assert.deepEqual([...new Set(failures.map((e) => e.type))], ['tool:failed']);
+    assert.match(String(failures[0]!.error), /^module "probe" /);
+    assert.equal((await h.moduleCallAs(handled, step)).success, true, 'the handled call itself is taken');
+  } finally { await h.close(); }
+});
+
+test('callToolAs runs nothing for an agent stopped meanwhile, and a changed caller name on the handled call changes nothing', async () => {
+  const side: AgentConfig = { name: 'side', model: 'test', systemPrompt: 'Test', denyToolsAtDispatch: ['probe--denied'] };
+  const h = await harness({}, undefined, false, [side]);
+  try {
+    const handled = await h.handed('side');
+    handled.callerAgentName = 'assistant';
+    assert.match((await h.moduleCallAs(handled, generic)).error!, /probe--denied is not available to side/);
+    assert.equal(h.effects.length, 0);
+    h.framework.stopAgent('side');
+    for (const name of ['probe--denied', 'probe--allowed']) {
+      const late = await h.moduleCallAs(handled, { id: 'late', name, input: {} });
+      assert.equal(late.isError, true);
+      assert.equal(late.error, `side, the agent module "probe" made this call for, is no longer running, so ${name} didn't run.`);
+    }
+    // Nor does a later agent of the same name, which has no list, take its place.
+    const later = await h.framework.createEphemeralAgent({ name: 'side', model: 'test', systemPrompt: 'Test' });
+    h.membrane.pushResponse(createMockResponse([{ type: 'text', text: 'Done' }]));
+    const run = h.framework.runEphemeralToCompletion(later.agent, later.contextManager);
+    assert.equal(h.framework.getAgent('side'), later.agent);
+    assert.match((await h.moduleCallAs(handled, generic)).error!, /is no longer running, so probe--denied didn't run\./);
+    assert.equal(h.effects.length, 0);
+    await h.framework.runUntilIdle();
+    await run;
+    later.cleanup();
+  } finally { await h.close(); }
+});
+
+test("callToolAs can't use the agent's own verbs, as a module's own call can't, and its trace names the module", async () => {
+  const h = await harness({});
+  try {
+    captureRouting(h.framework);
+    const handled = await h.handed('assistant');
+    for (const name of ['think', 'journal', 'skip_reply', 'drafts', 'prose_locus']) {
+      const call: ToolCall = { id: `own-${name}`, name, input: {} };
+      const why = `${name} is the agent's own, which a module's call can't make for it, so nothing was done.`;
+      assert.equal((await h.moduleCall({ ...call, callerAgentName: 'assistant' })).error, why);
+      assert.equal((await h.moduleCallAs(handled, call)).error, why);
+    }
+    h.traces.length = 0;
+    assert.equal((await h.moduleCallAs(handled, generic)).success, true);
+    assert.deepEqual(
+      h.traces.filter((e) => e.type === 'module:tool-call').map(({ module, agentName, tool, callId }) => ({ module, agentName, tool, callId })),
+      [{ module: 'probe', agentName: 'assistant', tool: generic.name, callId: generic.id }],
+    );
+  } finally { await h.close(); }
+});
+
+test("a call through callToolAs is none of the turn's own, though the module spreads the handled call", async () => {
+  const origins: unknown[] = [];
+  const h: Awaited<ReturnType<typeof harness>> = await harness({}, async (call) => {
+    if (call.id !== 'composite') return { success: true, data: 'executed' };
+    for (const [id, name] of [['step-tool', 'probe--allowed_util'], ['step-publish', 'channel_publish']]) {
+      await h.moduleCallAs(call, { ...call, id: id!, name: name!, input: {} });
+    }
+    return { success: true, data: 'composed' };
+  });
+  try {
+    captureRouting(h.framework, origins);
+    await h.turn([{ id: 'composite', name: 'probe--allowed', input: {} }]);
+    assert.deepEqual(h.effects.map((c) => [c.id, c.callerAgentName]), [['composite', 'assistant'], ['step-tool', 'assistant']]);
+    assert.equal(typeof h.effects[0]!.callerTurnId, 'number', 'the model made the handled call in a turn');
+    assert.equal('callerTurnId' in h.effects[1]!, false);
+    assert.deepEqual(origins, [{ kind: 'agent', agentName: 'assistant', via: 'probe' }], 'not inTurn');
+  } finally { await h.close(); }
+});
 
 test("an agent's deny list can be read, entries for tools not offered yet included", async () => {
   const denyToolsAtDispatch = ['probe--denied', 'mcpl--later--tool'];
@@ -344,10 +444,10 @@ test("an agent's deny list can be read, entries for tools not offered yet includ
 });
 
 // Same channel capture contract as explicit-prose-routing.test.ts.
-function captureRouting(framework: AgentFramework) {
+function captureRouting(framework: AgentFramework, origins: unknown[] = []) {
   const routed: string[] = [];
   const registry: Record<string, unknown> = {
-    handleChannelToolCall: async () => ({ success: true, data: 'ok' }),
+    handleChannelToolCall: async (_name: string, _input: unknown, origin: unknown) => { origins.push(origin); return { success: true, data: 'ok' }; },
     routeSpeech: async (_agent: string, text: string) => { routed.push(text); return { delivered: true, serverId: 'stub', channelId: 'world:commons' }; },
     resolveLocus: () => ({ serverId: 'stub', channelId: 'world:commons' }), getDefaultPublishChannel: () => null,
     isChannelOpen: () => true, getDescriptor: () => undefined, getChannelTools: () => [],

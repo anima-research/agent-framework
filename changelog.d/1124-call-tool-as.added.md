@@ -1,14 +1,18 @@
-- **Module authors:** `ModuleContext.callToolAs(agentName, call)` runs a tool
-  call for an agent, held to that agent's `allowedTools` and
-  `denyToolsAtDispatch` (#1124). A module tool that runs other
-  tools for the agent that called it should use it, with the `callerAgentName`
-  of the call it is handling, and refuse where the method (an earlier
-  framework) or that name is missing. A tool the agent's `allowedTools` leaves out
-  or its `denyToolsAtDispatch` names doesn't run, and the result is a failure
-  that says so. Through `ctx.callTool`, which is unchanged and stays for work a
-  module starts itself, such a tool lets its caller reach tools it may not
-  call. A `channel_close` made through `callToolAs` is recorded as the
+- **Module authors:** `ModuleContext.callToolAs(handled, call)` runs a tool
+  call for the agent whose call a module is handling, held to that agent's
+  `allowedTools` and `denyToolsAtDispatch` (#1124). A module tool that runs
+  other tools for the agent that called it should use it, passing the call
+  object its `handleToolCall` was given (not a copy), and refuse where the
+  method is missing (an earlier framework). Through `ctx.callTool`, which is
+  unchanged and stays for work a module starts itself, such a tool lets its
+  caller reach tools it may not call. The call doesn't run, and the result is a
+  failure that says why, when the agent's lists keep the tool from it, when no
+  running agent made the handled call, and for the agent's own verbs (`think`,
+  `journal`, `skip_reply`, `drafts`, `prose_locus`), as through `callTool`. It
+  belongs to no turn. A `channel_close` made through it is recorded as the
   agent's own, one made through `callTool` as the module's.
+- A `module:tool-call` trace names the module behind each call `callToolAs`
+  passes on for an agent, under the call's id (#1124).
 - `Agent.deniedAtDispatchTools` is the agent's `denyToolsAtDispatch` list, so a
   host that derives an agent can copy it to the child, entries for tools that
   aren't offered yet included (#1124).

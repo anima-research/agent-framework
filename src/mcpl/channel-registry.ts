@@ -1250,13 +1250,17 @@ export type ToolCloseHook = (
  * Who is actually making a channel tool call, as established by the
  * framework's own dispatch — model-origin calls come through
  * dispatchToolCall (which knows the agent), module calls come through
- * ModuleContext.callTool. Tool INPUT can claim anything; this cannot.
+ * ModuleContext.callTool, or callToolAs for the agent that called the module.
+ * Tool INPUT can claim anything; this cannot.
  */
 export type ChannelToolOrigin =
   | { kind: 'module'; moduleName?: string }
   | {
     kind: 'agent';
     agentName: string;
+    /** The module that made the call for the agent (ModuleContext.callToolAs).
+     *  The framework refuses such a call the agent's own verbs. */
+    via?: string;
     /** For a call made inside one of the agent's turns, that turn's own
      *  channels, every channel that has been its trigger or its locus: a
      *  name one of them answers to by its id means that channel

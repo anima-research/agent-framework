@@ -5677,8 +5677,7 @@ export class AgentFramework {
       // executeToolCall(), whose callers act for an agent (the puppet, a
       // host), always stamps agent origin (see there).
       callTool: (call) => this.executeToolCallFrom(call, { kind: 'module' }),
-      // For an agent, so checked and run as a host's call for that agent is.
-      callToolAs: (agentName, call) => this.executeToolCall({ ...call, callerAgentName: agentName }),
+      callToolAs: (module, caller, call) => this.executeToolCallVia(module, caller, call),
       notifyOps: (kind, agentName, message, data) => this.notifyOps(kind, agentName, message, data),
       windowStatusOf: (id, opts) => this.windowStatusFor(id, opts),
       observes: (observer, observed) => this.observesOwnRowsOf(observer, observed),
@@ -33027,14 +33026,14 @@ export class AgentFramework {
    * gate tools, think, journal, prose_help and the rest), the channel tools,
    * MCPL or the module registry. skip_reply, which ends the turn it's called
    * in, is refused, since this call isn't made in one.
-   * Its callers in the framework are the operator's puppet
+   * Its one caller in the framework is the operator's puppet
    * (puppetToolCall), which puts the agent's inline cap on the call as
-   * resultMaxChars, and a module's ctx.callToolAs; a host may call it as well.
+   * resultMaxChars; a host may call it as well.
    *
    * This public entry always carries AGENT origin. Its callers act for an
-   * agent, the puppet as the agent, a host for the model it runs and a module
-   * for the agent that called its tool, and provenance must identify which
-   * internal path a call entered through — a public method shared with model callers can never confer module trust,
+   * agent, the puppet as the agent and a host for the model it runs, and
+   * provenance must identify which internal path a call entered through — a
+   * public method shared with model callers can never confer module trust,
    * whatever the input claims. Module origin
    * exists only through the private closure handed to ModuleRegistry
    * (ctx.callTool → executeToolCallFrom with {kind:'module'}), which is exempt
@@ -33050,6 +33049,29 @@ export class AgentFramework {
       kind: 'agent',
       agentName: call.callerAgentName ?? '__ephemeral__',
     });
+  }
+
+  /**
+   * ModuleContext.callToolAs: a module's call for `caller`, the agent behind
+   * the call the module is handling. It's held to what both may do: the
+   * agent's lists, and the verbs no module may use for an agent
+   * (agentsOwnVerbRefusal). Unlike executeToolCall, which leaves an unknown
+   * name unrestricted, it runs only while that very agent is registered. It
+   * belongs to no turn, whatever turn the module's call carries.
+   */
+  private async executeToolCallVia(module: string, caller: Agent | undefined, given: ToolCall): Promise<ToolResult> {
+    const call: ToolCall = { ...given };
+    delete call.callerTurnId;
+    if (!caller || this.agents.get(caller.name) !== caller) {
+      const why = caller
+        ? `${caller.name}, the agent module ${JSON.stringify(module)} made this call for, is no longer running`
+        : `module ${JSON.stringify(module)} didn't pass callToolAs a call the framework handed it for a running agent`;
+      const error = `${why}, so ${call.name} didn't run.`;
+      this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error });
+      return { success: false, error, isError: true };
+    }
+    this.emitTrace({ type: 'module:tool-call', module, agentName: caller.name, tool: call.name, callId: call.id });
+    return this.executeToolCallFrom({ ...call, callerAgentName: caller.name }, { kind: 'agent', agentName: caller.name, via: module });
   }
 
   /**
@@ -33273,6 +33295,7 @@ export class AgentFramework {
     }
 
     const subject = origin.kind === 'agent' ? origin.agentName : call.callerAgentName ?? '__ephemeral__';
+    const byModule = origin.kind === 'module' || origin.via !== undefined;
     const route = this.toolRoute(call, call.callerAgentName);
     switch (route.kind) {
       case 'presentation':
@@ -33359,7 +33382,7 @@ export class AgentFramework {
       case 'event-tags':
         return this.awaitedToolAnswer((deliver) => this.dispatchEventTagsToolCall(subject, call, deliver));
       case 'agent-verb':
-        if (origin.kind === 'module') return failed(agentsOwnVerbRefusal(call.name));
+        if (byModule) return failed(agentsOwnVerbRefusal(call.name));
         if (call.name === 'skip_reply') {
           return failed({
             success: false,
@@ -33383,7 +33406,7 @@ export class AgentFramework {
       // and isn't noted as the resident's speech (callingTurnOf). A module
       // holds no drafts.
       case 'drafts':
-        if (origin.kind === 'module') return failed(agentsOwnVerbRefusal(call.name));
+        if (byModule) return failed(agentsOwnVerbRefusal(call.name));
         return this.draftsToolResult(origin.agentName, call.input);
       case 'prose-help':
         return { success: true, data: PROSE_ROUTING_HELP };
@@ -33394,7 +33417,7 @@ export class AgentFramework {
       // executeToolCall) moves the lock its later turns start from, and
       // leaves a turn under way where it is.
       case 'prose-locus':
-        if (origin.kind === 'module') return failed(agentsOwnVerbRefusal(call.name));
+        if (byModule) return failed(agentsOwnVerbRefusal(call.name));
         return this.proseLocusToolResult(origin.agentName, call.input, this.callingTurnOf(origin.agentName, call));
       case 'module':
         // Module tools. The caller uses the result in process, so it gets the

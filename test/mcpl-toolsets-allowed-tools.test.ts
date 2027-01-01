@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentFramework } from '../src/index.js';
-import type { Module } from '../src/index.js';
+import type { Module, ModuleContext, ToolResult } from '../src/index.js';
 import { MockMembrane, createMockResponse } from './helpers/mock-membrane.js';
 import { startScriptedServer, waitFor, resultText, windowText, type Json } from './helpers/toolset-servers.js';
 
@@ -15,6 +15,7 @@ async function withGateFixture(
     framework: AgentFramework;
     membrane: MockMembrane;
     serverCalls: () => string[];
+    relayed: ToolResult[];
   }) => Promise<void>,
   options: { policy?: { enabledTools?: string[]; disabledTools?: string[] }; allowedTools?: string[] } = {},
 ): Promise<void> {
@@ -46,12 +47,17 @@ async function withGateFixture(
   });
   const dir = mkdtempSync(join(tmpdir(), 'af-toolset-allowlist-'));
   const membrane = new MockMembrane();
+  const relayed: ToolResult[] = [];
+  let context: ModuleContext;
   const quiet: Module = {
     name: 'quiet',
-    async start() {},
+    async start(ctx) { context = ctx; },
     async stop() {},
-    getTools: () => [],
-    async handleToolCall() { return { success: false, isError: true, error: 'none' }; },
+    getTools: () => [{ name: 'relay', description: 'Runs toolCalls() for its caller.', inputSchema: { type: 'object', properties: {} } }],
+    async handleToolCall(call) {
+      for (const { id, name, input } of toolCalls()) relayed.push(await context.callToolAs!(call, { id, name, input }));
+      return { success: true, data: 'relayed' };
+    },
     async onProcess(event) {
       return event.type === 'external-message'
         ? { addMessages: [{ participant: 'User', content: [{ type: 'text', text: 'go' }] }], requestInference: true }
@@ -77,7 +83,7 @@ async function withGateFixture(
     const serverCalls = () => server.received
       .filter(message => message.method === 'tools/call')
       .map(message => String((message.params as Json).name));
-    await check({ framework, membrane, serverCalls });
+    await check({ framework, membrane, serverCalls, relayed });
   } finally {
     await framework?.stop();
     await server.close();
@@ -118,6 +124,16 @@ test('a model calling act cannot run a dynamic tool left out of its allowedTools
     await waitFor(() => cm.getAllMessages().some(message => JSON.stringify(message.content).includes('model done')), 'model turn settled');
     assertOnlyNamedToolRan(resultsOf(membrane), serverCalls());
   });
+});
+
+test("a module's callToolAs cannot run a dynamic tool left out of its caller's allowedTools through act", async () => {
+  await withGateFixture(async ({ framework, serverCalls, relayed }) => {
+    const result = await framework.executeToolCall({ id: 'relay', name: 'quiet--relay', input: {}, callerAgentName: 'scout' });
+    assert.equal(result.success, true, result.error);
+    assert.deepEqual(relayed.map((answer) => answer.success), [true, false]);
+    assert.match(relayed[1]!.error!, /arc--peek.*not permitted.*allowedTools, so the call didn't run\./);
+    assert.deepEqual(serverCalls(), ['status'], 'only the permitted tool reached the server');
+  }, { allowedTools: ['arc--status', 'toolsets--act', 'quiet--relay'] });
 });
 
 test('a code_execution script follows its agent allowlist for dynamic act calls', async (t) => {

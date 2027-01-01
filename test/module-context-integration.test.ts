@@ -21,12 +21,13 @@ import { tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
-import type { Module, ModuleContext, ToolDefinition, ToolResult } from '../src/index.js';
+import type { Module, ModuleContext, ToolCall, ToolDefinition, ToolResult } from '../src/index.js';
 import { AgentFramework } from '../src/index.js';
 
 class CtxCaptureModule implements Module {
   readonly name = 'ctx-capture';
   ctx: ModuleContext | null = null;
+  handled: ToolCall | null = null;
   async start(ctx: ModuleContext): Promise<void> {
     this.ctx = ctx;
   }
@@ -36,7 +37,8 @@ class CtxCaptureModule implements Module {
   getTools(): ToolDefinition[] {
     return [];
   }
-  async handleToolCall(): Promise<ToolResult> {
+  async handleToolCall(call: ToolCall): Promise<ToolResult> {
+    this.handled = call;
     return { success: false, error: 'no tools', isError: true };
   }
   async onProcess(): Promise<Record<string, never>> {
@@ -124,9 +126,10 @@ test("ctx.callTool routes channel_* to the ChannelRegistry with module origin, c
     assert.deepEqual(routed[0].origin, { kind: 'module' });
 
     // For an agent, so the close is recorded as the agent's own.
-    await mod.ctx!.callToolAs!('assistant', { id: 'as-agent-1', name: 'channel_close', input: { channelId: 'c1', serverId: 'discord' } });
+    await framework.executeToolCall({ id: 'handled-1', name: 'ctx-capture--any', input: {}, callerAgentName: 'assistant' });
+    await mod.ctx!.callToolAs!(mod.handled!, { id: 'as-agent-1', name: 'channel_close', input: { channelId: 'c1', serverId: 'discord' } });
     assert.equal(routed.length, 2);
-    assert.deepEqual(routed[1].origin, { kind: 'agent', agentName: 'assistant' });
+    assert.deepEqual(routed[1].origin, { kind: 'agent', agentName: 'assistant', via: 'ctx-capture' });
   } finally {
     await cleanup();
   }
