@@ -60,7 +60,7 @@ export class TreeWatch extends EventEmitter {
     let failed: unknown;
     try {
       // Before the first read, so that nothing between the two is missed.
-      this.watcher = watch(root, { recursive: true }, (event, name) => this.heard(event, name));
+      this.watcher = watch(root, { recursive: true }, (_event, name) => this.heard(name));
       this.watcher.on('error', (error) => this.ended(error));
     } catch (error) {
       failed = error;
@@ -81,18 +81,30 @@ export class TreeWatch extends EventEmitter {
 
   private async start(failed: unknown): Promise<void> {
     if (this.closed) return;
-    if (failed !== undefined && !isMissing(failed)) return this.ended(failed);
-    if (failed === undefined) await this.read('', { report: false });
+    if (failed !== undefined) {
+      // A root that isn't there has nothing to read.
+      if (isMissing(failed)) this.emit('ready');
+      return this.ended(isMissing(failed) ? undefined : failed);
+    }
+    await this.read('', { report: false });
     if (this.closed) return;
     this.emit('ready');
     // The first read may have taken in what these did, so they count as changes whatever it found.
-    const during = [...this.due];
+    const during = [...this.due].filter((path) => path !== '');
     this.looking = false;
     await this.look();
     for (const path of during) {
       const [dir, name] = partsOf(path);
       const now = this.dirs.get(dir)?.get(name);
-      if (now && now !== 'directory') this.settle(path, 'change', now);
+      if (now === 'directory') for (const [file, facts] of this.filesIn(path)) this.settle(file, 'change', facts);
+      else if (now) this.settle(path, 'change', now);
+    }
+  }
+
+  private *filesIn(dir: string): Generator<[path: string, facts: KnownFile]> {
+    for (const [name, kind] of this.dirs.get(dir) ?? []) {
+      if (kind === 'directory') yield* this.filesIn(under(dir, name));
+      else yield [under(dir, name), kind];
     }
   }
 
@@ -102,17 +114,15 @@ export class TreeWatch extends EventEmitter {
 
   /** There is no stream (any more). As when the root is gone, the caller's next check of it attaches again. */
   private ended(error: unknown): void {
-    this.fail(error);
+    if (error !== undefined) this.fail(error);
     if (!this.closed) this.emit('unlinkDir', this.root);
   }
 
-  private heard(event: string, name: string | null): void {
+  private heard(name: string | null): void {
     if (this.closed) return;
-    // The root's own events come under its name. One also stands for more changes than the system kept.
-    const root = name === basename(this.root);
-    if (root) this.emit('raw', event, name);
     if (name !== null) this.due.add(name);
-    if (root || name === null) this.due.add('');
+    // The root's own events come under its name. One also stands for more changes than the system kept.
+    if (name === null || name === basename(this.root)) this.due.add('');
     void this.look();
   }
 
@@ -134,6 +144,7 @@ export class TreeWatch extends EventEmitter {
         if (whole) await this.read('', { report: true });
         // Parents first: what is found there can say that a directory is no longer the one that was known.
         for (const dir of [...byDir.keys()].sort((a, b) => a.length - b.length)) {
+          if (this.closed) return;
           const names = byDir.get(dir)!;
           if (dir !== '' && !this.dirs.has(dir)) for (const name of names) this.due.add(under(dir, name));
           else if (!await this.onlyChanged(dir, names)) await this.read(dir, { report: true, names });
@@ -149,12 +160,13 @@ export class TreeWatch extends EventEmitter {
   /** Whether all of these are files that were known and are still there, which takes no reading of their directory. */
   private async onlyChanged(dir: string, names: ReadonlySet<string>): Promise<boolean> {
     const known = this.dirs.get(dir);
-    for (const name of names) if ((known?.get(name) ?? 'directory') === 'directory') return false;
+    for (const name of names) if (known?.has(name) ? known.get(name) === 'directory' : !this.settling.has(under(dir, name))) return false;
     for (const name of names) {
+      const was = known?.get(name);
       const stats = await this.statsOf(under(dir, name));
       if (this.closed) return true;
       if (!stats || !isFile(stats)) return false;
-      this.compare(dir, name, factsOf(stats));
+      this.compare(dir, name, was, factsOf(stats));
     }
     return true;
   }
@@ -168,9 +180,11 @@ export class TreeWatch extends EventEmitter {
     }
   }
 
-  private compare(dir: string, name: string, now: KnownFile): void {
-    const was = this.dirs.get(dir)?.get(name);
-    if (was === undefined || was === 'directory') this.settle(under(dir, name), 'add', now);
+  /** Has a file reported if it isn't what it `was` before its stats were asked for. */
+  private compare(dir: string, name: string, was: Known | undefined, now: KnownFile): void {
+    // Reported meanwhile, so these may be older than that.
+    if (this.dirs.get(dir)?.get(name) !== was) this.due.add(under(dir, name));
+    else if (was === undefined || was === 'directory') this.settle(under(dir, name), 'add', now);
     else if (!alike(was, now)) this.settle(under(dir, name), 'change', now);
   }
 
@@ -184,8 +198,9 @@ export class TreeWatch extends EventEmitter {
     try {
       entries = await readdir(join(this.root, dir), { withFileTypes: true });
     } catch (error) {
-      // Gone since: its parent's event says so.
       if (!isMissing(error)) this.fail(error);
+      // Gone since, which its parent shows. The event that says so can be lost.
+      else if (dir !== '') this.due.add(dir);
       return;
     }
     if (this.closed) return;
@@ -222,9 +237,7 @@ export class TreeWatch extends EventEmitter {
         const stats = await this.statsOf(path);
         if (!stats || this.closed) return;
         if (!report) known.set(name, factsOf(stats));
-        // Reported meanwhile, so what was just read may be older than that.
-        else if (known.get(name) !== was) this.due.add(path);
-        else this.compare(dir, name, factsOf(stats));
+        else this.compare(dir, name, was, factsOf(stats));
       }
     }));
   }
@@ -239,23 +252,19 @@ export class TreeWatch extends EventEmitter {
       this.emit('unlink', join(this.root, path));
       return;
     }
-    for (const waiting of this.settling.keys()) if (waiting.startsWith(`${path}/`)) this.settling.delete(waiting);
-    const files: string[] = [];
+    const files = [...this.filesIn(path)];
     const forget = (at: string): void => {
-      for (const [child, kind] of this.dirs.get(at) ?? []) {
-        if (kind === 'directory') forget(under(at, child));
-        else files.push(under(at, child));
-      }
+      for (const [child, kind] of this.dirs.get(at) ?? []) if (kind === 'directory') forget(under(at, child));
       this.dirs.delete(at);
     };
     forget(path);
-    for (const file of files) this.emit('unlink', join(this.root, file));
+    for (const [file] of files) this.emit('unlink', join(this.root, file));
   }
 
   /** Reports a file once it has stopped changing. */
   private settle(path: string, op: Settling['op'], seen: KnownFile): void {
     const had = this.settling.get(path);
-    if (had && alike(had.seen, seen)) return;
+    if (this.closed || had && alike(had.seen, seen)) return;
     this.settling.set(path, { op, seen, since: Date.now() });
     this.settleTimer ??= setTimeout(() => void this.checkSettling(), this.options.pollInterval);
   }
@@ -264,7 +273,10 @@ export class TreeWatch extends EventEmitter {
     await Promise.all([...this.settling].map(async ([path, was]) => {
       const stats = await this.statsOf(path);
       if (this.closed || this.settling.get(path) !== was) return;
-      if (!stats || !isFile(stats)) {
+      const [dir, name] = partsOf(path);
+      // A directory that is gone under this name can still be found by it, in another case.
+      const known = this.dirs.get(dir);
+      if (!stats || !isFile(stats) || !known) {
         this.settling.delete(path);
         return;
       }
@@ -273,8 +285,7 @@ export class TreeWatch extends EventEmitter {
         this.settling.set(path, { op: was.op, seen: now, since: Date.now() });
       } else if (Date.now() - was.since >= this.options.stabilityThreshold) {
         this.settling.delete(path);
-        const [dir, name] = partsOf(path);
-        this.dirs.get(dir)?.set(name, now);
+        known.set(name, now);
         this.emit(was.op, join(this.root, path));
       }
     }));

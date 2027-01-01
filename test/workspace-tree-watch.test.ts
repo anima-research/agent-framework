@@ -31,6 +31,8 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
     await expect(() => {}, []);
   };
   const start = async (ignored: (path: string, isDirectory: boolean) => boolean = () => false) => {
+    // Events of what was made just before can still come.
+    await sleep(1000);
     const watch = new TreeWatch(root, { ...options, ignored });
     await listen(watch);
     await flows();
@@ -68,8 +70,10 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
     await expect(() => put('new/dir/c', 'other'), ['change new/dir/c']);
     await expect(() => rmSync(at('sub'), { recursive: true }), ['unlink sub/deep/b']);
     await expect(() => fs.chmodSync(at('a'), 0o600), ['change a'], 'the module keeps its mode');
+    await expect(() => utimesSync(at('a'), 1e9, 1e9), ['change a']);
     const before = statSync(at('a'));
-    await expect(() => { writeFileSync(at('a'), 'OTHER'); utimesSync(at('a'), before.atime, before.mtime); }, ['change a'], 'of the same size and time');
+    await expect(() => { writeFileSync(at('a'), 'OTHER'); utimesSync(at('a'), 1e9, 1e9); }, ['change a'], 'of the same size and time');
+    assert.deepEqual([statSync(at('a')).mtimeMs, statSync(at('a')).size], [before.mtimeMs, before.size], 'premise');
     await expect(() => symlinkSync('/etc/hosts', at('link')), ['add link']);
   });
 
@@ -127,16 +131,17 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
   });
 
   it('reports what happens while it first reads', async () => {
-    put('a'); put('z/was');
+    put('a'); put('z/was'); mkdirSync(join(top, 'tree/x'), { recursive: true }); writeFileSync(join(top, 'tree/x/f'), '1');
     const { readdir } = fs.promises; let held = false, release = () => {};
     const gate = new Promise<void>((r) => { release = r; });
     await instead(fs.promises, 'readdir', async (path: string, ...rest: []) => { if (path === at('z')) { held = true; await gate; } return readdir(path, ...rest); }, async () => {
       const ready = listen(new TreeWatch(root, options));
       await until('the reading is held', () => held);
+      renameSync(join(top, 'tree'), at('z/tree'));
       for (let i = 0; i < 20; i++) { put('z/was', `${i}`); put('z/late', `${i}`); await sleep(50); }
       release();
       await ready;
-      await until('both are told of', () => seen.includes('change z/was') && seen.some((s) => s.endsWith(' z/late')));
+      await until('all are told of', () => seen.includes('change z/was') && seen.some((s) => s.endsWith(' z/late')) && seen.some((s) => s.endsWith(' z/tree/x/f')));
     });
   });
 
@@ -171,6 +176,23 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
         last!.emit('error', new Error('gone'));
       }
     });
+  });
+
+  it('reports a file named like the root as any other, with no new watch', async () => {
+    let attached = 0, ready = () => {};
+    const isReady = new Promise<void>((r) => { ready = r; });
+    const mount = new MountWatcher({ name: 'm', path: root, mode: 'read-write', watch: 'always', watchDebounceMs: 20, watchRootPollMs: 50 },
+      (changes) => { for (const { op, path } of changes) seen.push(`${{ created: 'add', modified: 'change', deleted: 'unlink' }[op]} ${path}`); }, { onReady: ready, onReattach: () => attached++ });
+    open.push({ close: () => mount.stop() });
+    mount.start();
+    await isReady;
+    await flows();
+    await expect(() => put('root'), ['add root']);
+    await expect(() => put('root', 'other'), ['change root']);
+    await expect(() => rmSync(at('root')), ['unlink root']);
+    const made = Array.from({ length: 3000 }, (_, i) => `many/m${i % 7}/${i}`);
+    await expect(() => made.forEach((path) => put(path)), made.map((path) => `add ${path}`), 'nor for more than the system keeps');
+    assert.equal(attached, 0);
   });
 
   it("reports nothing once it's closed", async () => {
