@@ -63,6 +63,13 @@ import { McplMethod } from './types.js';
 import type { ToolLifecycleParams, ToolObserveRule } from './tool-lifecycle.js';
 import type { ToolInputAbortParams, ToolInputChunkParams } from './tool-input-stream.js';
 
+/** See {@link McplServerConnection.lostAuthority}. */
+export interface McplLostAuthority {
+  readonly grant: CapabilityGrant;
+  /** The feature sets enabled then, less what reconnects took away since. */
+  featureSets?: ReadonlySet<string>;
+}
+
 /**
  * Payload of the connection `'close'` event (third argument; the first two
  * stay `(code, signal)` for existing listeners). Lets a host see WHY the
@@ -509,6 +516,33 @@ export class McplServerConnection extends EventEmitter {
    *  the exchange sets it (the framework does); `establishGrant` and a
    *  transport boundary clear it. */
   noGrantEnd: McplNoGrantEnd | null = null;
+
+  /**
+   * What the server was authorized for when a transport whose policy had been
+   * accepted last dropped, less what the policies of transports since took
+   * from it: it judges what the host accepted before the drop (RFC-006 §5.3),
+   * and admits nothing the server sends. A transport that drops before its
+   * policy exchange ends leaves it in place. Null once a later exchange has
+   * ended, with a grant or without, and once the host has closed the
+   * connection. The framework adds the enabled feature sets at 'close', and
+   * narrows it once it knows the next transport's policy.
+   */
+  get lostAuthority(): McplLostAuthority | null {
+    return this.policyEstablished || this.noGrantEnd !== null ? null : this.authorityAtDrop;
+  }
+  private authorityAtDrop: McplLostAuthority | null = null;
+
+  /** Take from lostAuthority what a next transport's policy doesn't allow,
+   *  before that policy is sent (§6.7: a reduction doesn't wait for the
+   *  receipt). It adds nothing, and holds if that transport drops too. */
+  narrowLostAuthority(grant: CapabilityGrant, featureSets: readonly string[]): void {
+    const lost = this.authorityAtDrop;
+    if (!lost) return;
+    this.authorityAtDrop = {
+      grant: lost.grant.without(...lost.grant.effectiveList().filter((path) => !grant.has(path))),
+      featureSets: new Set(featureSets.filter((name) => lost.featureSets?.has(name))),
+    };
+  }
 
   /** Whether the agent has been told that this connection holds no grant, in
    *  its current spell without one. Whoever tells the agent sets it (the
@@ -2000,6 +2034,7 @@ export class McplServerConnection extends EventEmitter {
     // Disable reconnect before closing — explicit close means stop retrying
     this.reconnectEnabled = false;
     this.closedByThisHost = true;
+    this.authorityAtDrop = null;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -2925,6 +2960,11 @@ export class McplServerConnection extends EventEmitter {
     const lost = (info: TransportCloseInfo) => {
       if (!this.closed) {
         this.closed = true;
+        // One that dropped with its policy exchange still open gained nothing:
+        // what the transport before it had stands, less what its own policy
+        // took away (narrowLostAuthority).
+        if (this.policyEstablished) this.authorityAtDrop = { grant: this.grant };
+        else if (this.noGrantEnd !== null) this.authorityAtDrop = null;
         this.resetPolicyForTransportBoundary();
         // A teardown the host asked for via reconnectAfterFailure() arrives
         // here too; it's reported as such below.

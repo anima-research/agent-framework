@@ -842,6 +842,356 @@ test('vector 24: revoked authority before assembly drops the batch without a ren
   assert.equal(withdrawn, 1, 'its turn started and was withdrawn');
 });
 
+const editorOf = (f: Fixture) => (f.framework as unknown as {
+  mcplServerRegistry: { getServer(id: string): { isConnected: boolean; policyEstablished: boolean } | null };
+}).mcplServerRegistry.getServer('editor');
+const reconnecting = { server: { reconnect: true, reconnectIntervalMs: 20 } };
+/** Drop the server and keep it down. */
+async function goDown(f: Fixture): Promise<void> {
+  f.online(false);
+  f.disconnect();
+  await eventually(() => !editorOf(f)?.isConnected, 'the disconnect');
+}
+/** Drop the server and hold its reconnect at the policy exchange. */
+async function reconnectUnsettled(f: Fixture): Promise<void> {
+  const before = f.requests.filter((m) => m === 'featureSets/update').length;
+  f.holdReplies('featureSets/update');
+  f.disconnect();
+  await eventually(() => f.requests.filter((m) => m === 'featureSets/update').length > before, "the reconnect's policy request");
+  assert.deepEqual([editorOf(f)?.isConnected, editorOf(f)?.policyEstablished], [true, false], 'premise: connected, with no grant settled');
+}
+/** Drain, and check that the batch was dropped as revoked, unseen. */
+async function dropsRevoked(f: Fixture, drain = () => f.framework.runUntilIdle()): Promise<void> {
+  const kinds: string[] = [];
+  f.framework.onTrace((e) => { if (e.type === 'mcpl:coalescing') kinds.push((e as { kind: string }).kind); });
+  await settles(drain(), 'the drain that drops the batch');
+  assert(kinds.includes('revoked'), `audited as ${kinds.join(', ')}`);
+  assert(!f.context().includes('revoked_fallback'));
+  assert.equal(f.membrane.calls.length, 0);
+}
+/** The renderer never answers; resolves once the host has asked for a render. */
+const renderAsked = (f: Fixture): Promise<void> => new Promise((resolve) => { f.renderer(() => { resolve(); return new Promise(() => {}); }); });
+
+for (const scope of ['feature-set', 'channel'] as const) {
+  const sendDeferred = (f: Fixture) => f.send('push/event', f.params('1', 'fallback_text', {
+    deferred: true, initial: true, ...(scope === 'channel' ? { channelId: 'chat' } : {}),
+  }));
+
+  test(`vector 21: a deferred ${scope}-scoped push whose server disconnected delivers its fallback, and sent again after the reconnect adds nothing (#901)`, async (t) => {
+    const f = await fixture(reconnecting); t.after(f.close); await f.register();
+    f.alwaysRespond();
+    const accepted = await sendDeferred(f);
+    await goDown(f);
+    await settles(f.framework.runUntilIdle(), 'the turn assembled while the server is down');
+    assert.equal(copies(f, 'fallback_text'), 1);
+    assert(f.lastRequest().includes('fallback_text'), 'the request carries the fallback');
+    f.online(true);
+    await eventually(() => editorOf(f)?.policyEstablished === true, 'the reconnect');
+    await f.register();
+    const retry = await sendDeferred(f);
+    assert.deepEqual(retry.result, accepted.result, 'answered as the first time');
+    await f.send('push/event', f.params('2', 'after_reconnect', { key: 'other' }));
+    await settles(f.framework.runUntilIdle(), 'the turn after the reconnect');
+    assert(f.lastRequest().includes('after_reconnect'));
+    assert.equal(f.lastRequest().split('fallback_text').length - 1, 1, 'the fallback is there once');
+    assert.equal(f.renders.length, 0, 'and nothing is rendered for it later');
+  });
+
+  test(`vector 21: a deferred ${scope}-scoped push whose server closed with no reconnect coming delivers its fallback (#901)`, async (t) => {
+    const f = await fixture(); t.after(f.close); await f.register();
+    await sendDeferred(f);
+    await goDown(f);
+    assert.equal(editorOf(f), null, 'premise: the registry dropped it');
+    await settles(f.framework.runUntilIdle(), 'the turn assembled after the close');
+    assert(f.lastRequest().includes('fallback_text'));
+  });
+}
+
+test('a batch of two notices delivers the latest one\'s content once while its server is down, and the next notice after the reconnect starts a new batch (#901)', async (t) => {
+  const f = await fixture(reconnecting); t.after(f.close); await f.register();
+  f.alwaysRespond();
+  const notice = (id: string) => f.send('push/event', f.params(id, `fallback_${id}`, { deferred: true, channelId: 'chat', data: { id } }));
+  assert.equal((await notice('1')).result.coalesce.outcome, 'first');
+  const second = await notice('2');
+  assert.equal(second.result.coalesce.outcome, 'replaced');
+  await goDown(f);
+  await settles(f.framework.runUntilIdle(), 'the turn assembled while the server is down');
+  assert.deepEqual([copies(f, 'fallback_1'), copies(f, 'fallback_2')], [0, 1]);
+  assert(f.lastRequest().includes('fallback_2'));
+  f.online(true);
+  await eventually(() => editorOf(f)?.policyEstablished === true, 'the reconnect');
+  await f.register();
+  assert.deepEqual((await notice('2')).result, second.result, 'a retry is answered as the first time');
+  assert.equal((await notice('3')).result.coalesce.outcome, 'first');
+  await settles(f.framework.runUntilIdle(), 'the turn after the reconnect');
+  assert.deepEqual(f.renders.map((r) => (r.notices as Array<{ data: unknown }>).map((n) => n.data)), [[{ id: '3' }]], 'the one render has the new notice only');
+  assert(f.lastRequest().includes('document_diff'));
+  assert.deepEqual([copies(f, 'fallback_1'), copies(f, 'fallback_2'), copies(f, 'fallback_3')], [0, 1, 0]);
+});
+
+test('vector 21: a server that disconnects during the render leaves the fallback (#901)', async (t) => {
+  const f = await fixture(); t.after(f.close);
+  const asked = renderAsked(f);
+  await f.send('push/event', f.params('1', 'fallback_text', { deferred: true }));
+  const run = f.framework.runUntilIdle();
+  await settles(asked, 'the render request');
+  f.disconnect();
+  await settles(run, 'the turn whose render the disconnect ended');
+  assert(f.lastRequest().includes('fallback_text'));
+});
+
+for (const again of [false, true]) {
+  test(`a batch assembled while its reconnected server's policy exchange is open${again ? ', or after that transport dropped too,' : ''} delivers its fallback without asking for a render (#901)`, async (t) => {
+    const f = await fixture(reconnecting); t.after(f.close);
+    await f.send('push/event', f.params('1', 'fallback_text', { deferred: true }));
+    await reconnectUnsettled(f);
+    if (again) await goDown(f);
+    const errors: string[] = [];
+    f.framework.onTrace((e) => { if (e.type === 'mcpl:coalescing' && (e as { kind?: string }).kind === 'render-failed') errors.push((e as unknown as { error: string }).error); });
+    await settles(f.framework.runUntilIdle(), 'the turn assembled before a policy exchange ended');
+    assert(f.lastRequest().includes('fallback_text'));
+    assert.equal(f.renders.length, 0);
+    assert.deepEqual(errors, [again ? 'Error: server disconnected' : 'Error: render unavailable: the policy exchange with the server is still open']);
+    f.releaseReplies();
+  });
+}
+
+// What was revoked before the disconnect stays revoked through it, whatever
+// the next transport advertises before its policy exchange ends.
+for (const [what, manifest] of [
+  ['pushEvents', { version: '0.5', featureSets: { doc: { description: 'doc', uses: ['channels.incoming'] } }, channels: { incoming: true, register: true } }],
+  ['feature set', { version: '0.5', pushEvents: true, featureSets: {}, channels: { incoming: true, register: true } }],
+  ['channel', null],
+] as const) {
+  for (const [after, drop, options] of [
+    ['with a reconnect to come', goDown, reconnecting],
+    ['for good', goDown, {}],
+    ['and reconnected with the policy exchange open', reconnectUnsettled, reconnecting],
+    ['and reconnected, then dropped before the policy exchange ended,', async (f: Fixture) => { await reconnectUnsettled(f); await goDown(f); }, reconnecting],
+  ] as const) {
+    test(`a batch whose ${what} its server withdrew before it disconnected ${after} is dropped (#901)`, async (t) => {
+      const f = await fixture(options); t.after(f.close); await f.register();
+      await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true, ...(manifest ? {} : { channelId: 'chat' }) }));
+      if (manifest) {
+        const applied = new Promise<void>((resolve) => { f.framework.onTrace((e) => { if (e.type === 'mcpl:manifest-change-receipt') resolve(); }); });
+        f.answer('mcpl/manifest', () => manifest);
+        f.notify('mcpl/manifestChanged', {});
+        await settles(applied, 'the manifest change');
+      } else await f.send('channels/changed', { removed: ['chat'] });
+      await drop(f);
+      await dropsRevoked(f);
+      f.releaseReplies();
+    });
+  }
+}
+
+// The other order: what the next transport's declaration takes away is gone
+// once the host has worked out its policy, answered or not (§6.7). So is a
+// feature set that now uses what the server didn't have. Neither is back
+// before a policy is accepted, whatever a later transport declares.
+const channels = { incoming: true, register: true, lifecycle: true, publish: true };
+const declared = { version: '0.5', pushEvents: true, channels, featureSets: { doc: { description: 'doc', uses: ['pushEvents'] } } };
+/** Answer the next handshakes with this declaration, and return the policies the host sends. */
+function redeclare(f: Fixture, mcpl: Record<string, unknown>): Array<Record<string, unknown>> {
+  const policies: Array<Record<string, unknown>> = [];
+  f.answer('initialize', () => ({ protocolVersion: '2024-11-05', capabilities: { tools: {}, experimental: { mcpl } }, serverInfo: { name: 'editor', version: '2' } }));
+  f.answer('featureSets/update', (params) => { policies.push(params as Record<string, unknown>); return { accepted: true }; });
+  return policies;
+}
+const publishing = { doc: { description: 'doc', uses: ['pushEvents', 'channels.incoming', 'channels.publish'] } };
+/** Declared at first by a server that adds channels.publish later. */
+const unpublished = { mcpl: { channels: { incoming: true, register: true } } };
+for (const [what, mcpl, policy, options] of [
+  ['without pushEvents', { ...declared, pushEvents: false }, { disabled: ['doc'], without: 'pushEvents' }, {}],
+  ['without channels.incoming', { ...declared, channels: { ...channels, incoming: false } }, { enabled: ['doc'], without: 'channels.incoming' }, {}],
+  ['without the feature set', { ...declared, featureSets: {} }, {}, {}],
+  ['with the feature set using a capability it no longer has', { ...declared, channels: { ...channels, publish: false }, featureSets: publishing }, { disabled: ['doc'], without: 'channels.publish' }, {}],
+  ['with the feature set using a capability its configuration denies', { ...declared, featureSets: publishing }, { disabled: ['doc'], without: 'channels.publish' }, { server: { disabledCapabilities: ['channels.publish'] } }],
+  ['with the feature set using a capability it adds', { ...declared, featureSets: publishing }, { enabled: ['doc'] }, unpublished],
+] as const) {
+  for (const [then, words] of [['held', ''], ['dropped', ' and the server dropped again'], ['offered back', ', and again once it declared what the batch needs']] as const) {
+    test(`a batch whose server reconnected ${what} is dropped with that policy unanswered${words} (#901)`, async (t) => {
+      const { server, mcpl: first } = options as { server?: Record<string, unknown>; mcpl?: Record<string, unknown> };
+      const f = await fixture({ server: { ...reconnecting.server, ...server }, mcpl: first }); t.after(f.close); await f.register();
+      const accepted = await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true, channelId: 'chat' }));
+      assert.equal(accepted.result.accepted, true);
+      const policies = redeclare(f, mcpl);
+      await reconnectUnsettled(f);
+      const { without, ...sets } = policy as { without?: string; enabled?: string[]; disabled?: string[] };
+      const { enabled, disabled, effectiveCapabilities } = policies[0] as { enabled?: string[]; disabled?: string[]; effectiveCapabilities: string[] };
+      assert.deepEqual({ enabled, disabled }, { enabled: undefined, disabled: undefined, ...sets }, 'premise: the policy sent');
+      assert.equal(effectiveCapabilities.includes(without ?? ''), false);
+      if (then === 'dropped') await goDown(f);
+      if (then === 'offered back') {
+        redeclare(f, declared);
+        await reconnectUnsettled(f);
+      }
+      await dropsRevoked(f);
+      assert.equal(f.renders.length, 0);
+      f.releaseReplies();
+    });
+  }
+}
+
+test('a batch whose server reconnected without a capability its feature set used, then with it again, is dropped before that policy is answered (#901)', async (t) => {
+  const f = await fixture({ ...reconnecting, featureSets: publishing }); t.after(f.close);
+  await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true }));
+  redeclare(f, { ...declared, channels: unpublished.mcpl.channels });
+  await reconnectUnsettled(f);
+  const policies = redeclare(f, { ...declared, featureSets: publishing });
+  await reconnectUnsettled(f);
+  assert.deepEqual(policies[0].enabled, ['doc'], 'premise: the policy sent');
+  await dropsRevoked(f);
+  assert.equal(f.renders.length, 0);
+  f.releaseReplies();
+});
+
+// What a reconnect's declaration adds waits for the policy to be accepted, as
+// it does when the server adds it live (§6.7).
+for (const route of ['on a reconnect', 'through mcpl/manifestChanged'] as const) {
+  for (const [what, mcpl, outcome] of [
+    ['a capability its feature set now uses is dropped before the policy is answered', { ...declared, featureSets: publishing }, 'dropped'],
+    ['a capability its feature set now uses is rendered once the policy is accepted', { ...declared, featureSets: publishing }, 'accepted'],
+    ["a capability its feature set doesn't use is delivered before the policy is answered", declared, 'delivered'],
+    ['to its feature set a use of a capability it had is delivered before the policy is answered', { ...declared, ...unpublished.mcpl, featureSets: { doc: { description: 'doc', uses: ['pushEvents', 'channels.incoming'] } } }, 'delivered'],
+  ] as const) {
+    test(`a batch whose server added, ${route}, ${what} (#901)`, async (t) => {
+      const f = await fixture({ ...reconnecting, ...unpublished }); t.after(f.close); await f.register();
+      const live = route !== 'on a reconnect';
+      await f.send('push/event', f.params('1', outcome === 'dropped' ? 'revoked_fallback' : 'fallback_text', { deferred: true, channelId: 'chat' }));
+      const policies = redeclare(f, mcpl);
+      if (live) {
+        f.holdReplies('featureSets/update');
+        f.answer('mcpl/manifest', () => mcpl);
+        f.notify('mcpl/manifestChanged', {});
+        await eventually(() => policies.length > 0, "the manifest change's policy request");
+      } else await reconnectUnsettled(f);
+      assert.deepEqual([policies[0].enabled, (policies[0].effectiveCapabilities as string[]).includes('channels.publish')],
+        [['doc'], 'publish' in mcpl.channels], 'premise: the whole proposal is sent');
+      if (outcome === 'accepted') {
+        f.releaseReplies();
+        const granted = () => (editorOf(f) as unknown as { grant: { has(path: string): boolean } } | null)?.grant.has('channels.publish') === true;
+        await eventually(granted, 'the policy being accepted');
+        if (!live) await f.register();
+      }
+      if (outcome === 'dropped') await dropsRevoked(f);
+      else await settles(f.framework.runUntilIdle(), 'the turn that delivers the batch');
+      const rendered = outcome === 'accepted' || (outcome === 'delivered' && live);
+      assert.equal(f.renders.length, rendered ? 1 : 0);
+      if (outcome !== 'dropped') {
+        assert(f.lastRequest().includes(rendered ? 'document_diff' : 'fallback_text'));
+        assert.equal(copies(f, 'fallback_text'), rendered ? 0 : 1);
+      }
+      f.releaseReplies();
+    });
+  }
+}
+
+test('a batch whose server reconnected with less, but with all the batch needs, still delivers its fallback before the policy is answered (#901)', async (t) => {
+  const f = await fixture(reconnecting); t.after(f.close); await f.register();
+  await f.send('push/event', f.params('1', 'fallback_text', { deferred: true, channelId: 'chat' }));
+  const policies = redeclare(f, { ...declared, channels: { incoming: true, register: true } });
+  await reconnectUnsettled(f);
+  assert.deepEqual(policies[0].effectiveCapabilities, ['channels.incoming', 'channels.register', 'pushEvents', 'tools']);
+  await settles(f.framework.runUntilIdle(), 'the turn assembled before the policy exchange ended');
+  assert(f.lastRequest().includes('fallback_text'));
+  assert.equal(f.renders.length, 0);
+  f.releaseReplies();
+});
+
+test('a batch whose server reconnected without its feature set, then reconnected with it, is rendered once that policy is accepted (#901)', async (t) => {
+  const f = await fixture(reconnecting); t.after(f.close);
+  await f.send('push/event', f.params('1', 'fallback_text', { deferred: true }));
+  redeclare(f, { ...declared, featureSets: {} });
+  await reconnectUnsettled(f);
+  redeclare(f, declared);
+  await reconnectUnsettled(f);
+  f.releaseReplies();
+  await eventually(() => editorOf(f)?.policyEstablished === true, 'the policy being accepted');
+  await settles(f.framework.runUntilIdle(), 'the turn after the policy exchange');
+  assert.equal(f.renders.length, 1);
+  assert(f.lastRequest().includes('document_diff') && !f.context().includes('fallback_text'));
+});
+
+for (const [fallback, again] of [['close', false], ['mcp-only', false], ['mcp-only', true]] as const) {
+  test(`a batch whose server reconnected and refused the policy, with fallback ${fallback},${again ? ' then dropped again,' : ''} is dropped (#901)`, async (t) => {
+    const f = await fixture(reconnecting); t.after(f.close);
+    await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true }));
+    const refused = new Promise<void>((resolve) => { f.framework.onTrace((e) => { if (e.type === 'mcpl:policy-refused') resolve(); }); });
+    f.answer('featureSets/update', () => ({ accepted: false, fallback }));
+    f.disconnect();
+    await settles(refused, 'the refusal');
+    if (again) await goDown(f);
+    await dropsRevoked(f);
+  });
+}
+
+// An operator's disconnect, restart or connect can change the configuration a
+// batch was accepted under, so what was recorded at a drop goes with it. (A
+// disconnect removes the configuration too, which alone drops the batch.)
+const recorded = (f: Fixture) => (f.framework as unknown as { lostMcplAuthority?: Map<string, unknown> }).lostMcplAuthority?.has('editor')
+  || !!(editorOf(f) as { lostAuthority?: unknown } | null)?.lostAuthority;
+const withoutPush = (f: Fixture) => ({ id: 'editor', url: `ws://127.0.0.1:${f.port}`, enabledFeatureSets: ['doc'], disabledCapabilities: ['pushEvents'] });
+for (const [what, act] of [
+  ['disconnected', (f: Fixture) => f.framework.disconnectMcplServer('editor')],
+  ['restarted', (f: Fixture) => f.framework.restartMcplServer('editor')],
+  ['tried and failed to connect', (f: Fixture) => f.framework.connectMcplServer(withoutPush(f))],
+] as const) {
+  for (const state of ['rendering', 'down', 'closed for good'] as const) {
+    // Only a server that closed for good leaves its id free to connect.
+    if (what.startsWith('tried') && state !== 'closed for good') continue;
+    // The server is offline by then. A connect fails, a restart's too, unless
+    // the server is set to reconnect, which the restart leaves to that.
+    const acted = (f: Fixture) => (state === 'closed for good' && what !== 'disconnected'
+      ? assert.rejects(act(f), /transport closed before handshake completed/) : act(f));
+    test(`a batch whose server the operator ${what} while it was ${state} is dropped (#901)`, async (t) => {
+      const f = await fixture(state === 'closed for good' ? {} : reconnecting); t.after(f.close);
+      const asked = renderAsked(f);
+      await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true }));
+      if (state === 'rendering') {
+        await dropsRevoked(f, async () => {
+          const run = f.framework.runUntilIdle();
+          await asked;
+          f.online(false);
+          await acted(f);
+          await run;
+        });
+      } else {
+        await goDown(f);
+        await acted(f);
+        assert.equal(recorded(f), false, 'nothing recorded at the drop is left');
+        await dropsRevoked(f);
+      }
+    });
+  }
+}
+
+for (const then of ['connected', 'dropped again'] as const) {
+  test(`a batch whose server the operator connected with pushEvents denied is dropped while it is ${then === 'connected' ? then : 'down again'} (#901)`, async (t) => {
+    const f = await fixture(); t.after(f.close);
+    const accepted = await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true }));
+    assert.equal(accepted.result.accepted, true);
+    await goDown(f);
+    f.online(true);
+    const policies = redeclare(f, declared);
+    await f.framework.connectMcplServer(withoutPush(f));
+    assert.equal(editorOf(f)?.policyEstablished, true, 'premise: the connect succeeded');
+    assert.deepEqual([policies[0].disabled, (policies[0].effectiveCapabilities as string[]).includes('pushEvents')], [['doc'], false]);
+    if (then === 'dropped again') await goDown(f);
+    await dropsRevoked(f);
+    assert.equal(f.renders.length, 0);
+  });
+}
+
+test("a batch the host restored while its server is down is dropped, since a revocation before the restart wouldn't be known (#901)", async (t) => {
+  const f = await fixture(reconnecting); t.after(f.close);
+  await f.send('push/event', f.params('1', 'revoked_fallback', { deferred: true }));
+  await f.framework.stop();
+  f.online(false);
+  await f.create();
+  await dropsRevoked(f);
+});
+
 test('vector 27i: a deferred notice displaces an unread plain occurrence', async (t) => {
   const f = await fixture(); t.after(f.close);
   await f.send('push/event', f.params('1', 'plain_unread', { initial: true }));
