@@ -126,6 +126,7 @@ export class MountWatcher {
     this.watcher = this.oneWatch() ? new TreeWatch(this.root, {
       ignored: (path, isDirectory) => passedOverAt(path, ignore, this.others, isDirectory) !== undefined,
       ...settled,
+      startingMs: 5000,
     }) : watch(this.root, {
       // What a walk passes over by design, by the path relative to the mount:
       // another mount's directory, the mount's ignore list and editors' swap

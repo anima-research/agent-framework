@@ -17,7 +17,7 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
   const until = async (what: string, done: () => boolean) => {
     for (const end = Date.now() + 20_000; !done(); await sleep(20)) assert.ok(Date.now() < end, `${what}; seen: ${seen.slice(0, 20).join(', ')}`);
   };
-  const options = { ignored: () => false, stabilityThreshold: 100, pollInterval: 20 };
+  const options = { ignored: () => false, stabilityThreshold: 100, pollInterval: 20, startingMs: 0 };
   const listen = (watch: TreeWatch) => {
     open.push(watch);
     for (const op of ['add', 'change', 'unlink']) watch.on(op, (path: string) => seen.push(`${op} ${relative(root, path)}`));
@@ -181,6 +181,20 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
     await first.close();
   });
 
+  it('reports as gone what went before it was first read, and a directory whose mode changes not at all', async () => {
+    put('d/old'); put('d/kept'); put('d/sub/x'); put('a');
+    await sleep(1000);
+    const { readdir } = fs.promises;
+    await instead(fs.promises, 'readdir', async (path: string, ...rest: []) => {
+      if (path === at('d')) { rmSync(at('d/old'), { force: true }); rmSync(at('d/sub'), { recursive: true, force: true }); await sleep(300); }
+      return readdir(path, ...rest);
+    }, () => listen(new TreeWatch(root, { ...options, startingMs: 5000 })));
+    await until('both are told of', () => seen.includes('unlink d/old') && seen.includes('unlink d/sub/x'));
+    fs.chmodSync(at('d'), 0o700);
+    await sleep(600);
+    assert.deepEqual(seen.filter((s) => !s.startsWith('unlink ')), []);
+  });
+
   it('asks a parent once about a directory it lists and that is not to be found', async () => {
     put('d/gone/f'); put('a');
     const watch = await start();
@@ -233,6 +247,8 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
     open.push({ close: () => mount.stop() });
     mount.start();
     await isReady;
+    // Until then the root's own first event is passed on as of a file named like it that is gone.
+    await sleep(5000);
     await flows();
     await expect(() => put('root'), ['add root']);
     await expect(() => put('root', 'other'), ['change root']);
