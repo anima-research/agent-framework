@@ -307,6 +307,30 @@ describe('MountWatcher lifecycle', () => {
     assert.strictEqual(created.op, 'created');
   });
 
+  // A mount whose config names no mode is writable, so its root is made, and
+  // made again, as a read-write mount's is.
+  it('makes a missing root, and a deleted one again, for a mount whose config names no mode', {
+    skip: process.platform !== 'linux',
+  }, async () => {
+    const root = join(tmp, 'missing', 'work');
+    const { mode: _mode, ...noMode } = makeConfig();
+    let readyCount = 0;
+    let reattachCount = 0;
+    const { watcher } = collectWithNative(
+      { onReady: () => { readyCount++; }, onReattach: () => { reattachCount++; } },
+      { ...noMode, path: root } as MountConfig,
+    );
+    try {
+      assert.ok(existsSync(root), 'start() should have created the watched path');
+      await waitFor(() => readyCount > 0, 'expected initial watcher ready');
+      rmSync(root, { recursive: true, force: true });
+      await waitFor(() => reattachCount > 0, 'expected watcher to recreate and reattach');
+      assert.ok(existsSync(root), 'the deleted root should be made again');
+    } finally {
+      await watcher.stop();
+    }
+  });
+
   it('read-only mount does not create the watched path', async () => {
     const roPath = join(tmp, 'read-only-missing');
     const watcher = new MountWatcher(

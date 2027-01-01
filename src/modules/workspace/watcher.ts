@@ -105,14 +105,15 @@ export class MountWatcher {
   }
 
   private attach(): void {
-    // Read-write mounts: ensure the path exists before chokidar attaches.
+    // Writable mounts, as one whose config names no mode is: ensure the path
+    // exists before chokidar attaches.
     // chokidar 4's fs.watch-based backend silently fails to fire events when
     // the watched path OR any of its parent directories don't exist at
     // subscribe time (see case C in the WSL/Linux repro). `ready` still fires,
     // so the failure is indistinguishable from an empty directory without
     // this defensive mkdir. Read-only mounts are left alone — creating
     // directories a user asked us only to read would be surprising.
-    if (this.config.mode === 'read-write') {
+    if (this.config.mode !== 'read-only') {
       try {
         mkdirSync(this.root, { recursive: true });
       } catch (err) {
@@ -335,7 +336,7 @@ export class MountWatcher {
    * every `watchRootPollMs` and at a rename under the root's name. A root
    * replaced at its path, or whose held directory has been removed, is
    * attached to again, and with `force` so is one that looks unchanged. A
-   * root that's gone is let go of: a read-write mount makes it again and
+   * root that's gone is let go of: a writable mount makes it again and
    * attaches to it, and a read-only one waits, detached, until a check finds
    * it back.
    */
@@ -350,7 +351,7 @@ export class MountWatcher {
       if (this.isErrno(err, 'ENOENT') || this.heldRootRemoved()) {
         this.detached = true;
         this.releaseRoot();
-        if (this.config.mode === 'read-write') {
+        if (this.config.mode !== 'read-only') {
           await this.reattach();
         }
         return;

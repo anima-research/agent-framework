@@ -615,7 +615,10 @@ export interface StatusInput {
 export interface MaterializeInput {
   /** Specific file or directory path to materialize (optional — defaults to all) */
   path?: string;
-  /** Specific mount (optional — defaults to all read-write mounts) */
+  /**
+   * Specific mount (optional: a path names its own, and with neither, every
+   * mount not configured read-only is covered, less those running direct)
+   */
   mount?: string;
   /**
    * Materialize even when the current branch has genuinely diverged from the

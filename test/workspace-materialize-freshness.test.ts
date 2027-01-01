@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { WorkspaceModule } from '../src/modules/workspace/index.js';
-import type { WorkspaceModuleState } from '../src/modules/workspace/types.js';
+import type { MountConfig, WorkspaceModuleState } from '../src/modules/workspace/types.js';
 import type { ModuleContext } from '../src/types/module.js';
 
 function makeCtx(opts: {
@@ -299,4 +299,21 @@ test('baselines and refused paths survive a restart', async (t) => {
   assert.ok(reasons.some((r) => r.includes('notes.txt')), 'the earlier refusal is still owed');
   assert.equal(readFileSync(join(dir, 'script.sh'), 'utf8'), 'echo edited-by-shell-while-down');
   assert.equal(readFileSync(join(dir, 'notes.txt'), 'utf8'), 'notes edited by shell');
+});
+
+test('a materialize that names no mount writes a mount whose config names no mode, and leaves a read-only one out', async (t) => {
+  const { store, dir } = setup(t);
+  const shelf = join(dir, '..', 'shelf');
+  mkdirSync(shelf);
+  const module = new WorkspaceModule({
+    // As a config read from JSON can be: the type asks for a mode.
+    mounts: [{ name: 'work', path: dir, watch: 'never' } as MountConfig, { name: 'shelf', path: shelf, mode: 'read-only', watch: 'never' }],
+  });
+  module.initStore(store);
+  await module.start(makeCtx());
+  await call(module, 'write', { path: 'work/a.txt', content: 'one\n' });
+
+  const res = await call(module, 'materialize', {});
+  assert.deepEqual(res.data, { materialized: [{ mount: 'work', path: 'a.txt' }], count: 1 });
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'one\n');
 });

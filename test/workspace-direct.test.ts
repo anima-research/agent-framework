@@ -2384,6 +2384,24 @@ test("a writable mount configured direct that runs as 'chronicle' takes no write
   assert.equal(readFileSync(join(env.ref, 'new.ts'), 'utf8'), 'x\n');
 });
 
+test("a materialize that names no mount covers a mount configured direct, naming no mode, that runs as 'chronicle'", async (t) => {
+  const env = new Env(t);
+  env.file('old.ts', 'disk\n');
+  const chronicle = await env.openChronicle();
+  await data(chronicle, 'read', { path: 'ref/old.ts' });
+  await data(chronicle, 'delete', { path: 'ref/old.ts' });
+  await data(chronicle, 'write', { path: 'ref/drafted.ts', content: 'draft\n' });
+  await env.close(chronicle);
+  const m = await env.open({ mode: undefined });
+  assert.equal(env.alerts.length, 1, "it runs as 'chronicle'");
+  // The held draft is written, and the held deletion waits to be asked for.
+  await data(m, 'materialize', {});
+  assert.equal(readFileSync(join(env.ref, 'drafted.ts'), 'utf8'), 'draft\n');
+  assert.equal(existsSync(join(env.ref, 'old.ts')), true);
+  await data(m, 'materialize', { applyDeletions: true });
+  assert.equal(existsSync(join(env.ref, 'old.ts')), false);
+});
+
 test("a mount that ran direct takes in what disk changed meanwhile when it runs as 'chronicle' again", async (t) => {
   const env = new Env(t);
   env.file('changed.ts', 'before\n');
