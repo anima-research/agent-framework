@@ -36,6 +36,21 @@ retry's, a budget restart's or the compile a provider-capacity hold defers
 the turn to. They govern publication, and with it the outgoing stream, which
 carries only what delivery publishes, where delivery publishes it.
 
+Only a `>>>` the router acts on counts, and the last one decides. One beside
+a `think` call under `sameRoundThinkTextPolicy: 'private'` doesn't count, nor
+does one beside a `skip_reply` call unless `sameRoundSkipReplyTextPolicy` is
+`'ask'`: it sets neither a destination nor a hold, and leaves an earlier one
+standing. A body held as a draft by `'ask'` or by `sendSilencing` hasn't
+failed: a `>>>destination` that resolves is still set.
+
+A destination or hold outranks the turn's locus, even one that moves later in
+the turn, as with the agent's own `channel_open`. So in hybrid mode the
+`channel_open` result, and the `[routing]` notices that the conversation moved
+or that someone addressed the agent from another channel, name the locus as the
+default channel for plain speech and give this rule. They don't name the
+destination, since the turn's words may not all be routed when a notice is
+written.
+
 This is publication routing only. It creates no privacy meaning for `<think>`
 or other prose tags, and grants no channel authority beyond the existing
 registry/resolver.

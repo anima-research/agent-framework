@@ -205,6 +205,8 @@ describe('present while acting', () => {
     options: {
       speech?: { locus: 'delivery' | 'latest-inbound' }; maxStreamTokens?: number; proseRouting?: 'locus' | 'hybrid';
       thinkingBinding?: { binds: boolean };
+      sameRoundThinkTextPolicy?: 'private';
+      sameRoundSkipReplyTextPolicy?: 'ask';
       /** false leaves `sendSilencing` out, which is the default: sends don't silence. */
       sendsSilence?: false;
     } = {},
@@ -593,6 +595,148 @@ describe('present while acting', () => {
 
     await framework.stop();
   });
+
+  // -------------------------------------------------------------------------
+  // A hybrid turn's `>>>` outranks its locus, so a notice that names the locus
+  // names it as the default and gives the rule (#713, #757).
+  // -------------------------------------------------------------------------
+
+  type NoticeKind = 'channel_open' | 're-pin' | 'addressed elsewhere';
+  type Round = { text: string; beside?: 'think' | 'skip_reply' };
+  const PLAIN = 'After the notice.';
+
+  /**
+   * One turn: `before`'s rounds, the round that brings the notice, `then`'s
+   * rounds, and the plain text PLAIN. Returns the notice, what became of
+   * PLAIN (the channel the stub was asked to post it in, null for none, or
+   * the draft that holds it; empty when it was kept private), and the turn's
+   * receipt, which counts what was kept private.
+   */
+  async function noticeAndSpeech(
+    kind: NoticeKind, round: Round,
+    { before = [], then = [], proseRouting = 'hybrid', inboundOnly, noLocus = false, skipPolicy }:
+    { before?: Round[]; then?: Round[]; proseRouting?: 'hybrid' | 'locus'; inboundOnly?: string; noLocus?: boolean; skipPolicy?: 'ask' } = {},
+  ) {
+    let id = 0;
+    const call = (name: string, input: unknown) => ({ type: 'tool_use', id: `c${++id}`, name, input });
+    const respond = ({ text, beside }: Round, tool: unknown) => membrane.pushResponse(createMockResponse([
+      { type: 'text', text },
+      ...(beside === 'think' ? [call('think', { content: 'a note' })] : []),
+      // Refused: this host has no EventGate to wake it.
+      ...(beside === 'skip_reply' ? [call('skip_reply', { reason: 'later', wake_in_seconds: 60 })] : []),
+      tool,
+    ] as ContentBlock[], 'tool_use'));
+    for (const r of before) respond(r, call('robot--move', { dir: 'west' }));
+    respond(round, kind === 'channel_open' ? call('channel_open', { channelId: 'discord:dm:antra' }) : call('robot--move', { dir: 'north' }));
+    for (const r of then) respond(r, call('robot--move', { dir: 'east' }));
+    membrane.pushResponse(createMockResponse([{ type: 'text', text: PLAIN }] as ContentBlock[]));
+
+    const framework = await createFramework({ proseRouting, sameRoundThinkTextPolicy: 'private', ...(skipPolicy ? { sameRoundSkipReplyTextPolicy: skipPolicy } : {}), ...(kind === 're-pin' ? LEGACY : {}) });
+    const { routed } = watchShown(framework);
+    const registry = (framework as unknown as { channelRegistry: Record<string, unknown> }).channelRegistry;
+    registry.handleChannelToolCall = async () => ({ success: true, data: { channelId: 'discord:dm:antra', serverId: 'stub' } });
+    if (inboundOnly) registry.inboundOnlyServer = (channel: Ref) => (channel.channelId === inboundOnly ? 'chat' : undefined);
+    if (noLocus) registry.resolveLocus = () => null;
+    // The turn's own stream: a bounce wakes another turn after it.
+    let stream: MockMembrane['lastStream'] | undefined;
+    const provide = membrane.streamYielding.bind(membrane);
+    membrane.streamYielding = (request, options) => { const s = provide(request, options); stream ??= membrane.lastStream; return s; };
+    if (kind !== 'channel_open') {
+      let moves = 0;
+      module.beforeResult = async () => { if (moves++ === before.length) addressedFromDm(); };
+    }
+    trigger(framework);
+    await framework.runUntilIdle();
+
+    const results = stream!.receivedToolResults.flat() as Array<{ content: string }>;
+    const notice = kind === 'channel_open'
+      ? results.flatMap((r) => /"routing":/.test(r.content) ? [(JSON.parse(r.content) as { routing: string }).routing] : [])[0]
+      : stream!.receivedToolResultOptions.flatMap((o) => o?.injectedMessages ?? [])
+        .flatMap((m) => m.content as Array<{ text?: string }>).map((b) => b.text ?? '').find((t) => t.startsWith('[routing]'));
+    const drafts = (framework as unknown as { proseDrafts: { open(agent: string): Array<{ text: string; reason: string }> } }).proseDrafts.open('assistant');
+    const receipt = framework.getAgent('assistant')!.getContextManager().getAllMessages()
+      .filter((m) => (m.metadata as { kind?: string } | undefined)?.kind === 'delivery-receipt')
+      .flatMap((m) => m.content.map((b) => (b as { text?: string }).text ?? '')).join('\n');
+    await framework.stop();
+    const after = [
+      ...routed.filter((r) => r.text === PLAIN).map((r) => r.locus),
+      ...drafts.filter((d) => d.text === PLAIN).map((d) => `${d.reason} draft`),
+    ];
+    return { notice, after, receipt };
+  }
+
+  const RULE = 'The last `>>>` the router acted on this turn decides instead (`>>>skip_reply` or a failed one holds speech back), ' +
+    'until it acts on another or the turn ends. One written beside a think or skip_reply call might not count. ' +
+    'To choose the channel, write a new `>>>destination` or use a send tool.';
+  const refusedIn = (channel: string) => `chat declared ${channel} inbound-only, so plain speech there is refused and stays in your archive. To speak there, use chat's own tools.`;
+  const DM = 'discord:dm:antra';
+  const ADDRESSED = `[routing] Someone addressed you from ${DM} while you were busy. `;
+  const NOTICES: Record<NoticeKind, { locus: string; byDefault: string; refused: string; inLocusMode: string }> = {
+    'channel_open': {
+      locus: DM,
+      byDefault: 'This channel is now your default for plain speech.',
+      refused: refusedIn('this channel'),
+      inLocusMode: 'Your plain speech now lands in this channel. Other channels need an explicit send tool.',
+    },
+    're-pin': {
+      locus: DM,
+      byDefault: `[routing] The conversation moved to ${DM}, now your default channel for plain speech.`,
+      refused: refusedIn('this channel'),
+      inLocusMode: `[routing] The conversation moved to ${DM} — your plain speech now lands there for the rest of this turn. Other channels need an explicit send tool.`,
+    },
+    'addressed elsewhere': {
+      locus: 'chan-live-1',
+      byDefault: `${ADDRESSED}Your default channel for plain speech is still chan-live-1.`,
+      refused: refusedIn('chan-live-1'),
+      inLocusMode: `${ADDRESSED}Your plain speech still lands in chan-live-1 this turn; reaching them takes an explicit send.`,
+    },
+  };
+  const CAFE = 'discord:g:cafe';
+  for (const kind of ['channel_open', 're-pin', 'addressed elsewhere'] as const) {
+    const { locus, byDefault, refused, inLocusMode } = NOTICES[kind];
+    const toCafe = { text: '>>>#cafe First words.' };
+    const aside = '>>>skip_reply A private aside.';
+    const cases: Array<{ name: string; round: Round; before?: Round[]; then?: Round[]; after: Array<string | null>; keptPrivate?: number; skipPolicy?: 'ask' }> = [
+      { name: 'no `>>>`: the default', round: { text: 'First words.' }, after: [locus] },
+      { name: 'a `>>>destination`: there', round: toCafe, after: [CAFE] },
+      { name: 'a `>>>skip_reply`: kept private', round: { text: aside }, after: [], keptPrivate: 1 },
+      { name: 'a failed `>>>`: a draft', round: { text: '>>>#nowhere First words.' }, after: ['no-destination draft'] },
+      { name: 'a `>>>skip_reply`, then a `>>>destination`: there', round: { text: aside }, then: [toCafe], after: [CAFE] },
+      { name: 'a `>>>destination`, then a failed one: a draft', round: toCafe, then: [{ text: '>>>#nowhere More words.' }], after: ['no-destination draft'] },
+      { name: 'a `>>>skip_reply` beside a private think: the default', round: { text: aside, beside: 'think' }, after: [locus] },
+      { name: 'the same after a `>>>destination`: there', before: [toCafe], round: { text: aside, beside: 'think' }, after: [CAFE] },
+      { name: 'a `>>>destination` beside a refused skip_reply call: the default', round: { ...toCafe, beside: 'skip_reply' }, after: [locus] },
+      { name: "the same where a skip_reply round's text is held as drafts: there", round: { ...toCafe, beside: 'skip_reply' }, skipPolicy: 'ask', after: [CAFE] },
+    ];
+    for (const { name, round, before, then, after, keptPrivate, skipPolicy } of cases) {
+      it(`hybrid mode: the ${kind} notice gives the default and the \`>>>\` rule, and the next plain speech follows it. After ${name}`, async () => {
+        const seen = await noticeAndSpeech(kind, round, { before, then, skipPolicy });
+        assert.equal(seen.notice, `${byDefault} ${RULE}`);
+        assert.deepEqual(seen.after, after, 'what became of the next plain speech');
+        if (keptPrivate) assert.ok(seen.receipt.includes(`${keptPrivate} plain-speech segment(s) kept private`), seen.receipt);
+      });
+    }
+
+    it(`hybrid mode: the ${kind} notice says when the default channel is inbound-only`, async () => {
+      const seen = await noticeAndSpeech(kind, toCafe, { inboundOnly: locus });
+      assert.equal(seen.notice, `${byDefault} ${refused} ${RULE}`);
+      assert.deepEqual(seen.after, [CAFE]);
+    });
+
+    it(`locus mode, which has no \`>>>\`: the ${kind} notice says nothing of one`, async () => {
+      const seen = await noticeAndSpeech(kind, { text: 'First words.' }, { proseRouting: 'locus' });
+      assert.equal(seen.notice, inLocusMode);
+      assert.deepEqual(seen.after, [locus]);
+    });
+  }
+
+  for (const { text, after } of [{ text: 'First words.', after: [null] }, { text: '>>>#cafe First words.', after: [CAFE] }]) {
+    it(`hybrid mode: the addressed elsewhere notice of a turn with no channel, after ${JSON.stringify(text)}`, async () => {
+      const seen = await noticeAndSpeech('addressed elsewhere', { text }, { noLocus: true });
+      assert.equal(seen.notice, `${ADDRESSED}You have no default channel for plain speech this turn, so by default it isn't posted. ${RULE}`);
+      assert.deepEqual(seen.after, after);
+    });
+  }
 
   it('under the default locus rule an addressed mid-turn injection is announced — who, from where — but does not move the pin', async () => {
     // `speech.locus: 'delivery'` (architecture channel §3 carve-out,
