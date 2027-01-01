@@ -429,6 +429,33 @@ describe('a stop before the turn has a stream', () => {
     }
   });
 
+  it("the abandon's grace is a duration: a wall clock stepped forward during it does not cut it short", async () => {
+    const h = await aliveWithoutStream();
+    try {
+      setAbandonGraceForTests(h.framework, 1_000);
+      const reached = abandonReached(h.framework);
+      const quiescing = h.framework.quiesce({ timeoutMs: 50, abandon: true });
+      await within('the abandon to reach the turn', reached);
+      const started = performance.now();
+      // An NTP step of an hour while the grace waits for the hooks. Counted on the wall clock, the
+      // grace would be over at its next look; on the monotonic clock it runs its second.
+      const realNow = Date.now;
+      Date.now = () => realNow() + 3_600_000;
+      let status;
+      try {
+        status = await within('the quiesce to return', quiescing, 15_000);
+      } finally { Date.now = realNow; }
+      assert.ok(performance.now() - started >= 700, `the grace ran its window (${Math.round(performance.now() - started)} ms)`);
+      assert.deepEqual(status.unabandonable, ['prime'], 'the turn still in its hooks is listed');
+      h.release();
+      await waitFor('the turn to end', h.turnEnded);
+      endedAsStop(h, 'quiesce_abandoned', null);
+      await h.framework.resume();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
   /** `prime`'s turn waiting to retry an inference that failed, with no
    *  stream, until `delayMs` has passed. The provider answers the retry. */
   async function retryWaiting(delayMs: number) {

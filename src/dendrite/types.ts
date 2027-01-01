@@ -85,9 +85,10 @@ export type AgentLifetime =
   /** Ends after a period with no inbound on its binding. */
   | { kind: 'idle'; idleTtlMs: number }
   /**
-   * A bounded job: must end. At least one of `deadlineMs` (wall clock from
-   * creation) and `idleTimeoutMs` (no stream activity) is required — a task
-   * with neither is a load-time error.
+   * A bounded job: must end. At least one of `deadlineMs` (a duration from
+   * the run's start, counted on timers) and `idleTimeoutMs` (no stream
+   * activity, counted the same way) is required — a task with neither is a
+   * load-time error.
    */
   | { kind: 'task'; deadlineMs?: number; idleTimeoutMs?: number; maxTurns?: number };
 
