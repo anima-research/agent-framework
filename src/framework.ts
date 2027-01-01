@@ -33057,9 +33057,9 @@ export class AgentFramework {
    * agent's lists, and the verbs no module may use for an agent
    * (agentsOwnVerbRefusal). Unlike executeToolCall, which leaves an unknown
    * name unrestricted, it runs only while that very agent is registered. It
-   * belongs to no turn, whatever turn the module's call carries.
-   * The trace goes before the check that the agent is registered, since a
-   * listener may stop it, and nothing may come between that check and
+   * belongs to no turn, whatever turn the module's call carries. The trace
+   * goes before the check that the agent is registered, since a listener may
+   * stop it, and nothing may come between that check and
    * executeToolCallFrom's of the agent's lists.
    */
   private async executeToolCallVia(module: string, caller: Agent | undefined, given: ToolCall): Promise<ToolResult> {
@@ -35716,7 +35716,7 @@ export class AgentFramework {
     const toolName = sepIndex >= 0 ? call.name.substring(sepIndex + 2) : call.name;
 
     const caller = this.agents.get(agentName);
-    if (caller) this.queuedCallers.set(enrichedCall, caller);
+    if (caller) (this.queuedCallers ??= new WeakMap()).set(enrichedCall, caller);
     this.pushEvent({
       type: 'tool-call',
       callId: call.id,
@@ -35731,8 +35731,8 @@ export class AgentFramework {
 
   /** The agent behind each call queued for a module as a tool-call event, for
    *  callToolAs: when the event is dispatched, the agent may have stopped and
-   *  another have its name. */
-  private readonly queuedCallers = new WeakMap<ToolCall, Agent>();
+   *  another have its name. Created on first use, as toolsetActCalls is. */
+  private queuedCallers?: WeakMap<ToolCall, Agent>;
 
   private dispatchToolCallEvent(event: ToolCallEvent): void {
     const { call, agentName, moduleName } = event;
@@ -35747,7 +35747,7 @@ export class AgentFramework {
     const startTime = Date.now();
 
     this.moduleRegistry
-      .storableToolCall({ ...call, callerAgentName: agentName, resultMaxChars: this.resultMaxCharsFor(agentName, call.id) }, { caller: this.queuedCallers.get(call) })
+      .storableToolCall({ ...call, callerAgentName: agentName, resultMaxChars: this.resultMaxCharsFor(agentName, call.id) }, { caller: this.queuedCallers?.get(call) })
       .then((result) => {
         const durationMs = Date.now() - startTime;
         this.emitTrace({

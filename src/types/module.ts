@@ -683,7 +683,8 @@ export interface ModuleContext {
    *
    * ```ts
    * async handleToolCall(call) {
-   *   const step = await ctx.callToolAs!(call, { id: `${call.id}-open`, name: 'channel_open', input });
+   *   if (!ctx.callToolAs) return { success: false, isError: true, error: 'Nothing was done: …' };
+   *   const step = await ctx.callToolAs(call, { id: `${call.id}-open`, name: 'channel_open', input });
    * ```
    *
    * `handled` is the call object the framework gave this module's

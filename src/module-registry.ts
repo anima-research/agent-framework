@@ -467,9 +467,9 @@ export class ModuleRegistry {
           isError: true,
         };
       }
+      if (options.caller) this.callers.set(moduleCall, options.caller);
       // A refusal is the dispatcher's to say (RFC-007), so a module's result
       // can't claim one on this route either.
-      if (options.caller) this.callers.set(moduleCall, options.caller);
       return withoutRefusal(call, await module.handleToolCall(moduleCall));
     } catch (error) {
       return thrownResult(error);

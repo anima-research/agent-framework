@@ -10,8 +10,8 @@
   running agent made the handled call, and for the agent's own verbs (`think`,
   `journal`, `skip_reply`, `drafts`, `prose_locus`), as through `callTool`; a
   `code_execution` script it starts can still use them, as one `callTool`
-  starts can. It belongs to no turn. A `channel_close` made through it is recorded as the
-  agent's own, one made through `callTool` as the module's.
+  starts can. It belongs to no turn. A `channel_close` made through it is
+  recorded as the agent's own, one made through `callTool` as the module's.
 - A `module:tool-call` trace names the module behind each call it makes for an
   agent through `callToolAs`, under the call's id (#1124).
 - `Agent.deniedAtDispatchTools` is the agent's `denyToolsAtDispatch` list, so a
