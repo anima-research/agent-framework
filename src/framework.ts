@@ -35638,7 +35638,7 @@ export class AgentFramework {
         this.emitTrace({ type: 'tool:started', module: 'framework', tool: 'drafts', callId: enrichedCall.id, input: enrichedCall.input });
         void this.draftsToolResult(agentName, enrichedCall.input, this.callingTurnOf(agentName, enrichedCall), enrichedCall.id)
           .then((result) => {
-            this.emitTrace({ type: 'tool:completed', module: 'framework', tool: 'drafts', callId: enrichedCall.id, durationMs: Date.now() - startedAt });
+            this.traceToolOutcome('framework', 'drafts', enrichedCall.id, result, Date.now() - startedAt);
             this.pushEvent({ type: 'tool-result', callId: enrichedCall.id, toolName: enrichedCall.name, agentName, moduleName: 'framework', result });
           });
         return;
@@ -35715,14 +35715,7 @@ export class AgentFramework {
     this.moduleRegistry
       .storableToolCall({ ...call, callerAgentName: agentName, resultMaxChars: this.resultMaxCharsFor(agentName, call.id) })
       .then((result) => {
-        const durationMs = Date.now() - startTime;
-        this.emitTrace({
-          type: 'tool:completed',
-          module: moduleName,
-          tool: call.name,
-          callId: call.id,
-          durationMs,
-        });
+        this.traceToolOutcome(moduleName, call.name, call.id, result, Date.now() - startTime);
 
         this.pushEvent({
           type: 'tool-result',
@@ -41586,8 +41579,10 @@ export class AgentFramework {
     });
   }
 
+  /** Trace how a tool's call ended by its result: as failed when the result is
+   *  marked an error or says it didn't succeed, and as completed otherwise. */
   private traceToolOutcome(module: string, tool: string, callId: string, result: ToolResult, durationMs: number): void {
-    if (result.isError) {
+    if (result.isError || result.success === false) {
       this.emitTrace({ type: 'tool:failed', module, tool, callId, durationMs, error: result.error ?? 'tool returned an error' });
     } else {
       this.emitTrace({ type: 'tool:completed', module, tool, callId, durationMs });
@@ -44094,7 +44089,7 @@ export class AgentFramework {
     const input = (call.input ?? {}) as { seconds?: number; announce?: boolean; message?: string };
 
     const finish = (result: ToolResult) => {
-      this.emitTrace({ type: 'tool:completed', module: 'gate', tool: call.name, callId: call.id, durationMs: 0 });
+      this.traceToolOutcome('gate', call.name, call.id, result, 0);
       deliver(result);
     };
 
