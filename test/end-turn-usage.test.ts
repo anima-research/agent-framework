@@ -893,6 +893,18 @@ async function residentWith(stream: YieldingStream, tools: Module, limits: { max
   return { dir, membrane, framework, traces, written };
 }
 
+const REFUSED_ENTRY = '[store-log] an entry of framework/inference-log could not be written';
+
+/** Makes the store refuse the inference-log entries `refuse` picks. */
+function refuseEntries(framework: AgentFramework, refuse: (entry: { error?: string; stopReason?: string }) => boolean) {
+  const store = framework.getStore();
+  const append = store.appendToStateJson.bind(store);
+  store.appendToStateJson = (id, item) => {
+    if (id === 'framework/inference-log' && refuse(item as { error?: string; stopReason?: string })) throw new Error('zz store refused the write');
+    return append(id, item);
+  };
+}
+
 function loggedOnce(framework: AgentFramework, traces: TraceEvent[], error: RegExp) {
   assert.equal(traces.filter((e) => e.type === 'usage:updated').length, 1, 'counted once');
   assert.deepEqual(framework.getSessionUsage().totals, expectedTotals(firstUsage));
@@ -1027,12 +1039,7 @@ describe("a stop's own entry carries the rounds its stream finished, once", () =
     it(`${stop} after a finished round whose own entry's write throws stays a stop, and says so`, async () => {
       const tools = new HeldTools();
       const r = await residentWith(new RoundThenEnd(firstUsage, unseenCompletion()), tools);
-      const internal = r.framework as unknown as { logInference: (entry: WrittenEntry) => void };
-      const write = internal.logInference;
-      internal.logInference = (entry) => {
-        if (entry.error === error) throw new Error('zz store refused the write');
-        write(entry);
-      };
+      refuseEntries(r.framework, (entry) => entry.error === error);
       const lines: string[] = [];
       const original = console.error;
       console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
@@ -1051,11 +1058,11 @@ describe("a stop's own entry carries the rounds its stream finished, once", () =
         assert.deepEqual(r.traces.filter((e) => e.type === 'inference:failed' || e.type === 'inference:exhausted').map((e) => e.type), [],
           'and no failure');
         assert.equal(lines.filter((line) =>
-          line.startsWith("[usage] agent=resident could not record a stopped stream's inference-log entry: ")).length, 1,
+          line.startsWith(REFUSED_ENTRY) && line.includes('(agent=resident)')).length, 1,
           'the failed write is said, once');
         assert.equal(r.traces.filter((e) => e.type === 'usage:updated').length, 1, 'the round is counted');
-        assert.deepEqual(r.written.filter((entry) => entry.agentName === 'resident').map((entry) => entry.error), [],
-          'and no other entry carries it');
+        assert.deepEqual(r.written.filter((entry) => entry.agentName === 'resident').map((entry) => entry.error), [error],
+          'and no other entry is tried');
       } finally {
         console.error = original;
         tools.release();
@@ -1162,20 +1169,15 @@ describe('a stream that ends without writing its own entry is logged once, in fi
   it("a write that fails while finally logs the stream doesn't skip the teardown after it", async () => {
     const r = await residentWith(new RoundThenEnd(firstUsage, 'close'), new TurnTools());
     const internal = r.framework as unknown as {
-      logInference: (entry: { error?: string }) => void;
       activeTurnTokens: Map<string, unknown>;
       activeStreams: Map<string, unknown>;
     };
-    const write = internal.logInference.bind(r.framework);
-    internal.logInference = (entry) => {
-      if (entry.error === 'Stream ended without a final response') throw new Error('zz store refused the write');
-      write(entry);
-    };
+    refuseEntries(r.framework, (entry) => entry.error === 'Stream ended without a final response');
     const lines: string[] = [];
     const original = console.error;
     console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
     try {
-      assert.ok(await pollUntil(() => lines.some((line) => line.startsWith('[usage] agent=resident could not record'))),
+      assert.ok(await pollUntil(() => lines.some((line) => line.startsWith(REFUSED_ENTRY) && line.includes('(agent=resident)'))),
         'the failed write is said');
       assert.ok(await pollUntil(() => !internal.activeTurnTokens.has('resident') && !internal.activeStreams.has('resident')),
         'and the stream and its turn are still released');
@@ -1208,22 +1210,15 @@ describe('a stream that ends without writing its own entry is logged once, in fi
 });
 
 describe("a write that fails at a tool boundary doesn't skip what the boundary does after it", () => {
-  /** Makes the framework's inference-log write throw for the entries
-   *  `refuse` picks, as a store that refuses the write would, and collects
-   *  stderr so a test can see the failure reported. */
+  /** refuseEntries, collecting stderr so a test can see the failure reported. */
   function refuseWrites(framework: AgentFramework, refuse: (entry: { stopReason?: string }) => boolean) {
-    const internal = framework as unknown as { logInference: (entry: { stopReason?: string }) => void };
-    const write = internal.logInference.bind(framework);
-    internal.logInference = (entry) => {
-      if (refuse(entry)) throw new Error('zz store refused the write');
-      write(entry);
-    };
+    refuseEntries(framework, refuse);
     const lines: string[] = [];
     const original = console.error;
     console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
     return {
       reported: (agent: string) => lines.some((line) =>
-        line.startsWith(`[usage] agent=${agent} could not record a stream's usage at its end`)
+        line.startsWith(REFUSED_ENTRY) && line.includes(`(agent=${agent})`)
         && line.includes('zz store refused the write')),
       restore: () => { console.error = original; },
     };

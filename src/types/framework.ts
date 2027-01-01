@@ -756,7 +756,9 @@ export interface InferenceLogEntry {
    *  included; a stream whose end writes none (a superseded stream, a
    *  disposed agent's stream) gets a failure entry that carries it, when it
    *  had finished a round. One that hadn't has nothing to carry and gets no
-   *  entry. */
+   *  entry. When the store refuses the entry that carries it, no other entry
+   *  does: the session's totals count it, and totals summed from the log miss
+   *  it. */
   tokenUsage?: {
     input: number;
     output: number;
