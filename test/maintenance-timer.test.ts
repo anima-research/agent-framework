@@ -1513,7 +1513,7 @@ describe('queued context maintenance timer', () => {
     const framework = await AgentFramework.create({
       storePath: join(dir, 'store'),
       membrane,
-      agents: [{ name: 'agent', model: 'test-model', systemPrompt: 'test', strategy }],
+      agents: [{ name: 'agent', model: 'test-model', systemPrompt: 'test', strategy, primaryWaitsForAuxiliary: true }],
       modules: [],
       syncIntervalMs: 0,
       maintenanceIntervalMs: 0,
