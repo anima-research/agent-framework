@@ -48,6 +48,15 @@ export interface AgentConfig {
   /** System prompt */
   systemPrompt: string;
 
+  /**
+   * True replaces the context manager's system prompt with this agent's
+   * current one (injections included) before each request, so its compressor
+   * writes in the agent's voice. False clears it, such as one a derived agent
+   * would take from its parent, where context-manager has
+   * `replaceSystemPrompt`. Left out, it is the host's to set.
+   */
+  compressionSystemPrompt?: boolean;
+
   /** Context management strategy */
   strategy?: ContextStrategy;
 
