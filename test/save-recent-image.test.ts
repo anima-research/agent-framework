@@ -84,6 +84,7 @@ import {
 } from '../src/mcpl/references.js';
 import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
 import { until } from './helpers/dendrite.js';
+import { setMonotonicNowForTests } from '../src/framework.js';
 
 /** Give the framework MCPL server configs for its fetcher to resolve, without
  *  connecting to them: a ws:// or wss:// url for one the host connects to over
@@ -1821,6 +1822,50 @@ describe('save_recent_image provenance (issue #104)', () => {
       const snap = await waitForToolResult(h.framework, 'call_snap');
       assert.match(snap.content, new RegExp(`ref ${receipt[0]!.ref}\\]`));
     } finally {
+      await h.framework.stop();
+      rmSync(h.tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('the sibling barrier is a duration: a wall clock stepped forward while a save waits is not two minutes of silence', async () => {
+    const h = await startTurn({ prefix: 'sri-barrier-clock-', responses: [done] });
+    const pending = new Map<string, { id: string; name: string }>([
+      ['call_save', { id: 'call_save', name: 'save_recent_image' }],
+      ['call_snap', { id: 'call_snap', name: 'snap' }],
+    ]);
+    const agent = { state: { status: 'waiting_for_tools', pending } };
+    const realNow = Date.now;
+    try {
+      const waiting = (h.framework as unknown as { awaitSiblingToolCalls(a: unknown, c: unknown): Promise<void> })
+        .awaitSiblingToolCalls(agent, { id: 'call_save', name: 'save_recent_image' });
+      let settled: 'ok' | 'threw' | undefined;
+      void waiting.then(() => { settled = 'ok'; }, () => { settled = 'threw'; });
+      // An NTP step of three minutes while the sibling runs: on the wall clock the barrier would throw at its next poll.
+      Date.now = () => realNow() + 3 * 60_000;
+      await new Promise((r) => setTimeout(r, 150));
+      assert.strictEqual(settled, undefined, 'still waiting for the sibling');
+      pending.delete('call_snap');
+      await waiting;
+      assert.strictEqual(settled, 'ok');
+      // And it still ends: on the monotonic clock, two minutes with the sibling open is the barrier's limit.
+      let mono = 0;
+      setMonotonicNowForTests(h.framework, () => mono);
+      pending.set('call_snap', { id: 'call_snap', name: 'snap' });
+      const expiring = (h.framework as unknown as { awaitSiblingToolCalls(a: unknown, c: unknown): Promise<void> })
+        .awaitSiblingToolCalls(agent, { id: 'call_save', name: 'save_recent_image' });
+      await new Promise((r) => setTimeout(r, 50));
+      mono = 120_001;
+      // Bounded: a barrier that never expires would otherwise hold this await, and the stop in finally, until
+      // the file's timeout.
+      let caught: unknown;
+      expiring.catch((e) => { caught = e; });
+      await until(() => caught !== undefined, 'the barrier to expire on the held clock');
+      assert.match(String(caught), /still pending after 120s/);
+    } finally {
+      // The fake agent's pending set is what awaitSiblingToolCalls polls; cleared, so a barrier that never expired
+      // doesn't leave the poll loop running past the test under a plain node --test (R3-2).
+      pending.clear();
+      Date.now = realNow;
       await h.framework.stop();
       rmSync(h.tempDir, { recursive: true, force: true });
     }

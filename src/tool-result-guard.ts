@@ -51,7 +51,7 @@ export type WithheldSpiller = (label: string, text: string, branch: string, dead
  *  guard says whether it has work left. */
 export interface WithheldHost {
   spill: WithheldSpiller;
-  /** Absolute deadline for one batch (Date.now() time), taken when the batch is queued. */
+  /** Absolute deadline for one batch, in the host's monotonic milliseconds (performance.now(), not Date.now(), so a wall-clock step doesn't move it), taken when the batch is queued. */
   deadline(): number;
   track(annotation: Promise<void>): void;
   /** Whether the guard is idle (see ToolResultGuard.idle), told after each
