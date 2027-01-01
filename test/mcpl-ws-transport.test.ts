@@ -264,6 +264,40 @@ test('reconnect: an unexpected socket drop triggers a background reconnect', asy
   }
 });
 
+test('a link that goes silent without a close is ended by the keepalive, and the host dials again', async () => {
+  // A server whose socket stops reading stays open at the TCP level but
+  // answers no ping: what a peer that vanished without a close frame does.
+  const sockets: WebSocket[] = [];
+  const wss = startMockMcplWsServer((ws) => sockets.push(ws));
+  await waitListening(wss);
+  try {
+    const conn = await McplServerConnection.connect(
+      { id: 'editor', url: wsUrl(wss), reconnect: true, reconnectIntervalMs: 100, keepalive: { pingMs: 50, deadMs: 300 } },
+      HOST_CAPS,
+    );
+    conn.ready();
+    const closed = new Promise<McplConnectionCloseInfo | undefined>((resolve) =>
+      conn.once('close', (_code?: number | null, _signal?: string | null, info?: McplConnectionCloseInfo) => resolve(info)));
+    const reconnected = new Promise<void>((resolve) => conn.once('reconnect', () => resolve()));
+
+    // A link that answers its pings stays up past the dead time.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    assert.equal(sockets.length, 1);
+
+    sockets[0].pause();
+    const info = await withDeadline(closed, 5_000, 'the keepalive to end the silent link');
+    assert.match(String(info?.reason), /^no answer to \d+ keepalive pings in a row$/);
+    await withDeadline(reconnected, 5_000, 'the reconnect');
+    assert.equal(sockets.length, 2);
+    const result = await conn.sendToolsCall('echo', { text: 'after keepalive' });
+    assert.equal((result.content as Array<{ text?: string }>)[0].text, 'after keepalive');
+    await conn.close();
+  } finally {
+    for (const ws of sockets) ws.terminate();
+    wss.close();
+  }
+});
+
 test("a server-side close with code 4001 surfaces on the connection 'close' event before the reconnect", async () => {
   const sockets: WebSocket[] = [];
   const wss = startMockMcplWsServer((ws) => sockets.push(ws));

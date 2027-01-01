@@ -58,7 +58,7 @@ jobs:
           echo 'start-exclude=[{"os":"ubuntu-latest","node":"22.12.0"},{"os":"macos-latest","node":24},{"os":"macos-latest","node":"latest"}]' >> "$GITHUB_OUTPUT"
           changed=$(git diff --name-only "$BASE"..."$HEAD_SHA")
           echo "$changed"
-          if echo "$changed" | grep -qE '^(src/|test/code-execution|test/helpers/|tsconfig\.json$|package\.json$|\.github/workflows/ci\.yml$)'; then
+          if echo "$changed" | grep -qE '^(src/|test/code-execution|test/mcpl-ws-keepalive|test/helpers/|tsconfig\.json$|package\.json$|\.github/workflows/ci\.yml$)'; then
             echo "bun-os=$both" >> "$GITHUB_OUTPUT"
           else
             echo "bun-os=[\"ubuntu-latest\"]" >> "$GITHUB_OUTPUT"
@@ -316,9 +316,9 @@ jobs:
         with:
           bun-version: ${{ matrix.bun }}
 
-      - name: code_execution's tests under Bun, from source
+      - name: code_execution's and the WebSocket keepalive's tests under Bun, from source
         run: |
-          for f in test/code-execution-isolate-*.test.ts test/code-execution-engine.test.ts test/code-execution.test.ts; do
+          for f in test/code-execution-isolate-*.test.ts test/code-execution-engine.test.ts test/code-execution.test.ts test/mcpl-ws-keepalive.test.ts; do
             echo "::group::$f"
             bun test --timeout 60000 "./$f" || exit 1
             echo "::endgroup::"
