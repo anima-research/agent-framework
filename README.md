@@ -178,6 +178,8 @@ eligible float; which marker it drops is also its call.
 
 Hosts that build `AgentConfig` from recipes must forward the setting.
 
+**Placing an injection at `beforeUser` is deprecated** ([#171](https://github.com/anima-research/agent-framework/issues/171)). It's placed again at every compile before the newest user message, or at the window's end where there is none, so it moves whenever that place does: the request misses the cache from there on, and it can split a tool call from its result. Use `afterUser`, which is stored where it lands, unless a module sets `placedEachCompile` on it. Nothing changes in how a `beforeUser` injection is applied; the framework logs a `[deprecated]` line once for each module or MCPL server that places one. A `system` injection stays supported. It goes into the system prompt: a change to its text misses the cache from the system prompt on, and the conversation doesn't store it.
+
 #### Legacy reasoning-loss notices
 
 Rows marked with both `metadata.system === true` and
