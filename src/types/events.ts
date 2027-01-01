@@ -297,6 +297,14 @@ export interface ToolCall {
    */
   callerTurnId?: number;
   /**
+   * A call a code_execution script made: the script's id, and the id of the
+   * code_execution call that started it. Only the script bridge sets it.
+   * `id` is unique within one run of the process; `runCallId` is the call's
+   * id as dispatched (not RFC-007's `toolCallId`) and can repeat across turns,
+   * so a durable key needs more, such as the agent and the process's start.
+   */
+  script?: { id: string; runCallId?: string };
+  /**
    * How long this call's result may be and still reach its caller whole,
    * measured as the framework stores it: an error's text, or a success's data
    * as JSON (a string or a content array as its text). For a model's call it is the

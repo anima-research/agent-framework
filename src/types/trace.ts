@@ -398,6 +398,8 @@ export type TraceEvent =
       tool: string;
       callId: string;
       input?: unknown;
+      /** For a code_execution script's call, the script that made it (ToolCall.script). */
+      script?: { id: string; runCallId?: string };
     })
   | (TraceEventBase & {
       type: 'tool:completed';

@@ -297,15 +297,18 @@ test("each call carries the script's origin, and the watching call's turn only w
     },
   });
   const watch = { turnId: 7, endTurn: false };
-  const running = scripts.run('alice', `await tools.echo({}); await tools.slow({});`, undefined, { origin: 'origin-1', watch });
+  const running = scripts.run('alice', `await tools.echo({}); await tools.slow({});`, undefined, { origin: 'origin-1', watch, runCallId: 'run-1' });
   for (const end = Date.now() + LONGER_THAN_ANY_START_MS; Date.now() < end && gates.length === 0;) await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(
-    contexts.map((c) => { const { watching: _, ...rest } = c as { watching?: unknown }; return rest; }),
+    contexts.map((c) => { const { watching: _, script: __, ...rest } = c as { watching?: unknown; script?: unknown }; return rest; }),
     [
       { name: 'echo', origin: 'origin-1', watch, startTurnId: 7 },
       { name: 'slow', origin: 'origin-1', watch, startTurnId: 7 },
     ],
   );
+  const named = contexts.map((c) => (c as { script?: { id: string; runCallId?: string } }).script);
+  assert.match(named[0]!.id, /^s\d+-[0-9a-z]{4}$/);
+  assert.deepEqual(named, [{ id: named[0]!.id, runCallId: 'run-1' }, { id: named[0]!.id, runCallId: 'run-1' }]);
   assert.equal((contexts[1] as { watching(): unknown }).watching(), watch);
   // Once the run has returned, no call watches: the call's turn is the one it was made under.
   gates[0]!();
