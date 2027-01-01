@@ -599,7 +599,7 @@ export class Agent {
   /**
    * The tools this agent's calls are refused at dispatch, as configured
    * (AgentConfig.denyToolsAtDispatch), whether or not each is offered now. A
-   * host that derives an agent copies it to the child, as it does
+   * host that derives an agent should copy it to the child, as it does
    * allowedTools.
    */
   get deniedAtDispatchTools(): readonly string[] {
