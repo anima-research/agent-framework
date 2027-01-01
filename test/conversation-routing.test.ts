@@ -527,7 +527,8 @@ describe('Conversation routing', () => {
     assert.ok(seeded.some((m) => JSON.stringify(m.content).includes('check both')), "the user's text stays beside the orphaned result");
     const trailing = seeded.find((m) => JSON.stringify(m.content).includes('And the config.'))!;
     assert.deepEqual(trailing.content.map((b) => b.type), ['text'], "the trailing row keeps its text, without its thinking or its unanswered call");
-    assert.deepEqual(lines, [seedLine(1, 2, 1)]);
+    // The template's own compile leaves the orphaned result out (context-manager 0.31.0), so the seed's strip finds none.
+    assert.deepEqual(lines, [seedLine(1, 2, 0)]);
     await framework.stop();
   });
 

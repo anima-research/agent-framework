@@ -714,7 +714,8 @@ export class ApiServer {
     // budget the context can't fit still throws: a dry run meets the plan
     // check that a committing compile meets, and refuses an adaptive fold
     // plan that doesn't fit, naming the plan's tokens and the budget. Windowed
-    // passthrough's newest message alone is the one window that comes back
+    // passthrough's newest message, with every message back to the call it
+    // answers where it is a tool result, is the one window that comes back
     // larger than the budget.
     const { messages } = await contextManager.compile(
       params.maxTokens

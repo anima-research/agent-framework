@@ -153,9 +153,11 @@ export interface AgentContextParams {
    *  compile is a dry run. Under the autobiographical strategy, a budget the
    *  context can't fit still fails the command, with context-manager's
    *  refusal, which names the tokens and the limit. Passthrough keeps the
-   *  newest messages that fit (none, if the newest alone is larger), and
-   *  windowed passthrough returns the newest message alone, larger than the
-   *  budget. */
+   *  newest messages that fit, and windowed passthrough returns the newest
+   *  message though it is larger than the budget. Where the newest is a tool
+   *  result, both count it with every message back to its call: if those don't
+   *  fit together, passthrough keeps no conversation message (system changes
+   *  still come back), and windowed passthrough returns them all. */
   maxTokens?: number;
 }
 
