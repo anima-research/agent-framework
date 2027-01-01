@@ -386,9 +386,61 @@ test('callToolAs runs nothing for an agent stopped meanwhile, and a changed call
     assert.equal(h.framework.getAgent('side'), later.agent);
     assert.match((await h.moduleCallAs(handled, generic)).error!, /is no longer running, so probe--denied didn't run\./);
     assert.equal(h.effects.length, 0);
-    await h.framework.runUntilIdle();
-    await run;
+    // An ephemeral agent stopped is refused at once, though its run is still unwinding.
+    const own = await h.handed('side');
+    h.framework.stopAgent('side');
+    assert.match((await h.moduleCallAs(own, { id: 'same-tick', name: 'probe--allowed', input: {} })).error!, /is no longer running/);
+    assert.equal(h.effects.length, 0);
+    await run.catch(() => {});
     later.cleanup();
+  } finally { await h.close(); }
+});
+
+test('an agent stopped by a listener of its own callToolAs trace runs nothing more', async () => {
+  const side: AgentConfig = { name: 'side', model: 'test', systemPrompt: 'Test', allowedTools: ['probe--allowed'] };
+  const h = await harness({}, undefined, false, [side]);
+  try {
+    const handled = await h.handed('side');
+    h.framework.onTrace((event) => { if (event.type === 'module:tool-call') h.framework.stopAgent('side'); });
+    assert.match((await h.moduleCallAs(handled, generic)).error!, /is no longer running, so probe--denied didn't run\./);
+    assert.equal(h.effects.length, 0);
+  } finally { await h.close(); }
+});
+
+test("a model's call still queued when its agent stops isn't taken for a later agent's of the same name", async () => {
+  const answers: ToolResult[] = [];
+  const h: Awaited<ReturnType<typeof harness>> = await harness({}, async (call) => {
+    if (call.id === 'composite') answers.push(await h.moduleCallAs(call, generic));
+    return { success: true, data: 'ran' };
+  });
+  try {
+    const first = await h.framework.createEphemeralAgent({ name: 'job', model: 'test', systemPrompt: 'Test', allowedTools: ['probe--allowed'] });
+    first.contextManager.addMessage('user', [{ type: 'text', text: 'Go.' }]);
+    // Every module sees the queued call before it is handed over: there, the agent stops and its name is taken again.
+    let second: Promise<unknown> | undefined;
+    const seen = h.module.onProcess.bind(h.module);
+    h.module.onProcess = async (event, state) => {
+      if (event.type === 'tool-call' && event.callId === 'composite') {
+        h.framework.stopAgent('job');
+        await run.catch(() => {});
+        const later = await h.framework.resumeAgent('job', { model: 'test', systemPrompt: 'Test', allowedTools: 'all' });
+        h.membrane.pushResponse(createMockResponse([{ type: 'text', text: 'Done' }]));
+        second = h.framework.runEphemeralToCompletion(later.agent, later.contextManager);
+        assert.equal(h.framework.getAgent('job'), later.agent);
+      }
+      return seen(event, state);
+    };
+    h.membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'composite', name: 'probe--allowed', input: {} }], 'tool_use'));
+    const run = h.framework.runEphemeralToCompletion(first.agent, first.contextManager);
+    run.catch(() => {});
+    for (let i = 0; i < 500 && answers.length === 0; i++) {
+      await h.framework.runUntilIdle();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.match(answers[0]!.error!, /^job, the agent .* is no longer running, so probe--denied didn't run\./);
+    assert.deepEqual(h.effects.map((c) => c.id), ['composite']);
+    await second;
+    await h.framework.runUntilIdle();
   } finally { await h.close(); }
 });
 

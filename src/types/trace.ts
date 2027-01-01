@@ -906,8 +906,9 @@ export type TraceEvent =
     })
 
   // A module's call for the agent that called it (ModuleContext.callToolAs),
-  // as it starts. The call's other traces read as the agent's, under the same
-  // callId; this one names the module.
+  // before it's checked, so one that is refused has it too. The call's other
+  // traces read as the agent's, under the same callId; this one names the
+  // module.
   | (TraceEventBase & {
       type: 'module:tool-call';
       module: string;

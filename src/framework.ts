@@ -33058,11 +33058,15 @@ export class AgentFramework {
    * (agentsOwnVerbRefusal). Unlike executeToolCall, which leaves an unknown
    * name unrestricted, it runs only while that very agent is registered. It
    * belongs to no turn, whatever turn the module's call carries.
+   * The trace goes before the check that the agent is registered, since a
+   * listener may stop it, and nothing may come between that check and
+   * executeToolCallFrom's of the agent's lists.
    */
   private async executeToolCallVia(module: string, caller: Agent | undefined, given: ToolCall): Promise<ToolResult> {
     const call: ToolCall = { ...given };
     delete call.callerTurnId;
-    if (!caller || this.agents.get(caller.name) !== caller) {
+    if (caller) this.emitTrace({ type: 'module:tool-call', module, agentName: caller.name, tool: call.name, callId: call.id });
+    if (!caller || this.agents.get(caller.name) !== caller || !this.registry.has(caller.name)) {
       const why = caller
         ? `${caller.name}, the agent module ${JSON.stringify(module)} made this call for, is no longer running`
         : `module ${JSON.stringify(module)} didn't pass callToolAs a call the framework handed it for a running agent`;
@@ -33070,7 +33074,6 @@ export class AgentFramework {
       this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error });
       return { success: false, error, isError: true };
     }
-    this.emitTrace({ type: 'module:tool-call', module, agentName: caller.name, tool: call.name, callId: call.id });
     return this.executeToolCallFrom({ ...call, callerAgentName: caller.name }, { kind: 'agent', agentName: caller.name, via: module });
   }
 
@@ -33423,7 +33426,7 @@ export class AgentFramework {
         // Module tools. The caller uses the result in process, so it gets the
         // module's own result, as the module returned it, less a refusal it
         // claims, which is the dispatcher's to say.
-        return this.moduleRegistry.handleToolCall(call);
+        return this.moduleRegistry.handleToolCall(call, { caller: this.agents.get(subject) });
     }
   }
 
@@ -35712,6 +35715,8 @@ export class AgentFramework {
     const moduleName = sepIndex >= 0 ? enrichedCall.name.substring(0, sepIndex) : 'unknown';
     const toolName = sepIndex >= 0 ? call.name.substring(sepIndex + 2) : call.name;
 
+    const caller = this.agents.get(agentName);
+    if (caller) this.queuedCallers.set(enrichedCall, caller);
     this.pushEvent({
       type: 'tool-call',
       callId: call.id,
@@ -35724,6 +35729,10 @@ export class AgentFramework {
     });
   }
 
+  /** The agent behind each call queued for a module as a tool-call event, for
+   *  callToolAs: when the event is dispatched, the agent may have stopped and
+   *  another have its name. */
+  private readonly queuedCallers = new WeakMap<ToolCall, Agent>();
 
   private dispatchToolCallEvent(event: ToolCallEvent): void {
     const { call, agentName, moduleName } = event;
@@ -35738,7 +35747,7 @@ export class AgentFramework {
     const startTime = Date.now();
 
     this.moduleRegistry
-      .storableToolCall({ ...call, callerAgentName: agentName, resultMaxChars: this.resultMaxCharsFor(agentName, call.id) })
+      .storableToolCall({ ...call, callerAgentName: agentName, resultMaxChars: this.resultMaxCharsFor(agentName, call.id) }, { caller: this.queuedCallers.get(call) })
       .then((result) => {
         const durationMs = Date.now() - startTime;
         this.emitTrace({

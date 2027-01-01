@@ -394,7 +394,7 @@ export class ModuleRegistry {
    * inner call. The result is checked and read once, in its JSON form
    * ({@link storableToolResult}).
    */
-  async storableToolCall(call: ToolCall, options: { definition?: ToolDefinition } = {}): Promise<ToolResult> {
+  async storableToolCall(call: ToolCall, options: { definition?: ToolDefinition; caller?: Agent } = {}): Promise<ToolResult> {
     return storableToolResult(call, await this.handleToolCall(call, options));
   }
 
@@ -411,9 +411,11 @@ export class ModuleRegistry {
    * `null`, which reaches the module as a call with no arguments
    * (markedInputRefusal).
    * A caller that has already resolved the tool's definition passes it as
-   * `definition`, and it's checked against that one.
+   * `definition`, and it's checked against that one. `caller` is the running
+   * agent that made the call, whose permissions the module's callToolAs then
+   * runs under; without it, callToolAs refuses the call.
    */
-  async handleToolCall(given: ToolCall, options: { definition?: ToolDefinition } = {}): Promise<ToolResult> {
+  async handleToolCall(given: ToolCall, options: { definition?: ToolDefinition; caller?: Agent } = {}): Promise<ToolResult> {
     const marked = markedInputRefusal(given);
     if (marked !== undefined) return { success: false, error: marked, isError: true };
     const call = asCalled(given);
@@ -467,8 +469,7 @@ export class ModuleRegistry {
       }
       // A refusal is the dispatcher's to say (RFC-007), so a module's result
       // can't claim one on this route either.
-      const caller = this.getAgents().find((agent) => agent.name === call.callerAgentName);
-      if (caller) this.callers.set(moduleCall, caller);
+      if (options.caller) this.callers.set(moduleCall, options.caller);
       return withoutRefusal(call, await module.handleToolCall(moduleCall));
     } catch (error) {
       return thrownResult(error);

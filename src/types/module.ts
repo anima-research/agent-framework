@@ -688,15 +688,22 @@ export interface ModuleContext {
    *
    * `handled` is the call object the framework gave this module's
    * `handleToolCall`, itself and not a copy; the framework knows which agent
-   * made it. `call` is the one to run. Nothing runs, and the result is a
-   * failure that says why, when:
-   * - `handled` is anything else, or no running agent made it (a host's call
-   *   under another name, or a module's own);
+   * made it. Pass it along from there: kept in a field, one agent's call is
+   * mixed up with another's that overlaps it. `call` is the one to run.
+   * Nothing runs, and the result is a failure that says why, when:
+   * - `handled` isn't a call object the framework gave a module, or no running
+   *   agent is behind it (a host's or a module's own call counts as the
+   *   agent's its `callerAgentName` names, if it names a running one);
    * - that agent has been stopped since, even if another now has its name;
    * - its `allowedTools` leaves the tool out, or its `denyToolsAtDispatch`
    *   names it, also when it's reached through `toolsets--act`;
    * - the tool is one no module may use for an agent: `think`, `journal`,
    *   `skip_reply`, `drafts` and `prose_locus`.
+   *
+   * A `code_execution` script started this way is the agent's, as one started
+   * through `callTool` in its name is. Its calls are held to the agent's
+   * lists, but they can use the agent's own verbs, and after a `skip_reply`
+   * the script's result ends the turn if your tool returns it as its own.
    *
    * Check each result before the next step, since an earlier step isn't
    * undone.
