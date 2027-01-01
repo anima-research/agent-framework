@@ -20,7 +20,11 @@ import { watch, type Dirent, type FSWatcher, type Stats } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
-interface KnownFile { size: number; mtimeMs: number; ctimeMs: number; ino: number }
+interface KnownFile {
+  size: number; mtimeMs: number; ctimeMs: number; ino: number;
+  /** Taken in by the first reading, and not reported since. */
+  silent?: true;
+}
 type Known = KnownFile | 'directory';
 
 interface Settling { op: 'add' | 'change'; seen: KnownFile; since: number }
@@ -36,6 +40,11 @@ const partsOf = (path: string): [dir: string, name: string] => {
   return [path.slice(0, Math.max(slash, 0)), path.slice(slash + 1)];
 };
 
+/** How long after the start directories are asked whether they were moved in during the first reading. */
+const STARTING_MS = 60_000;
+/** How long after another watch was made or closed the system's stream is surely the new one. */
+const STREAM_MADE_MS = 1000;
+
 export interface TreeWatchOptions {
   /** Whether a path relative to the root is passed over, with all beneath it. */
   ignored(relativePath: string, isDirectory: boolean): boolean;
@@ -45,6 +54,7 @@ export interface TreeWatchOptions {
 }
 
 export class TreeWatch extends EventEmitter {
+  private static readonly open = new Set<TreeWatch>();
   private watcher: FSWatcher | null = null;
   /** What each directory held when last read, by its path relative to the root. */
   private readonly dirs = new Map<string, Map<string, Known>>();
@@ -54,6 +64,7 @@ export class TreeWatch extends EventEmitter {
   private readonly settling = new Map<string, Settling>();
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
+  private readonly startedAt = Date.now();
 
   constructor(private readonly root: string, private readonly options: TreeWatchOptions) {
     super();
@@ -65,6 +76,8 @@ export class TreeWatch extends EventEmitter {
     } catch (error) {
       failed = error;
     }
+    TreeWatch.open.add(this);
+    this.streamMadeAgain();
     // Later, when the listeners are there.
     setImmediate(() => void this.start(failed));
   }
@@ -77,6 +90,19 @@ export class TreeWatch extends EventEmitter {
     this.settling.clear();
     this.watcher?.close();
     this.watcher = null;
+    TreeWatch.open.delete(this);
+    this.streamMadeAgain();
+  }
+
+  /** The process has one stream for all its watches. It is made again with each, and what happens meanwhile is lost to the others. */
+  private streamMadeAgain(): void {
+    for (const other of TreeWatch.open) {
+      if (other === this) continue;
+      setTimeout(() => {
+        other.due.add('');
+        void other.look();
+      }, STREAM_MADE_MS).unref();
+    }
   }
 
   private async start(failed: unknown): Promise<void> {
@@ -89,16 +115,10 @@ export class TreeWatch extends EventEmitter {
     await this.read('', { report: false });
     if (this.closed) return;
     this.emit('ready');
-    // The first read may have taken in what these did, so they count as changes whatever it found.
-    const during = [...this.due].filter((path) => path !== '');
     this.looking = false;
-    await this.look();
-    for (const path of during) {
-      const [dir, name] = partsOf(path);
-      const now = this.dirs.get(dir)?.get(name);
-      if (now === 'directory') for (const [file, facts] of this.filesIn(path)) this.settle(file, 'change', facts);
-      else if (now) this.settle(path, 'change', now);
-    }
+    // What changed during that reading may be in it already, and its events come before or after: compare() tells.
+    this.due.add('');
+    void this.look();
   }
 
   private *filesIn(dir: string): Generator<[path: string, facts: KnownFile]> {
@@ -171,6 +191,12 @@ export class TreeWatch extends EventEmitter {
     return true;
   }
 
+  /** Whether a directory the first reading took in was moved here since the start: that changes its ctime alone, or an event names it. */
+  private async movedIn(path: string, named: boolean): Promise<boolean> {
+    const stats = await this.statsOf(path);
+    return stats !== null && stats.ctimeMs >= this.startedAt && (named || stats.mtimeMs < this.startedAt);
+  }
+
   private async statsOf(path: string): Promise<Stats | null> {
     try {
       return await lstat(join(this.root, path));
@@ -180,27 +206,30 @@ export class TreeWatch extends EventEmitter {
     }
   }
 
-  /** Has a file reported if it isn't what it `was` before its stats were asked for. */
+  /**
+   * Has a file reported if it isn't what it `was` before its stats were asked for, or if the first reading took it
+   * in and it had changed since the start by then.
+   */
   private compare(dir: string, name: string, was: Known | undefined, now: KnownFile): void {
     // Reported meanwhile, so these may be older than that.
     if (this.dirs.get(dir)?.get(name) !== was) this.due.add(under(dir, name));
     else if (was === undefined || was === 'directory') this.settle(under(dir, name), 'add', now);
-    else if (!alike(was, now)) this.settle(under(dir, name), 'change', now);
+    else if (!alike(was, now) || was.silent && now.ctimeMs >= this.startedAt) this.settle(under(dir, name), 'change', now);
   }
 
   /**
    * Reads a directory and reports what is new, changed or gone in it. With
    * `names`, only those files and directories are looked into, besides new
-   * ones; without, all of them.
+   * ones; without, all of them. `listed` says that its parent was just read.
    */
-  private async read(dir: string, { report, names }: { report: boolean; names?: ReadonlySet<string> }): Promise<void> {
+  private async read(dir: string, { report, names, listed }: { report: boolean; names?: ReadonlySet<string>; listed?: boolean }): Promise<void> {
     let entries: Dirent[];
     try {
       entries = await readdir(join(this.root, dir), { withFileTypes: true });
     } catch (error) {
       if (!isMissing(error)) this.fail(error);
       // Gone since, which its parent shows. The event that says so can be lost.
-      else if (dir !== '') this.due.add(dir);
+      else if (dir !== '' && !listed) this.due.add(dir);
       return;
     }
     if (this.closed) return;
@@ -232,11 +261,14 @@ export class TreeWatch extends EventEmitter {
       if (entry.isDirectory()) {
         known.set(name, 'directory');
         // One moved here comes as a single event, as does one with more changes than the system kept.
-        await this.read(path, { report });
+        await this.read(path, { report, listed: true });
+        if (report && was === 'directory' && Date.now() - this.startedAt < STARTING_MS && await this.movedIn(path, wanted.has(name))) {
+          for (const [file, facts] of this.filesIn(path)) if (facts.silent) this.settle(file, 'change', facts);
+        }
       } else if (isFile(entry)) {
         const stats = await this.statsOf(path);
         if (!stats || this.closed) return;
-        if (!report) known.set(name, factsOf(stats));
+        if (!report) known.set(name, { ...factsOf(stats), silent: true });
         else this.compare(dir, name, was, factsOf(stats));
       }
     }));

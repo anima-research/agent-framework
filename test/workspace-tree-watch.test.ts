@@ -145,6 +145,53 @@ describe('TreeWatch', { skip: process.platform !== 'darwin' && 'macOS only' }, (
     });
   });
 
+  it('reports what changed during its first reading whenever the event comes, and nothing from before', async () => {
+    put('a'); put('told'); put('b/c'); put('moved/x/f'); put('moved/g'); put('still/h');
+    for (const path of ['a', 'told', 'b/c', 'moved/x/f', 'moved/g', 'still/h']) utimesSync(at(path), 1e9, 1e9);
+    await sleep(1500);
+    // The system's own events are left out, to send them late and alone.
+    const { watch } = fs; let heard = (_event: string, _name: string | null): void => {};
+    await instead(fs, 'watch', (path: string, _options: object, listener: typeof heard) => { heard = listener; return watch(path, () => {}); }, async () => {
+      const { readdir } = fs.promises;
+      await instead(fs.promises, 'readdir', async (path: string, ...rest: []) => { if (path === at('b')) writeFileSync(at('b/c'), 'other'); if (path === root) { renameSync(at('moved'), at('moved2')); renameSync(at('moved2'), at('moved')); } return readdir(path, ...rest); }, () => listen(new TreeWatch(root, options)));
+      await until('their times tell', () => seen.length >= 3);
+      for (const name of ['a', 'still']) heard('rename', name);
+      await sleep(600);
+      assert.deepEqual([...seen].sort(), ['change b/c', 'change moved/g', 'change moved/x/f']);
+      seen = [];
+      for (const name of ['a', 'moved', 'b/c']) heard('rename', name);
+      await sleep(600);
+      assert.deepEqual(seen, [], 'once');
+    });
+  });
+
+  it('misses nothing while another mount is attached and let go of', async () => {
+    const files = Array.from({ length: 200 }, (_, i) => `d/${i}`);
+    for (const path of files) put(path);
+    const first = await start();
+    const other = join(top, 'other');
+    mkdirSync(other);
+    let second: TreeWatch | undefined;
+    for (const [i, path] of files.entries()) {
+      if (i % 4 === 0) { await second?.close(); open.push(second = new TreeWatch(other, options)); }
+      put(path, 'other');
+      await sleep(25);
+    }
+    await until('all are told of', () => files.every((path) => seen.includes(`change ${path}`)));
+    await first.close();
+  });
+
+  it('asks a parent once about a directory it lists and that is not to be found', async () => {
+    put('d/gone/f'); put('a');
+    const watch = await start();
+    const { readdir } = fs.promises; let asked = 0;
+    await instead(fs.promises, 'readdir', async (path: string, ...rest: []) => { if (path === at('d/gone')) { asked++; throw Object.assign(new Error('stale'), { code: 'ENOENT' }); } return readdir(path, ...rest); }, async () => {
+      (watch as unknown as { heard(name: string): void }).heard('d/gone/new');
+      await expect(() => put('a', 'other'), ['change a']);
+    });
+    assert.ok(asked <= 3, `asked ${asked} times`);
+  });
+
   it('is not led astray by a directory renamed, or replaced by a link, in the same burst', async () => {
     put('busy/a'); put('src/leaf'); put('elsewhere/real');
     await start();
