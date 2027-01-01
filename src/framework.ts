@@ -41395,14 +41395,16 @@ export class AgentFramework {
       channelId?: string;
       error?: { code: unknown; message: unknown };
     }) => {
-      // A late JSON-RPC error is recorded as the connection words a live one,
-      // `[code] message`: redacted as the server's text, as an on-time
+      // A late JSON-RPC error is recorded as `[code] message`, the message
+      // only when it's a string (`no message` when it's missing or blank,
+      // `message wasn't text` for a value that isn't text, so the record never
+      // claims the server said nothing when it said something): redacted as the server's text, as an on-time
       // answer's record is, and then bounded with its control characters
       // replaced, since the server wrote it. Redacting first keeps a
       // credential the cut or a replaced character would split whole for the
       // redactor.
       const error = info.error === undefined ? {} : {
-        error: boundedForLog(recorded(`[${describeCause(info.error.code)}] ${describeCause(info.error.message)}`), 500),
+        error: boundedForLog(recorded(`[${describeCause(info.error.code)}] ${typeof info.error.message === 'string' ? (info.error.message.trim() ? info.error.message : 'no message') : info.error.message === undefined || info.error.message === null ? 'no message' : "message wasn't text"}`), 500),
       };
       // A push/render answered after its timeout, when the batch's fallback
       // was already materialized: RFC-006's audit records the discarded

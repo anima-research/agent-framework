@@ -192,7 +192,10 @@ test("a failed handshake's transport logs an error it reports while it closes, r
 
   await assert.rejects(
     McplServerConnection.connect({ id: 'malformed', url: `ws://127.0.0.1:${port}` }, { version: '0.5' }),
-    /^Error: MCPL server "malformed" initialize error: refused by the test server$/,
+    {
+      name: 'McplRequestError',
+      message: 'MCPL server "malformed" initialize error: refused by the test server',
+    },
   );
   // The malformed frame arrives with the refusal, or while the failed
   // handshake's close() runs.

@@ -389,6 +389,103 @@ process.stdin.on('data', (chunk) => {
   );
 });
 
+// #750: only a string is the server's words, as for an error answer to a
+// request after the handshake; any other message reads as none, with the code.
+for (const [shape, error, expected] of [
+  ['a string message', { code: -32603, message: 'over the quota limit' }, 'over the quota limit'],
+  ['no message', { code: -32603 }, 'the server answered without saying what went wrong (code -32603)'],
+  ['an object message', { code: -32603, message: { reason: 'quota', detail: 'over the limit' } }, "the server's error message wasn't text, so it is in the log (code -32603)"],
+  ['a blank message', { code: -32000, message: '  ' }, 'the server answered without saying what went wrong (code -32000)'],
+  ['no message and no numeric code', { code: 'quota' }, 'the server answered without saying what went wrong'],
+] as const) {
+  test(`an initialize error with ${shape} reads as the server's words or says it gave none`, { timeout: 30_000 }, async () => {
+    const server = String.raw`
+let input = '';
+process.stdin.on('data', (chunk) => {
+  input += chunk;
+  let end;
+  while ((end = input.indexOf('\n')) >= 0) {
+    const request = JSON.parse(input.slice(0, end));
+    input = input.slice(end + 1);
+    if (request.method === 'initialize') {
+      process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:request.id, error:${JSON.stringify(error)}}) + '\n');
+    }
+  }
+});
+`;
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => { lines.push(args.join(' ')); };
+    try {
+      await assert.rejects(
+        McplServerConnection.connect({ id: 'init-error', command: process.execPath, args: ['-e', server] }, { version: '0.5' }),
+        { message: `MCPL server "init-error" initialize error: ${expected}` },
+      );
+    } finally {
+      console.error = original;
+    }
+    // R1-1: whatever the message is, the operator's log keeps it.
+    const logged = lines.find((l) => l.includes('answered initialize with error'));
+    assert.ok(logged, lines.join('\n'));
+    if (shape === 'an object message') assert.match(logged, /quota.*over\\u0020the\\u0020limit/);
+  });
+}
+
+test('an initialize error with a blank message and its detail in data keeps the data on the error', { timeout: 30_000 }, async () => {
+  const server = String.raw`
+let input = '';
+process.stdin.on('data', (chunk) => {
+  input += chunk;
+  let end;
+  while ((end = input.indexOf('\n')) >= 0) {
+    const request = JSON.parse(input.slice(0, end));
+    input = input.slice(end + 1);
+    if (request.method === 'initialize') {
+      process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:request.id, error:{code:-32603, message:'', data:{detail:'quota exceeded'}}}) + '\n');
+    }
+  }
+});
+`;
+  const original = console.error;
+  console.error = () => {};
+  try {
+    await assert.rejects(
+      McplServerConnection.connect({ id: 'init-data', command: process.execPath, args: ['-e', server] }, { version: '0.5' }),
+      (error: unknown) => (error as { data?: { detail?: string } }).data?.detail === 'quota exceeded',
+    );
+  } finally {
+    console.error = original;
+  }
+});
+
+// R1-2: a version refusal with no message doesn't read `(undefined)`.
+for (const [shape, error, expected] of [
+  ['no message', { code: -32022 }, '(the server gave no reason)'],
+  ['an object message', { code: -32022, message: { a: 1 } }, '(the server gave no reason)'],
+  ['a string message', { code: -32022, message: 'too old' }, '(too old)'],
+] as const) {
+  test(`a -32022 refusal with ${shape} reads as its reason or says there's none`, { timeout: 30_000 }, async () => {
+    const server = String.raw`
+let input = '';
+process.stdin.on('data', (chunk) => {
+  input += chunk;
+  let end;
+  while ((end = input.indexOf('\n')) >= 0) {
+    const request = JSON.parse(input.slice(0, end));
+    input = input.slice(end + 1);
+    if (request.method === 'initialize') {
+      process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:request.id, error:${JSON.stringify(error)}}) + '\n');
+    }
+  }
+});
+`;
+    await assert.rejects(
+      McplServerConnection.connect({ id: 'ver-refusal', command: process.execPath, args: ['-e', server] }, { version: '0.5' }),
+      (e: Error) => e.message.includes(expected) && !e.message.includes('undefined') && !e.message.includes('[object Object]'),
+    );
+  });
+}
+
 for (const value of [null, 42, 'hi', true, []]) {
   test('non-object inbound ' + JSON.stringify(value) + ' leaves the next notification deliverable', () => {
     const { connection, transport } = wireHarness();

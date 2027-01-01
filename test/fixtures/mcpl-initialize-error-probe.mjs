@@ -26,5 +26,5 @@ const outcome = await Promise.race([
 ]);
 clearTimeout(timer);
 assert.ok(outcome instanceof Error, String(outcome));
-assert.equal(outcome.message, 'MCPL server "probe" initialize error: [object Object]');
+assert.equal(outcome.message, 'MCPL server "probe" initialize error: the server\'s error message wasn\'t text, so it is in the log (code -32603)');
 console.log('refused');

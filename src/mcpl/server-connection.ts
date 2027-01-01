@@ -210,7 +210,7 @@ export class McplProtocolVersionError extends Error {
   }
 }
 
-function protocolVersionRejection(config: McplServerConfig, error: { code: number; message: string; data?: unknown }): McplProtocolVersionError {
+function protocolVersionRejection(config: McplServerConfig, error: { code: number; message?: unknown; data?: unknown }): McplProtocolVersionError {
   const id = config.id;
   // The server's words and data, redacted before they're bounded or kept:
   // the error goes to the host. One build for all of them, so a
@@ -225,10 +225,10 @@ function protocolVersionRejection(config: McplServerConfig, error: { code: numbe
     : '';
   return new McplProtocolVersionError(
     `MCPL server "${id}" does not support MCP ${MCP_PROTOCOL_VERSION}` +
-      // The server's message can be any JSON value, so it's read without
-      // throwing (describeCause), and redacted, then bounded, as the
-      // initialize error is.
-      (supported ? ` (it supports: ${boundedForLog(supported.join(', ')) || 'none listed'}).` : ` (${boundedForLog(redact(describeCause(error.message)))}).`) +
+      // The server's message can be any JSON value, and only a string is
+      // words: it's redacted, then trimmed and bounded, as the initialize
+      // error is. Any other value, or a blank one, reads as no reason.
+      (supported ? ` (it supports: ${boundedForLog(supported.join(', ')) || 'none listed'}).` : ` (${(typeof error.message === 'string' ? boundedForLog(redact(error.message).trim()) : '') || 'the server gave no reason'}).`) +
       modernHint,
     'rejected',
     null,
@@ -1474,18 +1474,46 @@ export class McplServerConnection extends EventEmitter {
           }
           cleanup();
           if (msg.error) {
-            // describeCause rather than the template's own conversion: the
-            // server's `message` can be any JSON value, and one that has no
-            // primitive form, such as {"toString":1}, would throw out of this
-            // listener after cleanup() has cleared the timeout: an uncaught
-            // exception, which ends a host that doesn't catch them, and a
-            // handshake left to wait forever. It's the server's text in an
-            // error the host gets, so it's redacted, then bounded as
-            // errors.ts says: a cut or a replaced character first would
-            // leave part of a credential the redactor can't match.
-            reject(msg.error.code === UNSUPPORTED_PROTOCOL_VERSION_CODE
-              ? protocolVersionRejection(config, msg.error)
-              : new Error(`MCPL server "${config.id}" initialize error: ${boundedForLog(redactServerText(describeCause(msg.error.message), config))}`));
+            // Only a string is words, as for an error answer to a request
+            // after the handshake: a message of any other JSON value, or a
+            // blank one, reads as none, with the code when it's a number
+            // (#750). So no template converts the server's `message`: one
+            // that has no primitive form, such as {"toString":1}, would throw
+            // out of this listener after cleanup() has cleared the timeout:
+            // an uncaught exception, which ends a host that doesn't catch
+            // them, and a handshake left to wait forever. It's the server's
+            // text in an error the host gets, so it's redacted, then trimmed
+            // and bounded as errors.ts says: a cut or a replaced character
+            // first would leave part of a credential the redactor can't match.
+            if (msg.error.code === UNSUPPORTED_PROTOCOL_VERSION_CODE) {
+              reject(protocolVersionRejection(config, msg.error));
+              return;
+            }
+            const message: unknown = msg.error.message;
+            const redact = serverTextRedactor(config).now();
+            const said = typeof message === 'string' ? boundedForLog(redact(message).trim()) : '';
+            const code: unknown = msg.error.code;
+            // A message that's present but isn't text (an object, say) isn't
+            // "nothing": it goes to the log, as for a request's error answer.
+            const notText = !said && message !== undefined && message !== null && typeof message !== 'string';
+            const saidNothing = notText
+              ? `the server's error message wasn't text, so it is in the log${typeof code === 'number' ? ` (code ${code})` : ''}`
+              : `the server answered without saying what went wrong${typeof code === 'number' ? ` (code ${code})` : ''}`;
+            // Settled before its log line, and the line guarded: cleanup()
+            // has cleared the timeout, so nothing else would settle the
+            // handshake, and a host's logger can throw (see the request path
+            // in handleResponse).
+            reject(new McplRequestError(
+              `MCPL server "${config.id}" initialize error: ${said || saidNothing}`,
+              'error-response',
+              redactedData((msg.error as { data?: unknown }).data, redact),
+            ));
+            try {
+              console.error(
+                `MCPL server "${config.id}" answered initialize with error ${loggedCode(code, redact)}: ` +
+                logValueRedacted(message, redact),
+              );
+            } catch { /* a host's logger threw: the handshake is already settled */ }
             return;
           }
           const result = msg.result as Record<string, unknown> | undefined;
