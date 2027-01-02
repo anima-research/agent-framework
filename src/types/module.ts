@@ -676,7 +676,7 @@ export interface ModuleContext {
   callTool(call: ToolCall): Promise<ToolResult>;
 
   /**
-   * Execute a tool call for the agent whose call this module is handling,
+   * Execute a tool call for the agent whose call this module was handed,
    * held to that agent's `allowedTools` and `denyToolsAtDispatch`: for a
    * module's tool that runs other tools for the agent that called it. With
    * `callTool`, such a tool would let the agent reach tools it may not call.
@@ -690,11 +690,15 @@ export interface ModuleContext {
    * `handled` is the call object the framework gave this module's
    * `handleToolCall`, itself and not a copy; the framework knows which agent
    * made it. Pass it along from there: kept in a field, one agent's call is
-   * mixed up with another's that overlaps it. `call` is the one to run.
+   * mixed up with another's that overlaps it. It works for this module alone,
+   * and until that agent or the module stops, not only until `handleToolCall`
+   * returns: a tool that answers first and works on afterwards is still held
+   * to the agent's lists. `call` is the one to run.
    * Nothing runs, and the result is a failure that says why, when:
-   * - `handled` isn't a call object the framework gave a module, or no running
-   *   agent is behind it (a host's or a module's own call counts as the
-   *   agent's its `callerAgentName` names, if it names a running one);
+   * - `handled` isn't a call object the framework gave this module (one
+   *   another module passed on included), or no running agent is behind it (a
+   *   host's or a module's own call counts as the agent's its
+   *   `callerAgentName` names, if it names a running one);
    * - that agent has been stopped since, even if another now has its name;
    * - its `allowedTools` leaves the tool out, or its `denyToolsAtDispatch`
    *   names it, also when it's reached through `toolsets--act`;

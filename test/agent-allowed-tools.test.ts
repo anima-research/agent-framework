@@ -11,7 +11,7 @@ import { ToolLifecycleEmitter, type ToolLifecycleParams } from '../src/mcpl/tool
 import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
 import { scriptCall } from './helpers/script-call.js';
 
-async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolCall) => Promise<ToolResult>, deferModule = false, others: AgentConfig[] = []) {
+async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolCall) => Promise<ToolResult>, deferModule = false, others: AgentConfig[] = [], otherModules: Module[] = []) {
   const dir = mkdtempSync(join(tmpdir(), 'agent-allowed-tools-'));
   const membrane = new MockMembrane();
   const effects: ToolCall[] = [];
@@ -39,7 +39,7 @@ async function harness(config: Partial<AgentConfig>, probeHandler?: (call: ToolC
   const framework = await AgentFramework.create({
     storePath: join(dir, 'store.chronicle'), membrane: membrane.asMembrane(),
     agents: [{ name: 'assistant', model: 'test', systemPrompt: 'Test', sendSilencing: true, ...config }, ...others],
-    modules: deferModule ? [] : [module], syncIntervalMs: 0, codeExecution: { enabled: true },
+    modules: deferModule ? [] : [module, ...otherModules], syncIntervalMs: 0, codeExecution: { enabled: true },
     conversations: { templateAgent: 'assistant', bind: { channel: 'mention' } },
   });
   const traces: Array<Record<string, unknown>> = [];
@@ -383,6 +383,67 @@ test("a call that names no caller gives a module no caller, though an agent goes
       assert.equal((await h.moduleCallAs(h.effects.pop()!, generic)).success, true, who);
       assert.equal(h.effects.pop()!.callerAgentName, '__ephemeral__', who);
     }
+  } finally { await h.close(); }
+});
+
+test("callToolAs takes a handled call only from the module that was given it, and that module's step into another gives that one its own", async () => {
+  let otherContext!: ModuleContext;
+  const given: ToolCall[] = [];
+  const other: Module = {
+    name: 'other',
+    async start(ctx) { otherContext = ctx; },
+    async stop() {},
+    getTools: () => [{ name: 'step', description: 'Inert', inputSchema: { type: 'object', properties: {} } }],
+    async handleToolCall(call) { given.push(call); return { success: true, data: 'stepped' }; },
+    async onProcess() { return {}; },
+  };
+  const h = await harness({ denyToolsAtDispatch: ['probe--denied'] }, undefined, false, [], [other]);
+  try {
+    const handled = await h.handed('assistant');
+    const allowed: ToolCall = { id: 'borrowed', name: 'probe--allowed', input: {} };
+    const borrowed = await otherContext.callToolAs!(handled, allowed);
+    assert.equal(borrowed.isError, true);
+    assert.equal(borrowed.error, `module "other" didn't pass callToolAs a call the framework handed it for a running agent, so probe--allowed didn't run.`);
+    assert.equal(h.effects.length, 0);
+    assert.deepEqual(h.traces.filter((e) => e.callId === 'borrowed').map((e) => e.type), ['tool:failed'], 'no trace lays the call to the agent');
+
+    assert.equal((await h.moduleCallAs(handled, { id: 'step', name: 'other--step', input: {} })).success, true);
+    assert.match((await otherContext.callToolAs!(given[0]!, generic)).error!, /probe--denied is not available to assistant/);
+    assert.equal((await otherContext.callToolAs!(given[0]!, allowed)).success, true);
+    assert.deepEqual(h.effects.map((c) => [c.id, c.callerAgentName]), [['borrowed', 'assistant']]);
+    assert.match((await h.moduleCallAs(given[0]!, allowed)).error!, /^module "probe" didn't pass/);
+
+    // Nor does a module added later under the same name take its place.
+    await h.framework.removeModule('other');
+    await h.framework.addModule({ ...other });
+    assert.match((await otherContext.callToolAs!(given[0]!, allowed)).error!, /^module "other" didn't pass/);
+    assert.equal(h.effects.length, 1);
+  } finally { await h.close(); }
+});
+
+test("a module that answers first and works on afterwards is still held to its caller's lists, until the agent stops", async () => {
+  const side: AgentConfig = { name: 'side', model: 'test', systemPrompt: 'Test', denyToolsAtDispatch: ['probe--denied'] };
+  let answered!: () => void;
+  const afterAnswer = new Promise<void>((resolve) => { answered = resolve; });
+  let work: Promise<ToolResult[]> | undefined;
+  const h: Awaited<ReturnType<typeof harness>> = await harness({}, async (call) => {
+    if (call.id === 'composite') {
+      work = afterAnswer.then(async () => [
+        await h.moduleCallAs(call, generic),
+        await h.moduleCallAs(call, { id: 'later', name: 'probe--allowed_util', input: {} }),
+      ]);
+    }
+    return { success: true, data: 'started' };
+  }, false, [side]);
+  try {
+    assert.equal((await h.framework.executeToolCall({ id: 'composite', name: 'probe--allowed', input: {}, callerAgentName: 'side' })).data, 'started');
+    answered();
+    const [denied, later] = await work!;
+    assert.match(denied!.error!, /probe--denied is not available to side/);
+    assert.equal(later!.success, true, later!.error);
+    assert.deepEqual(h.effects.map((c) => [c.id, c.callerAgentName]), [['composite', 'side'], ['later', 'side']]);
+    h.framework.stopAgent('side');
+    assert.match((await h.moduleCallAs(h.effects[0]!, generic)).error!, /is no longer running/);
   } finally { await h.close(); }
 });
 

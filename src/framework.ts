@@ -33053,7 +33053,7 @@ export class AgentFramework {
 
   /**
    * ModuleContext.callToolAs: a module's call for `caller`, the agent behind
-   * the call the module is handling. It's held to what both may do: the
+   * the call the module was handed. It's held to what both may do: the
    * agent's lists, and the verbs no module may use for an agent
    * (agentsOwnVerbRefusal). Unlike executeToolCall, which leaves an unknown
    * name unrestricted, it runs only while that very agent is registered. It
