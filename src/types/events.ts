@@ -68,11 +68,12 @@ export interface ApiInferenceRequestEvent {
  * strings. The gate reads them together as the event's tags (MCPL RFC-001)
  * and adds the implied ones (`chat:mention`, `chat:reply` and `chat:dm` add
  * `chat:addressed`). Wake rules match on them (`tagsAny`, `tagsAll`,
- * `tagsNone`), `gate.js` sees them, no suppress rule hides an event tagged
- * `chat:addressed`, and in a debounced batch `chat:system` makes the event a
- * notice. So set them yourself: a module that passes on someone else's `tags`
- * unchanged, from a webhook's payload for example, lets the sender decide how
- * the operator's rules treat the event.
+ * `tagsNone`), `gate.js` sees them, and no suppress rule hides an event tagged
+ * `chat:addressed`. In a debounced batch, `chat:addressed` marks the event as
+ * addressed to the agent and `chat:system` as a notice. So set them yourself:
+ * a module that passes on someone else's `tags` unchanged, from a webhook's
+ * payload for example, lets the sender decide how the operator's rules treat
+ * the event.
  */
 export interface CustomEvent {
   type: `${string}:${string}`;

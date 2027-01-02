@@ -1,15 +1,16 @@
 - **Hosts and module authors whose own events carry `tags` or `metadata.tags`,
   and whoever writes the gate rules there:** the gate now reads those tags
   (#415). This covers an `external-message`, an `api:message` and a module's
-  own event. Until now, a rule that named tags in `tagsAny` or `tagsAll` never
-  matched such an event, `tagsNone` always let it through, and a debounced one
-  never counted as addressed. The gate, `gate.js` included, now gets the tags
-  in the event's `metadata.tags` and in its own `tags` field as the event's
-  `tags`, with the implied ones added as for an MCPL event (`chat:mention`
-  adds `chat:addressed`).
+  own event. Until now, a wake rule that named tags in `tagsAny` or `tagsAll`
+  never matched such an event, `tagsNone` always let it through, and a
+  debounced one never counted as addressed. The gate, `gate.js` included, now
+  gets the tags in the event's `metadata.tags` and in its own `tags` field as
+  the event's `tags`, with the implied ones added as for an MCPL event
+  (`chat:mention` adds `chat:addressed`).
   - **Who needs to act:** a host that pushes such events or runs a module that
-    does, if it has a rule that names tags, a suppress rule, or a `gate.js`
-    that reads `tags`; and a module author whose events carry either key.
+    does, if it has a rule that names tags, a suppress rule, a `debounce` or
+    `judge` rule that takes these events, or a `gate.js` that reads `tags`;
+    and a module author whose events carry either key.
   - **Migration, rules:** check each of those rules, since it may start to
     match these events, or stop. To limit a rule to MCPL channel messages and
     pushes (heartbeats count as pushes), give it the scope
@@ -26,6 +27,8 @@
     `judge` rule, a configured judge is first sent an excerpt of the event (up
     to 200 characters of its text) and may decide to wake nobody; without one,
     the rule acts as a debounce.
+  - **A `judge` rule that already took these events** now tells its judge when
+    one is addressed to the agent, which may change the verdict.
   - **Suppress rules**, which read only a module event's `tags` field until
     now, read its `metadata.tags` too: one that names tags can now hide such
     an event, and an event whose `metadata.tags` say it's addressed is no
@@ -37,7 +40,8 @@
     their own events: an addressed event of theirs with no channel now gives
     way to any addressed event that is from MCPL or has a channel, even an
     older one, where the newest won before. So a batch may now have a reply
-    route where it had none.
+    route where it had none. In a batch with no other addressed event, it no
+    longer empties the wake's `batchChannels`.
   - **Unchanged:** events without tags, which reach the gate as before, with
     no `tags` key; how rules match MCPL events; and
     agent-framework's other events of its own, its built-in modules' and
