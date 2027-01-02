@@ -23,10 +23,14 @@
     agents than the event asked for.** Its batch, once delivered, wakes every
     resident and conversation fork, and may quote the event, whatever agents
     the event's wake was for and whatever their `triggerSources`, as a batch
-    of these events already did under a rule that names no tags (#243). For a
-    `judge` rule, a configured judge is first sent an excerpt of the event (up
-    to 200 characters of its text) and may decide to wake nobody; without one,
-    the rule acts as a debounce.
+    of these events already did under a rule that names no tags (#243).
+  - **A `judge` rule that now takes such an event asks its judge, a model, even
+    if nobody is woken in the end.** The judge is sent a preview of an agent's
+    system prompt and recent conversation, which may hold the event's whole
+    text, and a list of the batch's events with up to 200 characters of each.
+    The framework has a judge unless `gate.judge.enabled` is `false`; without
+    one, the rule acts as a debounce. So check that this model may see these
+    events, and what the calls cost.
   - **A `judge` rule that already took these events** now tells its judge when
     one is addressed to the agent, which may change the verdict.
   - **Suppress rules**, which read only a module event's `tags` field until
