@@ -1076,6 +1076,38 @@ describe('asShouldTriggerCallback', () => {
     assert.strictEqual(cb('hello', { eventType: 'mcpl:push-event', serverId: 'zulip' }), true);
     assert.strictEqual(cb('hello', { eventType: 'mcpl:push-event', serverId: 'discord' }), false);
   });
+
+  it("an addressed event whose eventType isn't text, and with no channel, leaves the batch's wake its route", (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const path = writeConfig('callback-odd-type.json', {
+      policies: [{ name: 'chat', match: {}, behavior: { debounce: 100 } }],
+      default: 'skip',
+    });
+    const { gate, inferenceRequests } = makeGate(path);
+    const cb = gate.asShouldTriggerCallback();
+    cb('for you', { eventType: 'mcpl:channel-incoming', serverId: 'discord', channelId: 'discord:g:room', authorId: '5', tags: ['chat:addressed'] });
+    cb('odd', { eventType: 7, serverId: 'odd', authorId: '6', tags: ['chat:addressed'] });
+    t.mock.timers.tick(150);
+    assert.strictEqual(inferenceRequests.length, 1);
+    assert.strictEqual(inferenceRequests[0].routeChannelId, 'discord:g:room');
+  });
+
+  it("a host's own addressed event with a channel wins over a newer addressed one with none", (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const path = writeConfig('callback-own-channel.json', {
+      policies: [{ name: 'chat', match: {}, behavior: { debounce: 100 } }],
+      default: 'skip',
+    });
+    const { gate, inferenceRequests } = makeGate(path);
+    const cb = gate.asShouldTriggerCallback();
+    cb('in a channel', { eventType: 'irc:message', serverId: 'irc', channelId: 'irc:room', authorId: '5', tags: ['chat:addressed'] });
+    t.mock.timers.tick(10);
+    cb('from nowhere', { eventType: 'irc:message', serverId: 'irc', authorId: '6', tags: ['chat:addressed'] });
+    t.mock.timers.tick(150);
+    assert.strictEqual(inferenceRequests.length, 1);
+    assert.strictEqual(inferenceRequests[0].channelId, 'irc:room');
+    assert.strictEqual(inferenceRequests[0].counterparty, 'irc:user:5');
+  });
 });
 
 // ---------------------------------------------------------------------------

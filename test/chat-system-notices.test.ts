@@ -46,6 +46,12 @@ describe('chat:system tag rules', () => {
     assert.deepEqual(expandCoreTags(['chat:ambient', 'chat:system', 'chat:mention']), ['chat:system', 'chat:mention', 'chat:addressed'],
       'addressed still drops ambient, and only ambient');
   });
+
+  it('a tag named as a property every object has implies nothing, and is kept', () => {
+    for (const tag of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+      assert.deepEqual(expandCoreTags([tag, 'chat:mention']), [tag, 'chat:mention', 'chat:addressed']);
+    }
+  });
 });
 
 function internals(framework: AgentFramework) {

@@ -3497,12 +3497,19 @@ function isOrganizationAccelerationRateLimit(error: Error): error is MembraneErr
  * (modules can define CustomEvents), so we read by name rather than match the
  * discriminant. Centralizing this lets new gate-visible fields be added in one
  * place instead of retyping the narrowing at every call site.
+ *
+ * An event names its tags in `metadata.tags`, as an `external-message` or
+ * `api:message` does, or in a `tags` field of its own, as a module's event
+ * may. The gate is given both, expanded as an MCPL event's are. An event
+ * with no tag in either has no `tags` key, which `gate.js` could tell from
+ * one that is undefined.
  */
 function extractGateFields(event: ProcessEvent): {
   content: string;
   metadata: Record<string, unknown>;
   mount?: string;
   paths?: string[];
+  tags?: string[];
 } {
   const rec = event as unknown as Record<string, unknown>;
   const rawContent = rec.content;
@@ -3526,7 +3533,9 @@ function extractGateFields(event: ProcessEvent): {
   const paths = Array.isArray(rec.paths)
     ? rec.paths.filter((p): p is string => typeof p === 'string')
     : undefined;
-  return { content, metadata, mount, paths };
+  const tags = expandCoreTags([rec.tags, metadata.tags].flatMap((list: unknown): unknown[] => (Array.isArray(list) ? list : []))
+    .filter((t): t is string => typeof t === 'string'));
+  return { content, metadata, mount, paths, ...(tags.length > 0 ? { tags } : {}) };
 }
 
 /**
@@ -20987,13 +20996,8 @@ export class AgentFramework {
     if (decided !== undefined) suppressedRule = decided;
     else if (suppressible) {
       if (!event.type.startsWith('mcpl:')) {
-        // The event's tags too, which the addressed exemption reads. (The wake
-        // gate below isn't given them: its rules have never matched a module
-        // event's tags, and that isn't changed here.)
-        const eventTags = (event as { tags?: unknown }).tags;
         suppressedRule = this.suppressionFor({
           ...extractGateFields(event), eventType: event.type, serverId: source, channelId: namesChannel ? String(eventChannel) : '',
-          ...(Array.isArray(eventTags) ? { tags: expandCoreTags(eventTags.filter((t): t is string => typeof t === 'string')) } : {}),
         });
         this.eventSuppression.set(event, suppressedRule);
       }

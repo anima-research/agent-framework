@@ -836,10 +836,12 @@ are registered for every agent, MCPL or none, unless a module holds the name.
   - **Covered:** MCPL channel messages and push events (admission; a deferred
     coalesced push is decided once, at its wake, and a suppressed batch is
     stored at once; a batch's row follows its latest occurrence, as its wake
-    does, unless the batch holds an addressed occurrence, when it's shown), a module's events (every message its responses add, and
-    every wake they ask for, the event decided once whichever module answers
-    first), and a server's `[toolsets]` notices, gated as its
-    `mcpl:tool-changes` events.
+    does, unless the batch holds an addressed occurrence, when it's shown), a module's events, except any whose type
+    starts with `mcpl:` (every message its responses add, and every wake they ask for, the event decided once, by the first response that
+    adds messages or asks to wake every agent, so a wake only for agents it
+    names, asked before that, is let by; its tags are those in its `tags`
+    field and its `metadata.tags`),
+    and a server's `[toolsets]` notices, gated as its `mcpl:tool-changes` events.
     Not covered: deliveries into a conversation fork's own store, which has no
     view filter.
   - **Tools.** `wake_add_rule { …, suppress: {…} }` adds a suppress rule (saved
