@@ -710,9 +710,13 @@ export interface ModuleContext {
    * Check each result before the next step, since an earlier step isn't
    * undone.
    *
-   * The tool sees the call as the agent's: a `channel_close` is recorded as
-   * the agent's own. A `module:tool-call` trace names the module. But the
-   * call is never one of the turn's own, and a `callerTurnId` on it is
+   * The tool sees the call as the agent's, and a `module:tool-call` trace
+   * names the module. But a `channel_close` is recorded as the module's, as
+   * through `callTool`: the agent isn't told that it closed the channel
+   * itself, or to undo it with `channel_open`, so your module should offer
+   * the way back. A `source` on it is ignored.
+   *
+   * The call is never one of the turn's own, and a `callerTurnId` on it is
    * dropped: a `channel_open` doesn't move where the agent's plain speech
    * goes, and a `channel_publish` takes no default from the turn. It may still
    * fall back to another channel, such as a fork's home or the latest inbound

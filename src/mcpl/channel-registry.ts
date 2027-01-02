@@ -1229,7 +1229,8 @@ type ToolCloseInput = {
    *  so a model-origin call carrying this field is still recorded as
    *  'agent-tool' (the resident may close their own channel; they may
    *  not attribute the act to housekeeping). A module-origin call
-   *  without it is the module's own close, MODULE_CLOSE_SOURCE. */
+   *  without it is the module's own close, MODULE_CLOSE_SOURCE, and so is
+   *  one the module made for an agent (callToolAs), whatever it says here. */
   source?: string;
   /** A machine close aimed at an explicitly-opened channel is refused
    *  unless the caller certifies an explicit idle lease (a configured
@@ -1259,7 +1260,8 @@ export type ChannelToolOrigin =
     kind: 'agent';
     agentName: string;
     /** The module that made the call for the agent (ModuleContext.callToolAs).
-     *  The framework refuses such a call the agent's own verbs. */
+     *  The framework refuses such a call the agent's own verbs, and a
+     *  channel_close made so is the module's (MODULE_CLOSE_SOURCE). */
     via?: string;
     /** For a call made inside one of the agent's turns, that turn's own
      *  channels, every channel that has been its trigger or its locus: a
@@ -1282,11 +1284,11 @@ export type ChannelToolOrigin =
 export const MACHINE_CLOSE_SOURCES = new Set(['subscription-gc', 'housekeeping']);
 
 /** A close a module made through its own tool call (ctx.callTool) without a
- *  machine source, such as connectome-host's mentions mode: a decision the
- *  module owns, with its own way back. Speech leaves it closed, as it does a
- *  channel the agent closed (speechOpens), but the agent isn't told how to
- *  open it, since channel_open alone would undo only part of what the
- *  module did. */
+ *  machine source, or for the agent that called it (ctx.callToolAs), such as
+ *  connectome-host's mentions mode: a decision the module owns, with its own
+ *  way back. Speech leaves it closed, as it does a channel the agent closed
+ *  (speechOpens), but the agent isn't told how to open it, since channel_open
+ *  alone would undo only part of what the module did. */
 export const MODULE_CLOSE_SOURCE = 'module-tool';
 
 /** Whether a closed record is a close the agent or a module decided
@@ -5531,11 +5533,13 @@ export class ChannelRegistry {
     // Provenance comes from trusted dispatch, not from self-description:
     // only module-origin calls may record a machine source, and only from
     // the closed vocabulary; without one, a module's close is its own
-    // (MODULE_CLOSE_SOURCE). Agent-origin (or origin-less — the safe
-    // default for any legacy caller) records 'agent-tool' and has its
-    // machine fields ignored entirely.
+    // (MODULE_CLOSE_SOURCE), as is one it made for an agent (`via`).
+    // Any other agent-origin (or origin-less — the safe default for any
+    // legacy caller) records 'agent-tool'. Only module origin has its
+    // machine fields read.
     const isModuleOrigin = origin?.kind === 'module';
-    let closeSource = isModuleOrigin ? MODULE_CLOSE_SOURCE : 'agent-tool';
+    const byModule = isModuleOrigin || (origin?.kind === 'agent' && origin.via !== undefined);
+    let closeSource = byModule ? MODULE_CLOSE_SOURCE : 'agent-tool';
     if (isModuleOrigin && input.source !== undefined) {
       if (!MACHINE_CLOSE_SOURCES.has(input.source)) {
         return {
