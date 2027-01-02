@@ -175,6 +175,17 @@ describe('the gate reads the tags of events that are not from an MCPL server (#4
     } finally { await f.close(); }
   });
 
+  it('an MCPL channel message with such a tag is handled, and matched by it', async () => {
+    const f = await host([{ name: 'odd', match: { tagsAll: ['chat:addressed', 'constructor'] }, behavior: 'always' }]);
+    try {
+      await registerOpen(f, 'room');
+      await incoming(f, 'room', 'r1', 'an odd mention', ['constructor', 'chat:mention']);
+      await f.turn();
+      assert.ok(find(f, 'an odd mention'), 'the message was stored');
+      assert.equal(f.membrane.calls.length, 1);
+    } finally { await f.close(); }
+  });
+
   it('a suppress rule reads a module event\'s metadata.tags: it hides one by its tag, and never an addressed one', async () => {
     const f = await host([{
       name: 'hide-notes', match: { scope: ['notes:new'], tagsAny: ['chat:*'] }, behavior: 'defer', suppress: { description: 'notes' },
