@@ -41,6 +41,11 @@ export interface ApiMessageEvent {
   type: 'api:message';
   participant: string;
   content: string;
+  /**
+   * Metadata for the message. A `tags` list here steers the event gate, as
+   * ExternalMessageEvent.metadata says, so don't pass someone else's `tags`
+   * on unchanged.
+   */
   metadata?: Record<string, unknown>;
   triggerInference?: boolean;
   targetAgents?: string[];
@@ -58,6 +63,16 @@ export interface ApiInferenceRequestEvent {
 /**
  * Generic custom event for module-specific namespaced events.
  * Use this for events like 'discord:message', 'slack:reaction', etc.
+ *
+ * Two keys steer the event gate: `tags` and `metadata.tags`, each a list of
+ * strings. The gate reads them together as the event's tags (MCPL RFC-001)
+ * and adds the implied ones (`chat:mention`, `chat:reply` and `chat:dm` add
+ * `chat:addressed`). Wake rules match on them (`tagsAny`, `tagsAll`,
+ * `tagsNone`), `gate.js` sees them, no suppress rule hides an event tagged
+ * `chat:addressed`, and in a debounced batch `chat:system` makes the event a
+ * notice. So set them yourself: a module that passes on someone else's `tags`
+ * unchanged, from a webhook's payload for example, lets the sender decide how
+ * the operator's rules treat the event.
  */
 export interface CustomEvent {
   type: `${string}:${string}`;
@@ -73,7 +88,17 @@ export interface ExternalMessageEvent {
   source: string;
   /** Raw content from external system */
   content: unknown;
-  /** External system metadata */
+  /**
+   * External system metadata. A `tags` list here steers the event gate: its
+   * strings are read as the event's tags (MCPL RFC-001), with the implied ones
+   * added (`chat:mention`, `chat:reply` and `chat:dm` add `chat:addressed`).
+   * Wake rules match on them (`tagsAny`, `tagsAll`, `tagsNone`), `gate.js`
+   * sees them, and in a debounced batch `chat:addressed` marks the event as
+   * addressed to the agent and `chat:system` as a notice. So set them
+   * yourself: if you copy an external payload in here, don't pass its `tags`
+   * on unchanged, or its sender decides how the operator's rules treat the
+   * event.
+   */
   metadata: Record<string, unknown>;
   /** Whether this should trigger inference */
   triggerInference?: boolean;
@@ -168,7 +193,9 @@ export interface MessageRemovedEvent {
 }
 
 /**
- * Generic module-specific event.
+ * Generic module-specific event. The event gate doesn't read `payload`, so
+ * `tags` in it steer no rule. An event whose tags should count is a
+ * CustomEvent.
  */
 export interface ModuleEvent {
   type: 'module-event';
