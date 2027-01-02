@@ -84,8 +84,21 @@ An agent that can't use `toolsets--open` and `toolsets--act` gets no host
 toolsets: every tool it may call stays in its tool list, except module
 utilities, which are never in a tool list (it can still call one by name).
 
-Trusted module calls are exempt from agent allowlists. Genuinely unidentified
-public callers, including unknown legacy caller names, remain unrestricted.
+A module's own calls (`ctx.callTool`) are exempt from agent allowlists and
+from `denyToolsAtDispatch`: they are for work the module starts itself, such as
+a timer's. A module tool that runs other tools for the agent that called it
+should use `ctx.callToolAs(handled, call)`, where `handled` is the call object
+its `handleToolCall` was given, not a copy. That object works for this module
+alone, and until the agent or the module stops, so also for work the tool goes
+on with after it has answered. The framework refuses the tools that agent's
+`allowedTools` or `denyToolsAtDispatch` keeps from it, and every tool when no
+running agent made the handled call. Another module's `handleToolCall`, called
+directly through `ctx.getModule`, checks none of this, so go through
+`callToolAs` there too. The method is optional in the types; where it's missing,
+the tool should refuse.
+
+Genuinely unidentified public callers, including unknown legacy caller names,
+remain unrestricted.
 Framework-created ephemeral and conversation identities fail closed while
 unregistered. Hosts using `createEphemeralAgent` must register and run the
 returned agent through `runEphemeralToCompletion` for tool authority.

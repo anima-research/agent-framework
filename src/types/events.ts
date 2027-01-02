@@ -225,9 +225,10 @@ export interface ToolResult {
    * answer for a name it has no tool for or arguments that don't fit a
    * schema, is a failure whose text says nothing was done, as is an MCPL
    * request that couldn't be written. A programmatic call (`executeToolCall`,
-   * `ModuleContext.callTool`) opens no RFC-007 call, so it's never refused:
-   * the allowedTools check answers it with a failure saying the call didn't
-   * run, and the other checks it gets, such as the module registry's, answer
+   * `ModuleContext.callTool` or `callToolAs`) opens no RFC-007 call, so it's
+   * never refused: where the allowedTools and denyToolsAtDispatch checks
+   * apply, they answer it with a failure saying the call didn't run, and the
+   * other checks it gets, such as the module registry's, answer
    * as they do once a call has opened. A module's result never carries it. A script's call refused so reaches the script as an
    * Error, where any other failure is a result with `isError`.
    */
@@ -288,12 +289,12 @@ export interface ToolCall {
    * `SpeechContext.turnId`. Set by the framework dispatch layer, beside
    * `callerAgentName`: a model's call carries the turn whose stream made it, a
    * script's call the turn of the code_execution call watching the script when
-   * the call reaches the host, and a utility run its `utils` call's. A script left
-   * running, which no call watches, runs apart from any turn, so its calls
-   * carry none. Ids increase, so a later turn's is larger, and they're unique only
-   * within one run of the process. A call made with `executeToolCall` or a
+   * the call reaches the host. A script left running, which no call watches,
+   * runs apart from any turn, so its calls carry none. Ids increase, so a
+   * later turn's is larger, and they're unique only within one run of the
+   * process. A call made with `executeToolCall` or a
    * module's `callTool` skips that layer and carries whatever turn its caller
-   * put on the call, usually none.
+   * put on the call, usually none. One made with `callToolAs` carries none.
    */
   callerTurnId?: number;
   /**
@@ -328,11 +329,10 @@ export interface ToolCall {
    * tool and saying the call itself completed. Nothing is cut or saved to
    * a file. A tool that pages or budgets its answer can stay under it. The
    * framework sets it on a model's, a script's and the operator's puppet's
-   * call to a module, a utility run through `utils` included. A call
-   * made in process with ModuleContext.callTool or executeToolCall carries
-   * what its caller put on it, as the puppet's does; the framework's own
-   * read_image tool passes a model's call to the workspace without it; and a
-   * utility run through `utils` carries what its `utils` call carried.
+   * call to a module. A call made in process with ModuleContext.callTool,
+   * callToolAs or executeToolCall carries what its caller put on it, as the
+   * puppet's does, and the framework's own read_image tool passes a model's
+   * call to the workspace without it.
    * Without it, a module holds its answer to a bound of its own, if any: the
    * workspace's `edit` and `edit_many` answers hold to the house default,
    * 24,000, and a `read` holds its page to its line limit alone, with every

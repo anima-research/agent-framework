@@ -21,12 +21,17 @@ import { tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { NormalizedRequest, NormalizedResponse } from '@animalabs/membrane';
-import type { Module, ModuleContext, ToolDefinition, ToolResult } from '../src/index.js';
+import type { Module, ModuleContext, ToolCall, ToolDefinition, ToolResult } from '../src/index.js';
 import { AgentFramework } from '../src/index.js';
+import { CapabilityGrant, ALL_CAPABILITY_PATHS } from '../src/mcpl/capability-grant.js';
+import { ChannelRegistry } from '../src/mcpl/channel-registry.js';
+import type { FeatureSetManager } from '../src/mcpl/feature-set-manager.js';
+import type { McplServerRegistry } from '../src/mcpl/server-registry.js';
 
 class CtxCaptureModule implements Module {
   readonly name = 'ctx-capture';
   ctx: ModuleContext | null = null;
+  handled: ToolCall | null = null;
   async start(ctx: ModuleContext): Promise<void> {
     this.ctx = ctx;
   }
@@ -36,7 +41,8 @@ class CtxCaptureModule implements Module {
   getTools(): ToolDefinition[] {
     return [];
   }
-  async handleToolCall(): Promise<ToolResult> {
+  async handleToolCall(call: ToolCall): Promise<ToolResult> {
+    this.handled = call;
     return { success: false, error: 'no tools', isError: true };
   }
   async onProcess(): Promise<Record<string, never>> {
@@ -93,7 +99,7 @@ test('ctx.notifyOps reaches the ops channel through the real ModuleContextImpl',
   }
 });
 
-test('ctx.callTool routes channel_* to the ChannelRegistry with module origin', async () => {
+test("ctx.callTool routes channel_* to the ChannelRegistry with module origin, ctx.callToolAs with the agent's", async () => {
   const mod = new CtxCaptureModule();
   const { framework, cleanup } = await makeFramework(mod);
   try {
@@ -122,6 +128,68 @@ test('ctx.callTool routes channel_* to the ChannelRegistry with module origin', 
     assert.equal(routed[0].name, 'channel_close');
     // Trusted dispatch context, not caller-asserted input.
     assert.deepEqual(routed[0].origin, { kind: 'module' });
+
+    // For an agent, and still a module's: `via` says so, and the close is recorded as that (below).
+    await framework.executeToolCall({ id: 'handled-1', name: 'ctx-capture--any', input: {}, callerAgentName: 'assistant' });
+    await mod.ctx!.callToolAs!(mod.handled!, { id: 'as-agent-1', name: 'channel_close', input: { channelId: 'c1', serverId: 'discord' } });
+    assert.equal(routed.length, 2);
+    assert.deepEqual(routed[1].origin, { kind: 'agent', agentName: 'assistant', via: 'ctx-capture' });
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a channel_close through ctx.callToolAs is recorded as the module's, and the agent isn't told it closed the channel itself", async () => {
+  const mod = new CtxCaptureModule();
+  const { framework, cleanup } = await makeFramework(mod);
+  try {
+    const server = {
+      id: 'discord', isConnected: true, grant: new CapabilityGrant(new Set(ALL_CAPABILITY_PATHS), []),
+      sendChannelsOpen: async () => ({}), sendChannelsClose: async () => ({}),
+    };
+    const servers = { getServer: (id: string) => (id === 'discord' ? server : undefined), getAllServers: () => [server] };
+    const registry = new ChannelRegistry(servers as unknown as McplServerRegistry, {} as FeatureSetManager, () => {}, () => {});
+    const internals = framework as unknown as {
+      channelRegistry: ChannelRegistry;
+      closedChannelNoteFor(who: string, channel: { serverId: string; channelId: string }): string | undefined;
+    };
+    internals.channelRegistry = registry;
+    const ids = ['by-module', 'for-agent', 'claims-a-source', 'by-agent'];
+    await registry.handleChanged('discord', {
+      added: ids.map((id) => ({ id, type: 'discord', label: `#${id}`, direction: 'bidirectional' })),
+    } as never);
+    await framework.executeToolCall({ id: 'handled-1', name: 'ctx-capture--any', input: {}, callerAgentName: 'assistant' });
+    const close = (channelId: string, more: Record<string, unknown> = {}): ToolCall => (
+      { id: `close-${channelId}`, name: 'channel_close', input: { channelId, serverId: 'discord', ...more } }
+    );
+    const records = registry as unknown as {
+      desiredStates: Map<string, { state: string; source: string }>;
+      lifecycleKey(serverId: string, channelId: string): string;
+    };
+    const closes: Record<string, () => Promise<ToolResult>> = {
+      'by-module': () => mod.ctx!.callTool(close('by-module')),
+      'for-agent': () => mod.ctx!.callToolAs!(mod.handled!, close('for-agent')),
+      // Only a module's own call may name a machine source.
+      'claims-a-source': () => mod.ctx!.callToolAs!(mod.handled!, close('claims-a-source', { source: 'subscription-gc' })),
+      'by-agent': () => framework.executeToolCall({ ...close('by-agent'), callerAgentName: 'assistant' }),
+    };
+    for (const id of ids) {
+      const ref = { serverId: 'discord', channelId: id };
+      assert.equal((await framework.executeToolCall({ id: `open-${id}`, name: 'channel_open', input: ref, callerAgentName: 'assistant' })).success, true, id);
+      const closed = await closes[id]!();
+      assert.equal(closed.success, true, closed.error);
+      assert.equal(registry.isChannelOpen(ref), false, id);
+      assert.equal(registry.speechOpens(ref), false, `${id}: the agent's words leave it closed`);
+      const { state, source } = records.desiredStates.get(records.lifecycleKey('discord', id))!;
+      const note = internals.closedChannelNoteFor('assistant', ref);
+      if (id === 'by-agent') {
+        assert.deepEqual([state, source], ['closed', 'agent-tool']);
+        assert.match(note!, /stays closed: you closed it.* channel_open with channelId "by-agent"/);
+      } else {
+        assert.deepEqual([state, source], ['closed', 'module-tool'], id);
+        assert.equal(note, undefined, id);
+      }
+    }
   } finally {
     await cleanup();
   }

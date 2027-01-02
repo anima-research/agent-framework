@@ -288,11 +288,11 @@ export interface AgentSettingsExtension {
  * - `setState`, `registerLogState`, `appendToLog`, `editLogItem`,
  *   `editMessage`, `removeMessage`, `notifyOps`, `registerSpeechHandler` and
  *   `unregisterSpeechHandler` do nothing; `addMessage` returns `''` and adds
- *   nothing; `callTool` resolves with an error result and runs nothing;
- *   `getModule` returns `null`; and `onTrace` subscribes nothing, while the
- *   subscriptions made through the context end. None of these throws, and
- *   the first such call of each method logs one line naming the module and
- *   the method;
+ *   nothing; `callTool` and `callToolAs` resolve with an error result and run
+ *   nothing; `getModule` returns `null`; and `onTrace` subscribes nothing,
+ *   while the subscriptions made through the context end. None of these
+ *   throws, and the first such call of each method logs one line naming the
+ *   module and the method;
  * - `findMessageByExternalId` answers without updating its mapping, and logs
  *   nothing.
  *
@@ -393,7 +393,10 @@ export interface ModuleContext {
   pushEvent(event: ProcessEvent): void;
 
   /**
-   * Get another module by name.
+   * Get another module by name. Calling its `handleToolCall` directly skips
+   * the framework's dispatch, and so every agent's `allowedTools` and
+   * `denyToolsAtDispatch`: to run its tool for the agent that called yours,
+   * use `callToolAs`.
    */
   getModule<T extends Module>(name: string): T | null;
 
@@ -664,8 +667,81 @@ export interface ModuleContext {
    * side-effecting call whose result is returned to the caller. Used by modules
    * that need to act on their own (e.g. subscription GC unsubscribing a noisy
    * channel) rather than asking the agent to call the tool.
+   *
+   * The call isn't checked against any agent's `allowedTools` or
+   * `denyToolsAtDispatch`, whatever `callerAgentName` it carries, though a
+   * tool may check its caller itself. A tool that runs other tools for the
+   * agent that called it uses `callToolAs` instead.
    */
   callTool(call: ToolCall): Promise<ToolResult>;
+
+  /**
+   * Execute a tool call for the agent whose call this module was handed,
+   * held to that agent's `allowedTools` and `denyToolsAtDispatch`: for a
+   * module's tool that runs other tools for the agent that called it. With
+   * `callTool`, such a tool would let the agent reach tools it may not call.
+   *
+   * ```ts
+   * async handleToolCall(call) {
+   *   if (!ctx.callToolAs) return { success: false, isError: true, error: 'Nothing was done: …' };
+   *   const step = await ctx.callToolAs(call, { id: `${call.id}-open`, name: 'channel_open', input });
+   * ```
+   *
+   * `handled` is the call object the framework gave this module's
+   * `handleToolCall`, itself and not a copy; the framework knows which agent
+   * made it. Pass it along from there: kept in a field, one agent's call is
+   * mixed up with another's that overlaps it. It works for this module alone,
+   * and until that agent or the module stops, not only until `handleToolCall`
+   * returns: a tool that answers first and works on afterwards is still held
+   * to the agent's lists. `call` is the one to run.
+   * Nothing runs, and the result is a failure that says why, when:
+   * - `handled` isn't a call object the framework gave this module (one
+   *   another module passed on included), or no running agent is behind it (a
+   *   host's or a module's own call counts as the agent's its
+   *   `callerAgentName` names, if it names a running one);
+   * - that agent has been stopped since, even if another now has its name;
+   * - its `allowedTools` leaves the tool out, or its `denyToolsAtDispatch`
+   *   names it, also when it's reached through `toolsets--act`;
+   * - the tool is one no module may use for an agent: `think`, `journal`,
+   *   `skip_reply`, `drafts` and `prose_locus`.
+   *
+   * A `code_execution` script started this way is the agent's, as one started
+   * through `callTool` in its name is. Its calls are held to the agent's
+   * lists, but they can use `think`, `journal`, `skip_reply` and `drafts`,
+   * and after a `skip_reply` the script's result ends the turn if your tool
+   * returns it as its own.
+   *
+   * Check each result before the next step, since an earlier step isn't
+   * undone.
+   *
+   * The tool sees the call as the agent's, and a `module:tool-call` trace
+   * names the module. But a `channel_close` is recorded as the module's, as
+   * through `callTool`, and a `source` on it is ignored. When the agent's
+   * words go to that channel, no note says that it closed the channel itself
+   * and how to open it, so your module should offer the way back. (Someone's
+   * mention there still brings the usual invitation, which names
+   * `channel_open`.) A `channel_decline` is recorded as the agent's own
+   * through either method.
+   *
+   * The call is never one of the turn's own, and a `callerTurnId` on it is
+   * dropped: a `channel_open` doesn't move where the agent's plain speech
+   * goes, and a `channel_publish` takes no default from the turn. It may still
+   * fall back to another channel, such as a fork's home or the latest inbound
+   * one, so always name a channel by its id and server. As with `callTool`, no
+   * tool_use/tool_result is recorded in the agent's context, though the tool
+   * itself may write there. Give the call an id of its own.
+   *
+   * A conversation fork's own channel calls are held to its home channel;
+   * this one isn't, as `executeToolCall`'s isn't.
+   *
+   * It covers only calls made through it. Another module's `handleToolCall`,
+   * called directly (`getModule`), checks no agent's permissions.
+   *
+   * Optional: an earlier framework, or a host's own context, doesn't offer
+   * it. Where it's missing, refuse; falling back to `callTool` skips the
+   * agent's permissions.
+   */
+  callToolAs?(handled: ToolCall, call: ToolCall): Promise<ToolResult>;
 
   /**
    * Subscribe to the framework's trace event stream for observability.

@@ -5677,6 +5677,7 @@ export class AgentFramework {
       // executeToolCall(), whose callers act for an agent (the puppet, a
       // host), always stamps agent origin (see there).
       callTool: (call) => this.executeToolCallFrom(call, { kind: 'module' }),
+      callToolAs: (module, caller, call) => this.executeToolCallVia(module, caller, call),
       notifyOps: (kind, agentName, message, data) => this.notifyOps(kind, agentName, message, data),
       windowStatusOf: (id, opts) => this.windowStatusFor(id, opts),
       observes: (observer, observed) => this.observesOwnRowsOf(observer, observed),
@@ -33051,6 +33052,32 @@ export class AgentFramework {
   }
 
   /**
+   * ModuleContext.callToolAs: a module's call for `caller`, the agent behind
+   * the call the module was handed. It's held to what both may do: the
+   * agent's lists, and the verbs no module may use for an agent
+   * (agentsOwnVerbRefusal). Unlike executeToolCall, which leaves an unknown
+   * name unrestricted, it runs only while that very agent is registered. It
+   * belongs to no turn, whatever turn the module's call carries. The trace
+   * goes before the check that the agent is registered, since a listener may
+   * stop it, and nothing may come between that check and
+   * executeToolCallFrom's of the agent's lists.
+   */
+  private async executeToolCallVia(module: string, caller: Agent | undefined, given: ToolCall): Promise<ToolResult> {
+    const call: ToolCall = { ...given };
+    delete call.callerTurnId;
+    if (caller) this.emitTrace({ type: 'module:tool-call', module, agentName: caller.name, tool: call.name, callId: call.id });
+    if (!caller || this.agents.get(caller.name) !== caller || !this.registry.has(caller.name)) {
+      const why = caller
+        ? `${caller.name}, the agent module ${JSON.stringify(module)} made this call for, is no longer running`
+        : `module ${JSON.stringify(module)} didn't pass callToolAs a call the framework handed it for a running agent`;
+      const error = `${why}, so ${call.name} didn't run.`;
+      this.emitTrace({ type: 'tool:failed', module: 'framework', tool: call.name, callId: call.id, error });
+      return { success: false, error, isError: true };
+    }
+    return this.executeToolCallFrom({ ...call, callerAgentName: caller.name }, { kind: 'agent', agentName: caller.name, via: module });
+  }
+
+  /**
    * Admin puppet: execute ONE tool call AS an agent and persist the
    * tool_use + tool_result pair in that agent's window as a
    * model-initiated call is stored, but under the inline cap its call
@@ -33271,6 +33298,7 @@ export class AgentFramework {
     }
 
     const subject = origin.kind === 'agent' ? origin.agentName : call.callerAgentName ?? '__ephemeral__';
+    const byModule = origin.kind === 'module' || origin.via !== undefined;
     const route = this.toolRoute(call, call.callerAgentName);
     switch (route.kind) {
       case 'presentation':
@@ -33357,7 +33385,7 @@ export class AgentFramework {
       case 'event-tags':
         return this.awaitedToolAnswer((deliver) => this.dispatchEventTagsToolCall(subject, call, deliver));
       case 'agent-verb':
-        if (origin.kind === 'module') return failed(agentsOwnVerbRefusal(call.name));
+        if (byModule) return failed(agentsOwnVerbRefusal(call.name));
         if (call.name === 'skip_reply') {
           return failed({
             success: false,
@@ -33381,7 +33409,7 @@ export class AgentFramework {
       // and isn't noted as the resident's speech (callingTurnOf). A module
       // holds no drafts.
       case 'drafts':
-        if (origin.kind === 'module') return failed(agentsOwnVerbRefusal(call.name));
+        if (byModule) return failed(agentsOwnVerbRefusal(call.name));
         return this.draftsToolResult(origin.agentName, call.input);
       case 'prose-help':
         return { success: true, data: PROSE_ROUTING_HELP };
@@ -33392,13 +33420,17 @@ export class AgentFramework {
       // executeToolCall) moves the lock its later turns start from, and
       // leaves a turn under way where it is.
       case 'prose-locus':
-        if (origin.kind === 'module') return failed(agentsOwnVerbRefusal(call.name));
+        if (byModule) return failed(agentsOwnVerbRefusal(call.name));
         return this.proseLocusToolResult(origin.agentName, call.input, this.callingTurnOf(origin.agentName, call));
       case 'module':
         // Module tools. The caller uses the result in process, so it gets the
         // module's own result, as the module returned it, less a refusal it
         // claims, which is the dispatcher's to say.
-        return this.moduleRegistry.handleToolCall(call);
+        // For callToolAs, a call that names no caller has none, even where an
+        // agent goes by the stand-in name `subject` falls back to.
+        return this.moduleRegistry.handleToolCall(call, {
+          caller: call.callerAgentName ? this.agents.get(call.callerAgentName) : undefined,
+        });
     }
   }
 
@@ -35687,6 +35719,8 @@ export class AgentFramework {
     const moduleName = sepIndex >= 0 ? enrichedCall.name.substring(0, sepIndex) : 'unknown';
     const toolName = sepIndex >= 0 ? call.name.substring(sepIndex + 2) : call.name;
 
+    const caller = this.agents.get(agentName);
+    if (caller) (this.queuedCallers ??= new WeakMap()).set(enrichedCall, caller);
     this.pushEvent({
       type: 'tool-call',
       callId: call.id,
@@ -35699,6 +35733,10 @@ export class AgentFramework {
     });
   }
 
+  /** The agent behind each call queued for a module as a tool-call event, for
+   *  callToolAs: when the event is dispatched, the agent may have stopped and
+   *  another have its name. Created on first use, as toolsetActCalls is. */
+  private queuedCallers?: WeakMap<ToolCall, Agent>;
 
   private dispatchToolCallEvent(event: ToolCallEvent): void {
     const { call, agentName, moduleName } = event;
@@ -35713,7 +35751,7 @@ export class AgentFramework {
     const startTime = Date.now();
 
     this.moduleRegistry
-      .storableToolCall({ ...call, callerAgentName: agentName, resultMaxChars: this.resultMaxCharsFor(agentName, call.id) })
+      .storableToolCall({ ...call, callerAgentName: agentName, resultMaxChars: this.resultMaxCharsFor(agentName, call.id) }, { caller: this.queuedCallers?.get(call) })
       .then((result) => {
         const durationMs = Date.now() - startTime;
         this.emitTrace({

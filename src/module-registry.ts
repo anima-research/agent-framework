@@ -153,6 +153,15 @@ export class ModuleRegistry {
     message: string,
     data?: Record<string, unknown>,
   ) => void;
+  /** Runs a module's call as its caller's (ModuleContext.callToolAs), when
+   *  the framework offers it. Readonly-public, as notifyOpsFn is. */
+  readonly callToolAsFn?: (moduleName: string, caller: Agent | undefined, call: ToolCall) => Promise<ToolResult>;
+  /** The agent behind each call handed to a module, and that module's
+   *  registration, for callToolAs. Each is the thing itself and not its name,
+   *  so neither a change to the call nor a later agent or module of the same
+   *  name passes for it. An entry outlasts its call, since a module may answer
+   *  first and work on. */
+  private readonly callers = new WeakMap<ToolCall, { agent: Agent; registration: ModuleContextImpl | undefined }>();
   /** The window lookups ModuleContext.windowStatusOf, observes, viewKeeps
    *  and agentNameOf give modules (#291), when the framework offers them.
    *  Readonly-public, as notifyOpsFn is. */
@@ -180,6 +189,10 @@ export class ModuleRegistry {
       dropRetiredPush?: (event: ProcessEvent, moduleName: string) => void;
       onTrace: (listener: TraceEventListener) => () => void;
       callTool: (call: ToolCall) => Promise<ToolResult>;
+      /** Runs a module's call under the permissions of `caller`, the agent
+       *  behind the call the module was handed: undefined when it passed a
+       *  call it wasn't handed, or one no agent made (ModuleContext.callToolAs). */
+      callToolAs?: (moduleName: string, caller: Agent | undefined, call: ToolCall) => Promise<ToolResult>;
       notifyOps?: (kind: string, agentName: string, message: string, data?: Record<string, unknown>) => void;
       /** Where a row stands with an agent's window (ModuleContext.windowStatusOf). */
       windowStatusOf?: (id: MessageId, opts?: { forAgent?: string }) => WindowStatus;
@@ -205,6 +218,7 @@ export class ModuleRegistry {
     this.pushEventFn = options.pushEvent;
     this.onTraceFn = options.onTrace;
     this.callToolFn = options.callTool;
+    this.callToolAsFn = options.callToolAs;
     this.notifyOpsFn = options.notifyOps;
     this.windowStatusOfFn = options.windowStatusOf;
     this.observesFn = options.observes;
@@ -382,7 +396,7 @@ export class ModuleRegistry {
    * inner call. The result is checked and read once, in its JSON form
    * ({@link storableToolResult}).
    */
-  async storableToolCall(call: ToolCall, options: { definition?: ToolDefinition } = {}): Promise<ToolResult> {
+  async storableToolCall(call: ToolCall, options: { definition?: ToolDefinition; caller?: Agent } = {}): Promise<ToolResult> {
     return storableToolResult(call, await this.handleToolCall(call, options));
   }
 
@@ -399,9 +413,11 @@ export class ModuleRegistry {
    * `null`, which reaches the module as a call with no arguments
    * (markedInputRefusal).
    * A caller that has already resolved the tool's definition passes it as
-   * `definition`, and it's checked against that one.
+   * `definition`, and it's checked against that one. `caller` is the running
+   * agent that made the call, whose permissions the module's callToolAs then
+   * runs under; without it, callToolAs refuses the call.
    */
-  async handleToolCall(given: ToolCall, options: { definition?: ToolDefinition } = {}): Promise<ToolResult> {
+  async handleToolCall(given: ToolCall, options: { definition?: ToolDefinition; caller?: Agent } = {}): Promise<ToolResult> {
     const marked = markedInputRefusal(given);
     if (marked !== undefined) return { success: false, error: marked, isError: true };
     const call = asCalled(given);
@@ -453,6 +469,7 @@ export class ModuleRegistry {
           isError: true,
         };
       }
+      if (options.caller) this.callers.set(moduleCall, { agent: options.caller, registration: this.moduleContexts.get(moduleName) });
       // A refusal is the dispatcher's to say (RFC-007), so a module's result
       // can't claim one on this route either.
       return withoutRefusal(call, await module.handleToolCall(moduleCall));
@@ -472,6 +489,13 @@ export class ModuleRegistry {
     await waitForShutdown(Array.from(this.modules.values(), module => ({
       label: `module:${module.name}`, promise: this.stopModule(module),
     })), timeoutMs);
+  }
+
+  /** The agent that made a call this registry handed to the module with this
+   *  context, if one did. */
+  callerOf(handled: ToolCall, registration: ModuleContextImpl): Agent | undefined {
+    const caller = this.callers.get(handled);
+    return caller?.registration === registration ? caller.agent : undefined;
   }
 
   private stopModule(module: Module): Promise<void> {
@@ -775,6 +799,9 @@ class ModuleContextImpl implements ModuleContext {
   private pushEventFn: (event: ProcessEvent, moduleName?: string) => void;
   private onTraceFn: (listener: TraceEventListener) => () => void;
   private callToolFn: (call: ToolCall) => Promise<ToolResult>;
+  /** Offered only when the registry was given it, so a module can tell a
+   *  framework that has it from one that hasn't. */
+  readonly callToolAs?: (handled: ToolCall, call: ToolCall) => Promise<ToolResult>;
   /** Offered only when the registry was given the framework's lookups, so
    *  a module can tell a framework that has them from one that hasn't. */
   readonly windowStatusOf?: (id: MessageId, opts?: { forAgent?: string }) => WindowStatus;
@@ -827,6 +854,14 @@ class ModuleContextImpl implements ModuleContext {
     this.pushEventFn = pushEvent;
     this.onTraceFn = onTrace;
     this.callToolFn = callTool;
+    const callToolAs = registry.callToolAsFn;
+    if (callToolAs) {
+      this.callToolAs = (handled, call) => (
+        this.refused('callToolAs')
+          ? Promise.resolve(this.callNotMade(call))
+          : callToolAs(moduleName, registry.callerOf(handled, this), call)
+      );
+    }
     const windowStatusOf = registry.windowStatusOfFn;
     if (windowStatusOf) this.windowStatusOf = (id, opts) => windowStatusOf(id, opts);
     const observes = registry.observesFn;
@@ -963,14 +998,16 @@ class ModuleContextImpl implements ModuleContext {
   }
 
   callTool(call: ToolCall): Promise<ToolResult> {
-    if (this.refused('callTool')) {
-      return Promise.resolve({
-        success: false,
-        isError: true,
-        error: `module ${JSON.stringify(this.moduleName)} has stopped, so its call of ${call.name} wasn't made`,
-      });
-    }
+    if (this.refused('callTool')) return Promise.resolve(this.callNotMade(call));
     return this.callToolFn(call);
+  }
+
+  private callNotMade(call: ToolCall): ToolResult {
+    return {
+      success: false,
+      isError: true,
+      error: `module ${JSON.stringify(this.moduleName)} has stopped, so its call of ${call.name} wasn't made`,
+    };
   }
 
   notifyOps(kind: string, agentName: string, message: string, data?: Record<string, unknown>): void {

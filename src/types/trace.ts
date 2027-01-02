@@ -905,6 +905,21 @@ export type TraceEvent =
       durationMs: number;
     })
 
+  // A module's call for the agent that called it (ModuleContext.callToolAs).
+  // It's emitted once the framework has found that agent from the call the
+  // module passed, and before anything else is checked, so a call refused
+  // because the agent has stopped or may not make it has the trace too. Where
+  // no agent is found, as for a copy, there's only a tool:failed, whose error
+  // names the module. The call's other traces read as the agent's, under the
+  // same callId; this one names the module.
+  | (TraceEventBase & {
+      type: 'module:tool-call';
+      module: string;
+      agentName: string;
+      tool: string;
+      callId: string;
+    })
+
   // MCPL server connection lifecycle (spawn / handshake / reconnect health).
   // Previously these outcomes were visible only on the host process's own
   // stderr, so a server that lost the boot handshake race just went missing.
