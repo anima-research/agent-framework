@@ -716,9 +716,12 @@ export interface ModuleContext {
    *
    * The tool sees the call as the agent's, and a `module:tool-call` trace
    * names the module. But a `channel_close` is recorded as the module's, as
-   * through `callTool`: the agent isn't told that it closed the channel
-   * itself, or to undo it with `channel_open`, so your module should offer
-   * the way back. A `source` on it is ignored.
+   * through `callTool`, and a `source` on it is ignored. When the agent's
+   * words go to that channel, no note says that it closed the channel itself
+   * and how to open it, so your module should offer the way back. (Someone's
+   * mention there still brings the usual invitation, which names
+   * `channel_open`.) A `channel_decline` is recorded as the agent's own
+   * through either method.
    *
    * The call is never one of the turn's own, and a `callerTurnId` on it is
    * dropped: a `channel_open` doesn't move where the agent's plain speech

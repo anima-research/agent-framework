@@ -7,9 +7,10 @@
   it was given to, until the agent or the module stops, also after the tool
   has answered. Through `ctx.callTool`, which is unchanged and stays for work a
   module starts itself, such a tool lets its caller reach tools it may not
-  call. The call doesn't run, and the result is a failure that says why, when the agent's lists keep the tool from it, when no
-  running agent made the handled call, and for the agent's own verbs (`think`,
-  `journal`, `skip_reply`, `drafts`, `prose_locus`), as through `callTool`; a
+  call. The call doesn't run, and the result is a failure that says why, when
+  the agent's lists keep the tool from it, when no running agent made the
+  handled call, and for the agent's own verbs (`think`, `journal`,
+  `skip_reply`, `drafts`, `prose_locus`), as through `callTool`; a
   `code_execution` script it starts can still use the first four, as one
   `callTool` starts can. It belongs to no turn. A `channel_close` made through
   it is recorded as the module's, as one made through `callTool` is, so the

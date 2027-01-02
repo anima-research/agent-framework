@@ -1287,8 +1287,9 @@ export const MACHINE_CLOSE_SOURCES = new Set(['subscription-gc', 'housekeeping']
  *  machine source, or for the agent that called it (ctx.callToolAs), such as
  *  connectome-host's mentions mode: a decision the module owns, with its own
  *  way back. Speech leaves it closed, as it does a channel the agent closed
- *  (speechOpens), but the agent isn't told how to open it, since channel_open
- *  alone would undo only part of what the module did. */
+ *  (speechOpens), but the agent's words there bring no note that it closed the
+ *  channel and how to open it, since channel_open alone would undo only part
+ *  of what the module did. */
 export const MODULE_CLOSE_SOURCE = 'module-tool';
 
 /** Whether a closed record is a close the agent or a module decided
