@@ -33426,7 +33426,11 @@ export class AgentFramework {
         // Module tools. The caller uses the result in process, so it gets the
         // module's own result, as the module returned it, less a refusal it
         // claims, which is the dispatcher's to say.
-        return this.moduleRegistry.handleToolCall(call, { caller: this.agents.get(subject) });
+        // For callToolAs, a call that names no caller has none, even where an
+        // agent goes by the stand-in name `subject` falls back to.
+        return this.moduleRegistry.handleToolCall(call, {
+          caller: call.callerAgentName ? this.agents.get(call.callerAgentName) : undefined,
+        });
     }
   }
 

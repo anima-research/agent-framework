@@ -365,6 +365,27 @@ test('callToolAs runs nothing unless it is given the very call a running agent m
   } finally { await h.close(); }
 });
 
+test("a call that names no caller gives a module no caller, though an agent goes by the framework's stand-in name for one", async () => {
+  const h = await harness({}, undefined, false, [{ name: '__ephemeral__', model: 'test', systemPrompt: 'Test' }]);
+  try {
+    const call: ToolCall = { id: 'handled', name: 'probe--allowed', input: {} };
+    for (const [who, run] of [
+      ["a host's", (c: ToolCall) => h.framework.executeToolCall(c)],
+      ["a module's own", h.moduleCall],
+    ] as const) {
+      assert.equal((await run(call)).success, true, who);
+      const unnamed = h.effects.pop()!;
+      assert.equal(unnamed.callerAgentName, undefined, who);
+      assert.match((await h.moduleCallAs(unnamed, generic)).error!, /didn't pass callToolAs a call the framework handed it for a running agent/, who);
+      assert.equal(h.effects.length, 0, who);
+      // Named, that agent is the caller, as any is.
+      assert.equal((await run({ ...call, callerAgentName: '__ephemeral__' })).success, true, who);
+      assert.equal((await h.moduleCallAs(h.effects.pop()!, generic)).success, true, who);
+      assert.equal(h.effects.pop()!.callerAgentName, '__ephemeral__', who);
+    }
+  } finally { await h.close(); }
+});
+
 test('callToolAs runs nothing for an agent stopped meanwhile, and a changed caller name on the handled call changes nothing', async () => {
   const side: AgentConfig = { name: 'side', model: 'test', systemPrompt: 'Test', denyToolsAtDispatch: ['probe--denied'] };
   const h = await harness({}, undefined, false, [side]);
